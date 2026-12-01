@@ -144,6 +144,14 @@ fn is_labelled_rule(line: &[char]) -> bool {
 fn input_box(kind: &str, lines: &[Line]) -> Option<Vec<Line>> {
     let last = |pred: &dyn Fn(usize, &[char]) -> bool| lines.iter().enumerate().rev().find(|(i, l)| pred(*i, l)).map(|(i, _)| i);
     match kind {
+        // `>` right under a horizontal rule, continued until the closing rule.
+        "agy" | "antigravity" => {
+            let at = last(&|i, l| trimmed_starts(l, ">") && i > 0 && is_rule(&lines[i - 1]))?;
+            let end = (at + 1..lines.len()).find(|&i| is_rule(&lines[i]))?;
+            let mut rows = vec![after(&lines[at], '>')?];
+            rows.extend(lines[at + 1..end].iter().cloned());
+            Some(rows)
+        }
         // `❯` right under the top border, continued until the next rule.
         "claude" => {
             let at = last(&|i, l| trimmed_starts(l, "❯") && i > 0 && is_labelled_rule(&lines[i - 1]))?;
@@ -238,7 +246,7 @@ pub fn box_text(kind: &str, screen: &str) -> Option<String> {
 
 /// True for the kinds whose input box this module can find.
 pub fn knows(kind: &str) -> bool {
-    matches!(kind, "claude" | "codex" | "cursor" | "gemini" | "opencode" | "pi")
+    matches!(kind, "agy" | "antigravity" | "claude" | "codex" | "cursor" | "gemini" | "opencode" | "pi")
 }
 
 /// The screen's plain text, styling dropped.
@@ -330,11 +338,54 @@ mod tests {
     }
 
     #[test]
+    fn the_real_agy_screen_reads_as_the_ticker_sees_it() {
+        assert!(knows("agy"));
+        assert!(knows("antigravity"));
+        for kind in ["agy", "antigravity"] {
+            let idle = fixture("real-agy-idle.txt");
+            assert_eq!(check(kind, &idle), Draft::Empty, "{kind} idle");
+            assert_eq!(box_text(kind, &idle).as_deref(), Some(""), "{kind} idle");
+
+            let zero_turn = fixture("real-agy-zero-turn.txt");
+            assert_eq!(check(kind, &zero_turn), Draft::Empty, "{kind} zero-turn");
+            assert_eq!(box_text(kind, &zero_turn).as_deref(), Some(""), "{kind} zero-turn");
+
+            let draft = fixture("real-agy-draft.txt");
+            assert_eq!(check(kind, &draft), Draft::Typed, "{kind} draft");
+            assert_eq!(box_text(kind, &draft).as_deref(), Some("yes, and check the tests too"), "{kind} draft");
+
+            let multi = fixture("real-agy-multiline-draft.txt");
+            assert_eq!(check(kind, &multi), Draft::Typed, "{kind} multiline");
+            assert_eq!(box_text(kind, &multi).as_deref(), Some("first line of draft second line of draft"), "{kind} multiline");
+
+            // Scrolled into history: the historical `─` + `> <msg>` has no closing rule below it.
+            let scrolled = fixture("real-agy-scrolled-history.txt");
+            assert_eq!(check(kind, &scrolled), Draft::Unknown, "{kind} scrolled");
+            assert_eq!(box_text(kind, &scrolled), None, "{kind} scrolled");
+
+            // Even if a later turn's top rule sits at the bottom of the viewport,
+            // the lines between include history text, so it never reads as empty.
+            let rule = "─".repeat(40);
+            let between_turns = format!("{rule}\n> earlier prompt\n\nreply text\n{rule}\n");
+            assert_eq!(check(kind, &between_turns), Draft::Typed, "{kind} between turns");
+
+            // Trust prompt uses `>` without a top rule: never mistaken for the input box.
+            let trust = "Do you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit\n";
+            assert_eq!(check(kind, trust), Draft::Unknown, "{kind} trust");
+
+            // Empty first row with text on the second row still counts as typed.
+            let blank_first = format!("{rule}\n> \n  second line typed\n{rule}\n");
+            assert_eq!(check(kind, &blank_first), Draft::Typed, "{kind} blank first");
+        }
+    }
+
+    #[test]
     fn every_box_reports_a_draft_when_a_typed_row_is_not_a_placeholder() {
         // The conservative side: text that is not a known placeholder is text,
         // never an empty box.
-        for kind in ["claude", "codex", "cursor", "gemini", "opencode", "pi"] {
+        for kind in ["agy", "antigravity", "claude", "codex", "cursor", "gemini", "opencode", "pi"] {
             let screen = match kind {
+                "agy" | "antigravity" => "─".repeat(40) + "\n> ship it\n" + &"─".repeat(40) + "\n",
                 "claude" => "─".repeat(40) + "\n❯\u{a0}ship it\n" + &"─".repeat(40) + "\n",
                 "codex" => "  › ship it\n".to_string(),
                 "cursor" => "  → ship it\n".to_string(),

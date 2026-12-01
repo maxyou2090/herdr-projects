@@ -1,0 +1,7 @@
+────────────────────────────────────────────────────────────
+> Read .herdr-project/example-t-0001/brief.md and do what it says.
+
+33.8k in | 2.0k out | 1.3k thinking
+○ Read(src/prompt_box.rs)
+  The input box sits between two horizontal rules with a leading `>`.
+  Scrolling up into history leaves this turn on screen without a closing rule.

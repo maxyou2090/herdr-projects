@@ -44,10 +44,11 @@ use agent_state::{State, Watcher};
 
 /// Kinds that report their own 7501 status, so this wrapper must not speak for
 /// them. pi documents its Program Status Protocol in its own manual
-/// ("Program status": working, blocked, done, error, idle); a harness that
+/// ("Program status": working, blocked, done, error, idle), and agy
+/// (antigravity) emits OSC 7501 natively (`app=antigravity`); a harness that
 /// starts reporting natively belongs in this list, and one that stops belongs
 /// out of it.
-const SELF_REPORTING: &[&str] = &["pi"];
+const SELF_REPORTING: &[&str] = &["pi", "agy", "antigravity"];
 
 /// How long one `hc read` may take before it is killed. A core that stops
 /// answering must not stop this wrapper from noticing that its agent exited.
@@ -224,8 +225,11 @@ mod tests {
     fn only_a_kind_whose_screen_says_something_is_watched() {
         assert_eq!(watch_kind("claude").as_deref(), Some("claude"));
         assert_eq!(watch_kind("/usr/local/bin/codex").as_deref(), Some("codex"));
-        // pi reports its own status: two writers would flap.
+        // pi and agy (antigravity) report their own status: two writers would flap.
         assert_eq!(watch_kind("pi"), None);
+        assert_eq!(watch_kind("agy"), None);
+        assert_eq!(watch_kind("/usr/local/bin/agy"), None);
+        assert_eq!(watch_kind("antigravity"), None);
         // A kind this binary cannot read a screen for, and not an agent at all.
         assert_eq!(watch_kind("kimi"), None);
         assert_eq!(watch_kind("./run-my-agent"), None);
