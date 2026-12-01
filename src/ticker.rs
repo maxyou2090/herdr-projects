@@ -1773,7 +1773,12 @@ fn launch_pass(ctx: &Ctx, project: &Project, seen: &Seen, threads: &[thread::Thr
                 (profile.agent().to_string(), crate::profiles::launch_args(&profile, &safety.thread_agent_args, &legacy))
             };
             args = crate::profiles::expand_home(&args, &ctx.env.home);
-            let args = safety.launch_args(&kind, &args);
+            let launch_cwd = if !t.cwd.is_empty() {
+                Some(Path::new(&t.cwd))
+            } else {
+                panes.iter().find(|p| p.pane_id == t.pane_id && !p.cwd.is_empty()).map(|p| Path::new(p.cwd.as_str()))
+            };
+            let args = safety.launch_args(&kind, &args, launch_cwd);
             herdr.agent_start(&t.agent_name, &kind, &t.pane_id, &args)?;
             Ok(())
         })();

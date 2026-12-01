@@ -35,7 +35,7 @@ pub const RESTART_NOTE: &str = "agents launched from now on use it; running agen
 /// Pi has no permission prompts, so it needs none.
 pub fn yolo_flags(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
-        "claude" => &["--dangerously-skip-permissions"],
+        "claude" | "agy" => &["--dangerously-skip-permissions"],
         "codex" => &["--dangerously-bypass-approvals-and-sandbox"],
         "gemini" | "qwen" => &["--yolo"],
         "cursor" => &["--force"],
@@ -354,6 +354,7 @@ mod tests {
     #[test]
     fn each_harness_gets_its_own_flag() {
         assert_eq!(yolo_flags("claude").unwrap(), ["--dangerously-skip-permissions"]);
+        assert_eq!(yolo_flags("agy").unwrap(), ["--dangerously-skip-permissions"]);
         assert_eq!(yolo_flags("codex").unwrap(), ["--dangerously-bypass-approvals-and-sandbox"]);
         assert_eq!(yolo_flags("gemini").unwrap(), ["--yolo"]);
         assert!(yolo_flags("pi").unwrap().is_empty());
