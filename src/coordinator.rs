@@ -1517,6 +1517,9 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
     if let Some((_, fresh_args)) = &fresh {
         args.extend(fresh_args.iter().cloned());
     }
+    if here.is_some() || reusable.is_some() {
+        let _ = herdr.clear_labels(&record.pane_id, &[crate::core::L_SESSION]);
+    }
     if here.is_some() {
         report_tokens(&herdr, &project, &record.pane_id);
         ticker::start(ctx)?;

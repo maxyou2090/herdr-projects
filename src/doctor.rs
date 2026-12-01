@@ -610,6 +610,8 @@ fn stale_session_reason(session: &str, session_kind: &str, target_kind: &str) ->
     if session.is_empty() || target_kind.is_empty() {
         return None;
     }
+    let session_kind = crate::agents::canonical_kind(session_kind);
+    let target_kind = crate::agents::canonical_kind(target_kind);
     if !session_kind.is_empty() && session_kind != target_kind {
         return Some(format!("session `{session}` belongs to `{session_kind}`, not `{target_kind}`"));
     }
@@ -625,8 +627,11 @@ fn profile_kind(config: &crate::profiles::Config, profile_name: &str) -> Option<
     }
     config
         .get(profile_name)
-        .map(|profile| profile.agent().to_string())
-        .or_else(|| crate::agents::is_kind(profile_name).then(|| profile_name.to_string()))
+        .map(|profile| crate::agents::canonical_kind(profile.agent()).to_string())
+        .or_else(|| {
+            let kind = crate::agents::canonical_kind(profile_name);
+            crate::agents::is_kind(kind).then(|| kind.to_string())
+        })
 }
 
 fn stale_sessions_line(
@@ -651,7 +656,7 @@ fn stale_sessions_line(
     let mut stale_coordinator = false;
     if let Some(record) = project::read_json::<project::Coordinator>(&project.state_dir().join("coordinator.json")) {
         let target = profile_kind(config, &record.profile)
-            .or_else(|| (!record.agent.is_empty()).then(|| record.agent.clone()))
+            .or_else(|| (!record.agent.is_empty()).then(|| crate::agents::canonical_kind(&record.agent).to_string()))
             .or_else(|| default_kind.map(str::to_string));
         if let Some(kind) = target.as_deref()
             && let Some(reason) = stale_session_reason(&record.agent_session, &record.agent_session_kind, kind)
@@ -1154,5 +1159,47 @@ mod tests {
         let coord: project::Coordinator = project::read_json(&project.state_dir().join("coordinator.json")).unwrap();
         assert_eq!(coord.agent_session, "");
         assert_eq!(coord.agent_session_kind, "");
+    }
+
+    #[test]
+    fn doctor_normalizes_antigravity_record_agent_in_stale_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let cfg = home.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let config = crate::profiles::load(&cfg).unwrap();
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        let stale_pi_v7 = "01a1fc05-6265-740e-b957-dd416decd412";
+        let valid_agy_v4 = "cdc0a506-f69e-4fa1-85e6-714da113562b";
+
+        // Legacy coordinator.json with empty profile and agent="antigravity" + stale pi UUIDv7.
+        project
+            .update_coordinator(|c| {
+                c.profile.clear();
+                c.agent = "antigravity".into();
+                c.agent_session = stale_pi_v7.into();
+                c.agent_session_kind.clear();
+            })
+            .unwrap();
+        let (mark, detail) = stale_sessions_line(&project, &config, None, false).expect("stale pi session must be detected");
+        assert_eq!(mark, None);
+        assert!(detail.contains("not a valid agy UUIDv4"), "{detail}");
+
+        let (mark, detail) = stale_sessions_line(&project, &config, None, true).expect("fix must clear stale session");
+        assert_eq!(mark, Some(true));
+        assert!(detail.contains("fixed:"), "{detail}");
+        let coord: project::Coordinator = project::read_json(&project.state_dir().join("coordinator.json")).unwrap();
+        assert_eq!(coord.agent_session, "");
+
+        // Valid agy UUIDv4 with agent="antigravity" and agent_session_kind="antigravity" must not warn.
+        project
+            .update_coordinator(|c| {
+                c.profile.clear();
+                c.agent = "antigravity".into();
+                c.agent_session = valid_agy_v4.into();
+                c.agent_session_kind = "antigravity".into();
+            })
+            .unwrap();
+        assert!(stale_sessions_line(&project, &config, None, false).is_none());
     }
 }
