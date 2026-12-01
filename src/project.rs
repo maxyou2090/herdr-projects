@@ -413,6 +413,11 @@ pub struct Coordinator {
     pub profile: String,
     /// The last native session id Herdr reported for that kind, for resume.
     pub agent_session: String,
+    /// The harness kind that produced `agent_session` (e.g. `"pi"`, `"agy"`).
+    /// Empty on older records; when set, `open` refuses to pass a session from
+    /// one harness to another even if `profile` was edited in place.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_session_kind: String,
     pub updated: String,
 }
 
