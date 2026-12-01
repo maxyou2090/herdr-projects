@@ -757,6 +757,20 @@ fn task_caller_lane(ctx: &Ctx, project: &Project) -> Option<String> {
     Some(if lane.is_empty() { lanes::default_lane_id(project) } else { lane })
 }
 
+/// Commands that never need opportunistic `hp_session` syncing (for example
+/// high-frequency thread `hp report` calls or background ticker commands).
+fn should_sync_agy_session(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Report { .. }
+            | Command::Progress { .. }
+            | Command::Ticker { .. }
+            | Command::Update { .. }
+            | Command::OpenFile { .. }
+            | Command::OpenUrl { .. }
+    )
+}
+
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
     let env = Env::from_process()?;
@@ -770,7 +784,9 @@ pub fn run() -> Result<()> {
         runner: &runner,
         detached_ticker: true,
     };
-    crate::core::sync_agy_session(&ctx);
+    if should_sync_agy_session(&cli.command) {
+        crate::core::sync_agy_session(&ctx);
+    }
 
     match cli.command {
         Command::New { name, repos, thread_profile, coordinator_profile } => {
@@ -1052,5 +1068,29 @@ mod tests {
             panic!("`new --goal` must be refused");
         };
         assert!(err.to_string().contains("--goal"), "{err}");
+    }
+
+    #[test]
+    fn should_sync_agy_session_skips_non_coordinator_commands() {
+        for skipped in [
+            vec!["hp", "report", "--activity", "Reading code"],
+            vec!["hp", "progress"],
+            vec!["hp", "ticker", "status"],
+            vec!["hp", "update", "--check"],
+            vec!["hp", "open-file", "/tmp/a.txt"],
+            vec!["hp", "open-url", "https://example.com"],
+        ] {
+            let cli = Cli::try_parse_from(skipped.clone()).unwrap();
+            assert!(!should_sync_agy_session(&cli.command), "must skip {skipped:?}");
+        }
+        for synced in [
+            vec!["hp", "context", "demo"],
+            vec!["hp", "thread", "list", "demo"],
+            vec!["hp", "inbox", "done", "demo", "--all"],
+            vec!["hp", "skill"],
+        ] {
+            let cli = Cli::try_parse_from(synced.clone()).unwrap();
+            assert!(should_sync_agy_session(&cli.command), "must allow {synced:?}");
+        }
     }
 }

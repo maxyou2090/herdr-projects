@@ -456,7 +456,11 @@ impl Safety {
     /// The launch arguments for an agent of `kind`: the user's own `args`,
     /// plus the kind's skip-permissions flag in yolo mode (once), plus
     /// session-scoped workspace trust for `agy` when `trust_screens` is
-    /// `"coordinator"` and no `--settings` flag was already supplied.
+    /// `"coordinator"`. When the caller already supplied an inline JSON object
+    /// via `--settings <json>` or `--settings=<json>` without
+    /// `"trustedWorkspaces"`, it is merged in place; existing
+    /// `"trustedWorkspaces"` or non-object values (such as a file path) are
+    /// left untouched.
     pub fn launch_args(&self, kind: &str, args: &[String], cwd: Option<&Path>) -> Vec<String> {
         let mut out = args.to_vec();
         if self.yolo {
@@ -468,13 +472,31 @@ impl Safety {
         }
         if kind == "agy"
             && self.trust_screens == crate::safety::COORDINATOR
-            && !out.iter().any(|a| a == "--settings" || a.starts_with("--settings="))
             && let Some(dir) = cwd.filter(|p| !p.as_os_str().is_empty())
         {
             let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-            let json = serde_json::json!({ "trustedWorkspaces": [canonical.to_string_lossy()] }).to_string();
-            out.push("--settings".to_string());
-            out.push(json);
+            let trusted = serde_json::json!([canonical.to_string_lossy()]);
+            if let Some(idx) = out.iter().position(|a| a == "--settings" || a.starts_with("--settings=")) {
+                if out[idx] == "--settings" {
+                    if let Some(val) = out.get(idx + 1)
+                        && let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str::<serde_json::Value>(val)
+                        && !map.contains_key("trustedWorkspaces")
+                    {
+                        map.insert("trustedWorkspaces".to_string(), trusted);
+                        out[idx + 1] = serde_json::Value::Object(map).to_string();
+                    }
+                } else if let Some(val) = out[idx].strip_prefix("--settings=")
+                    && let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str::<serde_json::Value>(val)
+                    && !map.contains_key("trustedWorkspaces")
+                {
+                    map.insert("trustedWorkspaces".to_string(), trusted);
+                    out[idx] = format!("--settings={}", serde_json::Value::Object(map));
+                }
+            } else {
+                let json = serde_json::json!({ "trustedWorkspaces": trusted }).to_string();
+                out.push("--settings".to_string());
+                out.push(json);
+            }
         }
         out
     }
@@ -1363,14 +1385,46 @@ mod tests {
             assert_eq!(parsed, serde_json::json!({ "trustedWorkspaces": [canonical.to_string_lossy()] }));
         }
 
-        // trust_screens = "user" never injects --settings.
+        // trust_screens = "user" never injects or modifies --settings.
         assert!(user.launch_args("agy", &[], Some(&real)).is_empty());
+        let user_inline = vec!["--settings".into(), r#"{"model":"x"}"#.into()];
+        assert_eq!(user.launch_args("agy", &user_inline, Some(&real)), user_inline);
 
-        // Existing --settings or --settings=... is preserved without duplication.
-        let with_sep = vec!["--settings".into(), "{}".into()];
-        assert_eq!(coordinator.launch_args("agy", &with_sep, Some(&real)), with_sep);
-        let with_eq = vec!["--settings={}".into()];
-        assert_eq!(coordinator.launch_args("agy", &with_eq, Some(&real)), with_eq);
+        // Inline JSON object `--settings <json>` without `trustedWorkspaces` merges in place.
+        let with_sep = vec!["--settings".into(), r#"{"model":"gemini-4-neon-medium"}"#.into()];
+        let merged_sep = coordinator.launch_args("agy", &with_sep, Some(&real));
+        assert_eq!(merged_sep.len(), 2);
+        assert_eq!(merged_sep[0], "--settings");
+        let parsed_sep: serde_json::Value = serde_json::from_str(&merged_sep[1]).unwrap();
+        assert_eq!(
+            parsed_sep,
+            serde_json::json!({ "model": "gemini-4-neon-medium", "trustedWorkspaces": [canonical.to_string_lossy()] })
+        );
+
+        // Inline JSON object `--settings=<json>` without `trustedWorkspaces` merges in place, keeping `--settings=` form.
+        let with_eq = vec![r#"--settings={"model":"gemini-4-neon-medium"}"#.into()];
+        let merged_eq = coordinator.launch_args("agy", &with_eq, Some(&real));
+        assert_eq!(merged_eq.len(), 1);
+        let eq_json = merged_eq[0].strip_prefix("--settings=").expect("keeps --settings= form");
+        let parsed_eq: serde_json::Value = serde_json::from_str(eq_json).unwrap();
+        assert_eq!(
+            parsed_eq,
+            serde_json::json!({ "model": "gemini-4-neon-medium", "trustedWorkspaces": [canonical.to_string_lossy()] })
+        );
+
+        // Existing `trustedWorkspaces` is preserved untouched.
+        let with_trusted_sep = vec!["--settings".into(), r#"{"trustedWorkspaces":["/custom"],"model":"x"}"#.into()];
+        assert_eq!(coordinator.launch_args("agy", &with_trusted_sep, Some(&real)), with_trusted_sep);
+        let with_trusted_eq = vec![r#"--settings={"trustedWorkspaces":["/custom"]}"#.into()];
+        assert_eq!(coordinator.launch_args("agy", &with_trusted_eq, Some(&real)), with_trusted_eq);
+
+        // Non-object `--settings` (file path or non-object JSON) is left untouched.
+        let with_file_sep = vec!["--settings".into(), "/path/to/settings.json".into()];
+        assert_eq!(coordinator.launch_args("agy", &with_file_sep, Some(&real)), with_file_sep);
+        let with_file_eq = vec!["--settings=/path/to/settings.json".into()];
+        assert_eq!(coordinator.launch_args("agy", &with_file_eq, Some(&real)), with_file_eq);
+        let with_array = vec!["--settings".into(), "[]".into()];
+        assert_eq!(coordinator.launch_args("agy", &with_array, Some(&real)), with_array);
 
         // Non-existent path falls back to original path and JSON-escapes special characters.
         let special = Path::new("/nonexistent/dir with \"quotes\" and \\backslash");

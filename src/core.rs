@@ -707,14 +707,21 @@ impl<'a> Core<'a> {
         self.label(pane, &pairs)
     }
 
-    /// Opportunistically writes `hp_session=<session_id>` onto `pane` when its
-    /// current `hp_session` label differs. Returns `Ok(true)` when a write was
-    /// performed, `Ok(false)` when already up to date or skipped. Uses a short
-    /// timeout so a slow or unreachable core never stalls an `hp` subcommand.
+    /// Opportunistically writes `hp_session=<session_id>` onto `pane` when it
+    /// is an `agy` coordinator terminal (`canonical_kind(L_KIND) == "agy"` and
+    /// either `L_AGENT` starts with `"hpc-"` or `hp_lane` is non-empty) and its
+    /// current `hp_session` label is not already a valid `agy` UUIDv4.
+    ///
+    /// Keeping an existing valid `agy` UUIDv4 prevents subagents spawned inside
+    /// the coordinator's pane (inheriting `HC_TERMINAL_ID` with their own
+    /// `ANTIGRAVITY_CONVERSATION_ID`) from clobbering the coordinator's session.
+    /// Returns `Ok(true)` when a write was performed, `Ok(false)` when already
+    /// up to date or skipped. Uses a short timeout so a slow or unreachable
+    /// core never stalls an `hp` subcommand.
     pub fn sync_session_label(&self, pane: &str, session_id: &str) -> Result<bool, CoreError> {
         let pane = pane.trim();
         let session_id = session_id.trim();
-        if pane.is_empty() || session_id.is_empty() || session_id.starts_with('-') {
+        if pane.is_empty() || session_id.is_empty() || session_id.starts_with('-') || !crate::agents::is_agy_session_id(session_id) {
             return Ok(false);
         }
         let current = match view::term(&self.session, pane) {
@@ -729,7 +736,13 @@ impl<'a> Core<'a> {
                 term
             }
         };
-        if current.label(L_SESSION) == session_id {
+        let is_agy = crate::agents::canonical_kind(&current.label(L_KIND)) == "agy";
+        let is_coordinator = current.label(L_AGENT).starts_with("hpc-") || !current.label(crate::lanes::TOKEN).is_empty();
+        if !is_agy || !is_coordinator {
+            return Ok(false);
+        }
+        let existing = current.label(L_SESSION);
+        if existing == session_id || crate::agents::is_agy_session_id(&existing) {
             return Ok(false);
         }
         let pair = format!("{L_SESSION}={session_id}");
@@ -771,7 +784,7 @@ impl<'a> Core<'a> {
                     tab_id: t.label(L_TAB),
                     workspace_id: t.label(L_WS),
                     name: t.label(L_AGENT),
-                    agent: t.label(L_KIND),
+                    agent: crate::agents::canonical_kind(&t.label(L_KIND)).to_string(),
                     agent_status: if t.reported { status.state.clone() } else { String::new() },
                     agent_status_msg: if t.reported { clean_status_msg(status.msg.as_deref()) } else { String::new() },
                     cwd: t.cwd(),
@@ -1072,7 +1085,7 @@ impl<'a> Core<'a> {
     /// The kind of agent a pane runs, from the label this binary writes.
     #[cfg(test)]
     pub fn agent_kind(&self, pane: &str) -> Option<String> {
-        let kind = self.term(pane).ok()?.label(L_KIND);
+        let kind = crate::agents::canonical_kind(&self.term(pane).ok()?.label(L_KIND)).to_string();
         (!kind.is_empty()).then_some(kind)
     }
 
@@ -1359,7 +1372,7 @@ impl<'a> Core<'a> {
             tab_id: term.label(L_TAB),
             workspace_id: term.label(L_WS),
             name: term.label(L_AGENT),
-            agent: term.label(L_KIND),
+            agent: crate::agents::canonical_kind(&term.label(L_KIND)).to_string(),
             agent_status: if term.reported { status.state.clone() } else { String::new() },
             agent_status_msg: if term.reported { clean_status_msg(status.msg.as_deref()) } else { String::new() },
             cwd: term.cwd(),
@@ -1846,5 +1859,135 @@ mod tests {
             detached_ticker: false,
         };
         assert!(!sync_agy_session(&ctx_fail), "unreachable hc must be ignored silently");
+    }
+
+    #[test]
+    fn sync_agy_session_skips_non_coordinator_and_non_agy_panes() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = crate::fake_hc::FakeCore::new();
+        let dir = home.path().to_str().unwrap();
+        let conv = "cdc0a506-f69e-4fa1-85e6-714da113562b";
+
+        let thread_pane = fake.terminal("hp-demo-t1", dir, &[(L_AGENT, "t-0133"), (L_KIND, "agy")]);
+        let standalone_agy = fake.terminal("t-solo", dir, &[(L_KIND, "agy")]);
+        let pi_coord = fake.terminal("hp-demo-pi", dir, &[(L_AGENT, "hpc-demo"), (L_KIND, "pi"), (crate::lanes::TOKEN, "c-1")]);
+        let lane_antigravity = fake.terminal("hp-demo-lane", dir, &[(L_KIND, "antigravity"), (crate::lanes::TOKEN, "c-2")]);
+
+        for addr in [thread_pane.address.as_str(), standalone_agy.address.as_str(), pi_coord.address.as_str()] {
+            view::forget();
+            let env = crate::paths::Env::for_test(
+                home.path(),
+                &[("HC_TERMINAL_ID", addr), ("ANTIGRAVITY_CONVERSATION_ID", conv)],
+            );
+            let ctx = crate::paths::Ctx {
+                env: &env,
+                root: home.path().join("root"),
+                config_dir: home.path().join("cfg"),
+                runner: &fake,
+                detached_ticker: false,
+            };
+            assert!(!sync_agy_session(&ctx), "must skip non-agy or non-coordinator pane {addr}");
+            let session = fake
+                .terminals
+                .borrow()
+                .iter()
+                .find(|t| t.address == addr)
+                .unwrap()
+                .labels
+                .get(L_SESSION)
+                .cloned();
+            assert_eq!(session, None, "must not write hp_session on {addr}");
+        }
+
+        // A coordinator identified by hp_lane with L_KIND="antigravity" normalizes to "agy" and syncs.
+        view::forget();
+        let env = crate::paths::Env::for_test(
+            home.path(),
+            &[("HC_TERMINAL_ID", lane_antigravity.address.as_str()), ("ANTIGRAVITY_CONVERSATION_ID", conv)],
+        );
+        let ctx = crate::paths::Ctx {
+            env: &env,
+            root: home.path().join("root"),
+            config_dir: home.path().join("cfg"),
+            runner: &fake,
+            detached_ticker: false,
+        };
+        assert!(sync_agy_session(&ctx), "lane coordinator with antigravity kind must sync");
+        let session = fake
+            .terminals
+            .borrow()
+            .iter()
+            .find(|t| t.address == lane_antigravity.address)
+            .unwrap()
+            .labels
+            .get(L_SESSION)
+            .cloned();
+        assert_eq!(session.as_deref(), Some(conv));
+    }
+
+    #[test]
+    fn sync_agy_session_preserves_valid_uuidv4_against_subagent_overwrite() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = crate::fake_hc::FakeCore::new();
+        let dir = home.path().to_str().unwrap();
+        let coord_conv = "cdc0a506-f69e-4fa1-85e6-714da113562b";
+        let subagent_conv = "58210f08-dbe3-4016-ab49-8d8d93ec6f4e";
+        let stale_pi_v7 = "01a1fc05-6265-740e-b957-dd416decd412";
+
+        // Stale non-UUIDv4 hp_session is replaced by the coordinator's valid UUIDv4.
+        let term = fake.terminal(
+            "hp-demo-1",
+            dir,
+            &[(L_AGENT, "hpc-demo"), (L_KIND, "agy"), (L_SESSION, stale_pi_v7)],
+        );
+        let env_coord = crate::paths::Env::for_test(
+            home.path(),
+            &[("HC_TERMINAL_ID", term.address.as_str()), ("ANTIGRAVITY_CONVERSATION_ID", coord_conv)],
+        );
+        let ctx_coord = crate::paths::Ctx {
+            env: &env_coord,
+            root: home.path().join("root"),
+            config_dir: home.path().join("cfg"),
+            runner: &fake,
+            detached_ticker: false,
+        };
+        assert!(sync_agy_session(&ctx_coord), "stale pi UUIDv7 must be replaced by valid agy UUIDv4");
+        let session = fake.terminals.borrow().iter().find(|t| t.address == term.address).unwrap().labels.get(L_SESSION).cloned();
+        assert_eq!(session.as_deref(), Some(coord_conv));
+
+        // Once a valid UUIDv4 is present, a subagent in the same pane cannot overwrite it.
+        view::forget();
+        let before_labels = fake.calls.borrow().iter().filter(|c| c.contains(" label ")).count();
+        let env_sub = crate::paths::Env::for_test(
+            home.path(),
+            &[("HC_TERMINAL_ID", term.address.as_str()), ("ANTIGRAVITY_CONVERSATION_ID", subagent_conv)],
+        );
+        let ctx_sub = crate::paths::Ctx {
+            env: &env_sub,
+            root: home.path().join("root"),
+            config_dir: home.path().join("cfg"),
+            runner: &fake,
+            detached_ticker: false,
+        };
+        assert!(!sync_agy_session(&ctx_sub), "subagent must not overwrite existing valid agy UUIDv4");
+        let after_labels = fake.calls.borrow().iter().filter(|c| c.contains(" label ")).count();
+        assert_eq!(before_labels, after_labels, "no hc label call when protecting existing valid hp_session");
+        let session = fake.terminals.borrow().iter().find(|t| t.address == term.address).unwrap().labels.get(L_SESSION).cloned();
+        assert_eq!(session.as_deref(), Some(coord_conv));
+    }
+
+    #[test]
+    fn agent_list_and_agent_normalize_antigravity_kind_to_agy() {
+        let fake = crate::fake_hc::FakeCore::new();
+        let herdr = Core::new("hc", "", &fake);
+        fake.terminal("hp-demo-1", "/w", &[(L_AGENT, "hpc-demo"), (L_KIND, "antigravity")]);
+
+        let agents = herdr.agent_list().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].agent, "agy");
+
+        let single = herdr.agent("hp-demo-1").unwrap();
+        assert_eq!(single.agent, "agy");
+        assert_eq!(herdr.agent_kind("hp-demo-1").as_deref(), Some("agy"));
     }
 }
