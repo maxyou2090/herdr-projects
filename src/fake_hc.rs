@@ -20,8 +20,10 @@ pub struct Terminal {
     pub name: String,
     pub labels: std::collections::BTreeMap<String, String>,
     pub cwd: String,
-    /// What the program last said over OSC 7501: idle, working, done, blocked…
+    /// What the program last said over OSC 7501: idle, working, done, blocked, error…
     pub status: Option<String>,
+    /// Optional OSC 7501 `status.msg` (e.g. `agy` API error summary).
+    pub status_msg: Option<String>,
     pub turn: u64,
     pub state: String,
     pub screen: String,
@@ -76,7 +78,13 @@ fn full(term: &Terminal) -> serde_json::Value {
         "cwd": term.cwd,
         "last_cwd": term.cwd,
         "state": term.state,
-        "status": term.status.as_ref().map(|state| serde_json::json!({"app": "pi", "state": state})),
+        "status": term.status.as_ref().map(|state| {
+            let mut obj = serde_json::json!({"app": "pi", "state": state});
+            if let Some(msg) = &term.status_msg {
+                obj["msg"] = serde_json::json!(msg);
+            }
+            obj
+        }),
         "turn": term.turn,
         "reported": term.status.is_some(),
         "argv": term.argv,
@@ -105,6 +113,7 @@ impl FakeCore {
             labels: labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             cwd: cwd.to_string(),
             status: None,
+            status_msg: None,
             turn: 0,
             state: "live".into(),
             screen: String::new(),
@@ -179,6 +188,17 @@ impl FakeCore {
                 term.turn += 1;
             }
             term.status = Some(status.to_string());
+            term.status_msg = None;
+        }
+    }
+
+    pub fn set_status_msg(&self, name: &str, status: &str, msg: &str) {
+        if let Some(mut term) = self.find_mut(name) {
+            if term.status.as_deref() == Some("working") && status != "working" {
+                term.turn += 1;
+            }
+            term.status = Some(status.to_string());
+            term.status_msg = Some(msg.to_string());
         }
     }
 

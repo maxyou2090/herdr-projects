@@ -228,6 +228,8 @@ pub fn found(project: &Project, socket: &str, agents: &[Agent]) -> Option<Coordi
         .iter()
         .filter(|a| a.works_in(&cwd) && crate::lanes::ours(a, &project.slug))
         .max_by_key(|a| a.state_change_seq)?;
+    let session = agent.session_id().to_string();
+    let session_kind = if session.is_empty() { String::new() } else { agent.agent.clone() };
     Some(Coordinator {
         socket: socket.to_string(),
         workspace_id: agent.workspace_id.clone(),
@@ -237,7 +239,8 @@ pub fn found(project: &Project, socket: &str, agents: &[Agent]) -> Option<Coordi
         cwd,
         agent: agent.agent.clone(),
         profile: String::new(),
-        agent_session: agent.session_id().to_string(),
+        agent_session: session,
+        agent_session_kind: session_kind,
         updated: String::new(),
     })
 }
@@ -250,6 +253,8 @@ pub struct LivePane {
     pub workspace_id: String,
     pub agent: String,
     pub agent_status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_status_msg: String,
     pub state_change_seq: u64,
     /// When the ticker first observed the current `(agent_status, state_change_seq)` pair.
     pub pair_since: String,
@@ -298,6 +303,7 @@ pub fn discover(project: &Project, record: &Coordinator, previous: &[LivePane], 
                     workspace_id: a.workspace_id.clone(),
                     agent: a.agent.clone(),
                     agent_status: a.agent_status.clone(),
+                    agent_status_msg: a.agent_status_msg.clone(),
                     state_change_seq: a.state_change_seq,
                     pair_since: same.map(|p| p.pair_since.clone()).unwrap_or_else(|| now.to_string()),
                     agent_session: a.session_id().to_string(),
@@ -324,8 +330,15 @@ pub fn save_live(project: &Project, panes: &[LivePane]) -> Result<()> {
 /// project with a registry groups by the lane `discover` resolved; a pane with
 /// no lane (an `Ambiguous` one) is never a target, so rule 4 of §5.2 holds on
 /// the hot path: send nothing rather than to the wrong lane.
+/// Whether a coordinator in `status` can be woken by an inbox nudge:
+/// `idle`, `done`, or `error` (e.g. `agy` stopped after an API error; the
+/// input box check in `steps::box_quiet` still guards against a user draft).
+pub fn ready_for_nudge(status: &str) -> bool {
+    crate::core::ready_state(status) || status == "error"
+}
+
 pub fn nudge_target<'a>(project: &Project, panes: &'a [LivePane], now: jiff::Timestamp) -> BTreeMap<String, &'a LivePane> {
-    let idle = |p: &&LivePane| crate::core::ready_state(&p.agent_status) && crate::thread::seconds_since(&p.pair_since, now) >= NUDGE_IDLE_SECS;
+    let idle = |p: &&LivePane| ready_for_nudge(&p.agent_status) && crate::thread::seconds_since(&p.pair_since, now) >= NUDGE_IDLE_SECS;
     let mut out: BTreeMap<String, &'a LivePane> = BTreeMap::new();
     if !crate::lanes::split_in_use(project) {
         if let Some(pane) = panes.iter().filter(idle).max_by_key(|p| p.state_change_seq) {
@@ -708,6 +721,7 @@ fn adopt(project: &Project, herdr: &Core, record: &Coordinator, agent: &Agent, l
             if agent.name.is_empty() { record.agent_name.clone() } else { agent.name.clone() },
             if agent.agent.is_empty() { record.agent.clone() } else { agent.agent.clone() },
         );
+        let session_kind = if session_id.is_empty() { String::new() } else { kind.clone() };
         project.update_coordinator(|current| {
             current.workspace_id = workspace;
             current.tab_id = tab_id;
@@ -718,10 +732,18 @@ fn adopt(project: &Project, herdr: &Core, record: &Coordinator, agent: &Agent, l
             // `lanes::sync_instance` does: a retired session must never be
             // resumed on the coordinator's behalf.
             current.agent_session = session_id.clone();
+            current.agent_session_kind = session_kind;
         })?;
     }
     if !lane.is_empty() {
-        crate::lanes::sync_instance(project, lane, &agent.pane_id, &session_id, &record.profile, &agent.name, now)?;
+        let session_kind = if session_id.is_empty() {
+            String::new()
+        } else if agent.agent.is_empty() {
+            record.agent.clone()
+        } else {
+            agent.agent.clone()
+        };
+        crate::lanes::sync_instance(project, lane, &agent.pane_id, &session_id, &session_kind, &record.profile, &agent.name, now)?;
     }
     // The claim the resolver reads next: `hp_project` and the lane's
     // `hp_lane`, on the pane that is now the coordinator.
@@ -1250,7 +1272,11 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         // reading them back from a file that was deliberately left alone is
         // how the default line came to inherit another lane's session.
         let pane_id = agent.pane_id.clone();
-        let agent_session = if agent.session_id().is_empty() { target_lane.agent_session.clone() } else { agent.session_id().to_string() };
+        let (agent_session, agent_session_kind) = if agent.session_id().is_empty() {
+            (target_lane.agent_session.clone(), target_lane.agent_session_kind.clone())
+        } else {
+            (agent.session_id().to_string(), agent.agent.clone())
+        };
         let lane_profile = if target_lane.pane_id != pane_id { agent.agent.clone() } else { target_lane.profile.clone() };
         if crate::lanes::writes_default_record(&project, &target_lane.id) {
             project.update_coordinator(|c| {
@@ -1267,10 +1293,11 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
                 c.agent = agent.agent.clone();
                 if !agent.session_id().is_empty() {
                     c.agent_session = agent.session_id().to_string();
+                    c.agent_session_kind = agent.agent.clone();
                 }
             })?;
         }
-        crate::lanes::sync_instance(&project, &target_lane.id, &pane_id, &agent_session, &lane_profile, &agent.name, &project::now())?;
+        crate::lanes::sync_instance(&project, &target_lane.id, &pane_id, &agent_session, &agent_session_kind, &lane_profile, &agent.name, &project::now())?;
         report_tokens(&herdr, &project, &pane_id);
         ticker::start(ctx)?;
         println!(
@@ -1309,7 +1336,8 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
             .with_context(|| format!("could not write the agent labels of pane {}", record.pane_id))?;
         let (space, tab) = keep_names(&herdr, &project, &record.pane_id);
         let _ = herdr.agent_focus(&record.pane_id);
-        let (pane_id, agent_session, lane_profile) = (record.pane_id.clone(), record.agent_session.clone(), record.profile.clone());
+        let (pane_id, agent_session, agent_session_kind, lane_profile) =
+            (record.pane_id.clone(), record.agent_session.clone(), record.agent_session_kind.clone(), record.profile.clone());
         if crate::lanes::writes_default_record(&project, &target_lane.id) {
             project.update_coordinator(|c| {
                 c.socket = socket.clone();
@@ -1321,7 +1349,7 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
                 c.agent = kind.clone();
             })?;
         }
-        crate::lanes::sync_instance(&project, &target_lane.id, &pane_id, &agent_session, &lane_profile, &name, &project::now())?;
+        crate::lanes::sync_instance(&project, &target_lane.id, &pane_id, &agent_session, &agent_session_kind, &lane_profile, &name, &project::now())?;
         report_tokens(&herdr, &project, &pane_id);
         ticker::start(ctx)?;
         println!(
@@ -1415,9 +1443,18 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
     let name = names::free_coordinator(slug, &taken);
     // With --new the recorded session belongs to a coordinator that stays
     // running: the new agent starts fresh and never inherits its session id.
+    // Checking `agent_session_kind` alongside `recorded_kind` stops an in-place
+    // `lanes.json` profile edit from handing one harness's session id to
+    // another harness.
     let resume = previous
         .as_ref()
-        .filter(|r| !options.new && recorded_kind(&config, r) == kind && recorded_profile(r) == profile.name && !r.agent_session.is_empty())
+        .filter(|r| {
+            !options.new
+                && recorded_kind(&config, r) == kind
+                && recorded_profile(r) == profile.name
+                && (r.agent_session_kind.is_empty() || r.agent_session_kind == kind)
+                && !r.agent_session.is_empty()
+        })
         .and_then(|r| crate::agents::resume_args(&kind, &r.agent_session))
         .unwrap_or_default();
     let legacy = crate::profiles::legacy_agent(&config, &settings, Role::Coordinator);
@@ -1430,6 +1467,11 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
     // agent starts, so a command killed midway still leaves one to resume, and
     // the same id then opens the existing session or creates it.
     let fresh = fresh_session(&kind, &base_args, !resume.is_empty());
+    let (agent_session, agent_session_kind) = match (&resume, &fresh) {
+        (args, _) if !args.is_empty() => (previous.as_ref().map(|r| r.agent_session.clone()).unwrap_or_default(), kind.clone()),
+        (_, Some((id, _))) => (id.clone(), kind.clone()),
+        _ => (String::new(), String::new()),
+    };
     let record = Coordinator {
         socket: socket.clone(),
         workspace_id,
@@ -1441,11 +1483,8 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         profile: profile.name.clone(),
         // The session this launch has to resume, or the id `hp` made up for
         // the one it starts; the ticker records a fresh agent's own.
-        agent_session: match (&resume, &fresh) {
-            (args, _) if !args.is_empty() => previous.as_ref().map(|r| r.agent_session.clone()).unwrap_or_default(),
-            (_, Some((id, _))) => id.clone(),
-            _ => String::new(),
-        },
+        agent_session,
+        agent_session_kind,
         updated: String::new(),
     };
     // Only the default line writes `coordinator.json`; a second lane records
@@ -1454,7 +1493,16 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
     let write_view = crate::lanes::writes_default_record(&project, &target_lane.id);
     let stored = record.clone();
     let record = if write_view { project.update_coordinator_locked(|c| *c = stored)? } else { record };
-    crate::lanes::sync_instance_locked(&project, &target_lane.id, &record.pane_id, &record.agent_session, &record.profile, &name, &project::now())?;
+    crate::lanes::sync_instance_locked(
+        &project,
+        &target_lane.id,
+        &record.pane_id,
+        &record.agent_session,
+        &record.agent_session_kind,
+        &record.profile,
+        &name,
+        &project::now(),
+    )?;
     drop(lock);
 
     let mut args = base_args.clone();
@@ -1494,9 +1542,10 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
                 if crate::lanes::writes_default_record(&project, &target_lane.id) {
                     project.update_coordinator(|c| {
                         c.agent_session = session_id.clone();
+                        c.agent_session_kind = kind.clone();
                     })?;
                 }
-                crate::lanes::sync_instance(&project, &target_lane.id, &record.pane_id, &session_id, &record.profile, &name, &project::now())?;
+                crate::lanes::sync_instance(&project, &target_lane.id, &record.pane_id, &session_id, &kind, &record.profile, &name, &project::now())?;
             }
             if resume.is_empty() {
                 match &fresh {
@@ -1557,10 +1606,13 @@ fn run_here(ctx: &Ctx, herdr: &Core, project: &Project, run: HereRun<'_>) -> Res
         let (code, detected) = launch(&retry_args)?;
         if let Some(id) = minted.filter(|_| detected || code == Some(0)) {
             if run.lane_id.is_none_or(|lane| crate::lanes::writes_default_record(project, lane)) {
-                let _ = project.update_coordinator(|c| c.agent_session = id.clone());
+                let _ = project.update_coordinator(|c| {
+                    c.agent_session = id.clone();
+                    c.agent_session_kind = kind.to_string();
+                });
             }
             if let Some(lane) = run.lane_id.filter(|lane| !lane.is_empty()) {
-                let _ = crate::lanes::sync_instance(project, lane, &record.pane_id, &id, &record.profile, &record.agent_name, &project::now());
+                let _ = crate::lanes::sync_instance(project, lane, &record.pane_id, &id, kind, &record.profile, &record.agent_name, &project::now());
             }
         }
     }
@@ -1594,19 +1646,23 @@ fn adopt_here(herdr: &Core, project: &Project, record: &Coordinator, lane_id: Op
         let _ = herdr.agent_rename(&agent.pane_id, &record.agent_name);
     }
     let session_id = agent.session_id().to_string();
+    let session_kind = if agent.agent.is_empty() { record.agent.clone() } else { agent.agent.clone() };
     // The lane this run belongs to: a second lane's launch records itself in
     // `lanes.json` and leaves the default line's file alone (2026-11-26).
     if lane_id.is_none_or(|lane| crate::lanes::writes_default_record(project, lane)) {
         let _ = project.update_coordinator(|c| {
             if !session_id.is_empty() {
                 c.agent_session = session_id.clone();
+                if !session_kind.is_empty() {
+                    c.agent_session_kind = session_kind.clone();
+                }
             }
         });
     }
     if let Some(lane_id) = lane_id
         && !session_id.is_empty()
     {
-        let _ = crate::lanes::sync_instance(project, lane_id, &agent.pane_id, &session_id, &record.profile, &record.agent_name, &project::now());
+        let _ = crate::lanes::sync_instance(project, lane_id, &agent.pane_id, &session_id, &session_kind, &record.profile, &record.agent_name, &project::now());
     }
     true
 }
@@ -3434,6 +3490,24 @@ mod tests {
         // Both busy: nothing at all.
         let all_busy = vec![pane("w1:p1", "c-1", "working", 3), pane("w2:p1", "c-2", "working", 4)];
         assert!(nudge_target(&project, &all_busy, now).is_empty());
+        // A coordinator stopped in `error` (e.g. agy API failure) is still
+        // eligible for a nudge once it has sat for the idle window, while
+        // `blocked` and `working` stay excluded.
+        assert!(ready_for_nudge("error"));
+        assert!(!crate::core::ready_state("error"), "core::ready_state semantics stay unchanged");
+        assert!(!ready_for_nudge("blocked"));
+        assert!(!ready_for_nudge("working"));
+        let errored = vec![
+            LivePane {
+                agent_status_msg: "FAILED_PRECONDITION (code 400)".into(),
+                ..pane("w1:p1", "c-1", "error", 6)
+            },
+            pane("w2:p1", "c-2", "blocked", 7),
+        ];
+        let targets = nudge_target(&project, &errored, now);
+        assert_eq!(targets.keys().collect::<Vec<_>>(), ["c-1"], "{targets:?}");
+        assert_eq!(targets["c-1"].pane_id, "w1:p1");
+        assert_eq!(targets["c-1"].agent_status_msg, "FAILED_PRECONDITION (code 400)");
         // An `Ambiguous` pane has no lane and is never a target, however idle.
         let ambiguous = vec![pane("w9:p9", "", "idle", 99)];
         assert!(nudge_target(&project, &ambiguous, now).is_empty(), "no lane, no nudge");
@@ -3933,5 +4007,75 @@ mod default_line_tests {
         let (name, kind) = live_without_labels(&project, &record, &terminal, "c-1").expect("recognized as coordinator");
         assert_eq!(name, "hpc-demo");
         assert_eq!(kind, "agy");
+    }
+
+    #[test]
+    fn open_under_agy_guards_against_stale_pi_and_cross_harness_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = crate::project::create(&root, "demo", vec![]).unwrap();
+        let fake = crate::fake_hc::FakeCore::new();
+        let as_agy = OpenOptions { profile: Some("agy".into()), ..OpenOptions::default() };
+        let last_launch = |fake: &crate::fake_hc::FakeCore| -> String {
+            fake.calls
+                .borrow()
+                .iter()
+                .rev()
+                .find(|call| call.contains("hp-agent"))
+                .cloned()
+                .unwrap_or_else(|| panic!("no agent was launched: {:?}", fake.calls.borrow()))
+        };
+
+        // Case 1: in-place profile edit from pi -> agy leaving a pi UUIDv7 (legacy record with empty agent_session_kind).
+        let stale_pi_v7 = "01a1fc05-6265-740e-b957-dd416decd412";
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+        crate::lanes::Registry::update(&project, |registry| {
+            registry.lanes[0].profile = "agy".into();
+            registry.lanes[0].agent_session = stale_pi_v7.into();
+            registry.lanes[0].agent_session_kind.clear();
+        })
+        .unwrap();
+
+        open(&ctx(home.path(), &root, &fake), "demo", &as_agy).unwrap();
+        let line = last_launch(&fake);
+        assert!(!line.contains("--conversation"), "must not pass stale pi UUIDv7 to agy: {line}");
+        assert!(!line.contains(stale_pi_v7), "must not pass stale pi UUIDv7: {line}");
+        let lane = crate::lanes::Registry::load(&project).unwrap().get("c-1").cloned().unwrap();
+        assert_eq!(lane.agent_session, "", "stale session id is cleared on fresh agy start");
+        assert_eq!(lane.agent_session_kind, "");
+
+        // Case 2: valid UUIDv4 recorded under another harness (`agent_session_kind == "claude"`) must NOT resume under `agy`.
+        let pane = project.coordinator().unwrap().pane_id;
+        fake.terminals.borrow_mut().retain(|t| t.name != pane && t.address != pane);
+        let other_harness_uuidv4 = "58210f08-dbe3-4016-ab49-8d8d93ec6f4e";
+        crate::lanes::Registry::update(&project, |registry| {
+            registry.lanes[0].profile = "agy".into();
+            registry.lanes[0].agent_session = other_harness_uuidv4.into();
+            registry.lanes[0].agent_session_kind = "claude".into();
+        })
+        .unwrap();
+
+        open(&ctx(home.path(), &root, &fake), "demo", &as_agy).unwrap();
+        let line = last_launch(&fake);
+        assert!(!line.contains("--conversation"), "must refuse UUIDv4 recorded under claude: {line}");
+        assert!(!line.contains(other_harness_uuidv4), "must not pass claude session to agy: {line}");
+
+        // Case 3: valid UUIDv4 recorded under `agy` DOES resume with `--conversation <uuidv4>`.
+        let pane = project.coordinator().unwrap().pane_id;
+        fake.terminals.borrow_mut().retain(|t| t.name != pane && t.address != pane);
+        let agy_uuidv4 = "cdc0a506-f69e-4fa1-85e6-714da113562b";
+        crate::lanes::Registry::update(&project, |registry| {
+            registry.lanes[0].profile = "agy".into();
+            registry.lanes[0].agent_session = agy_uuidv4.into();
+            registry.lanes[0].agent_session_kind = "agy".into();
+        })
+        .unwrap();
+
+        open(&ctx(home.path(), &root, &fake), "demo", &as_agy).unwrap();
+        let line = last_launch(&fake);
+        assert!(line.contains("--conversation") && line.contains(agy_uuidv4), "valid agy UUIDv4 resumes: {line}");
+        let lane = crate::lanes::Registry::load(&project).unwrap().get("c-1").cloned().unwrap();
+        assert_eq!(lane.agent_session, agy_uuidv4);
+        assert_eq!(lane.agent_session_kind, "agy");
     }
 }

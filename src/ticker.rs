@@ -1479,7 +1479,16 @@ fn discover_record(ctx: &Ctx, project: &Project, sessions: &mut Sessions) -> Res
                 .find(|lane| lane.pane_id == found.pane_id)
                 .filter(|lane| !crate::lanes::writes_default_record(project, &lane.id))
             {
-                crate::lanes::sync_instance(project, &lane.id, &found.pane_id, &found.agent_session, &lane.profile, "", &project::now())?;
+                crate::lanes::sync_instance(
+                    project,
+                    &lane.id,
+                    &found.pane_id,
+                    &found.agent_session,
+                    &found.agent_session_kind,
+                    &lane.profile,
+                    "",
+                    &project::now(),
+                )?;
                 return Ok(Some(found));
             }
             return project.update_coordinator(|c| *c = found).map(Some);
@@ -1655,7 +1664,8 @@ fn thread_pass(project: &Project, herdr: &Core, socket: &str, threads: &[thread:
         let group = if delivered { thread::Group::Working } else { thread::group(&after, &live, now) };
         if !t.last_group.is_empty() && group.token() != t.last_group {
             let note = if !live.pane_exists { "pane closed".to_string() } else if state.is_empty() { "no agent".to_string() } else { state.clone() };
-            pass.transitions.push(Transition { id: t.id.clone(), to: group, note });
+            let detail = if state == "error" { live.agent_status_msg.clone() } else { String::new() };
+            pass.transitions.push(Transition { id: t.id.clone(), to: group, note, detail });
         }
         let line = crate::labels::state_line(group, &after, &live, now);
         let activity = live.self_report.as_ref().map(|r| r.activity.clone()).unwrap_or_default();
@@ -1683,7 +1693,7 @@ fn thread_pass(project: &Project, herdr: &Core, socket: &str, threads: &[thread:
         // A thread sitting idle with a failed retry on its pane has lost its
         // turn: no report is coming, so it is reported for the coordinator
         // instead.
-        if live.pane_exists && state == "idle"
+        if live.pane_exists && matches!(state.as_str(), "idle" | "done" | "error")
             && let Some(line) = crate::stuck::retry_failure(&herdr.agent_screen(&t.pane_id).unwrap_or_default())
         {
             pass.stuck.push(crate::steps::Stuck { id: t.id.clone(), pane: t.pane_id.clone(), line });
@@ -1863,11 +1873,16 @@ fn tick_cheap_body(ctx: &Ctx, project: &Project, sessions: &mut Sessions, state:
         .iter()
         .find(|c| c.pane_id == record.pane_id && (c.lane.is_empty() || c.lane == own_lane))
         && !primary.agent_session.is_empty()
-        && (primary.agent_session != record.agent_session || primary.agent != record.agent)
+        && (primary.agent_session != record.agent_session
+            || primary.agent != record.agent
+            || (!primary.agent.is_empty() && record.agent_session_kind != primary.agent))
     {
         let (session_id, kind) = (primary.agent_session.clone(), primary.agent.clone());
         project.update_coordinator(|c| {
             c.agent_session = session_id;
+            if !kind.is_empty() {
+                c.agent_session_kind = kind.clone();
+            }
             c.agent = kind;
         })?;
     }
@@ -3293,5 +3308,54 @@ mod tests {
         let size = std::fs::metadata(&log.path).unwrap().len();
         assert!(size <= LOG_CAP, "{size}");
         assert!(size > LOG_CAP / 4);
+    }
+
+    #[test]
+    fn tick_overwrites_stale_agent_session_with_live_hp_session() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        let core = crate::fake_hc::FakeCore::new();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let stale_pi = "01a1fc05-6265-740e-b957-dd416decd412";
+        let live_agy = "cdc0a506-f69e-4fa1-85e6-714da113562b";
+        let term = core.terminal(
+            "hp-demo-1",
+            &dir,
+            &[
+                ("hp_agent", "hpc-demo"),
+                ("hp_kind", "agy"),
+                ("hp_project", "demo"),
+                ("hp_lane", "c-1"),
+                ("hp_session", live_agy),
+            ],
+        );
+        core.set_status(&term.name, "idle");
+        project
+            .update_coordinator(|c| {
+                c.pane_id = term.name.clone();
+                c.agent_name = "hpc-demo".into();
+                c.cwd = dir.clone();
+                c.agent = "pi".into();
+                c.profile = "agy".into();
+                c.agent_session = stale_pi.into();
+                c.agent_session_kind = "pi".into();
+            })
+            .unwrap();
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+
+        let env = Env::for_test(home.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.clone(), config_dir: home.path().join("cfg"), runner: &core, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+        tick_with(&ctx, &Log::at(home.path().join("tick.log")), &mut memory, &mut Timings::off());
+
+        let record: project::Coordinator = project::read_json(&project.state_dir().join("coordinator.json")).unwrap();
+        assert_eq!(record.agent_session, live_agy, "coordinator.json must overwrite stale non-empty agent_session with live hp_session");
+        assert_eq!(record.agent_session_kind, "agy");
+        assert_eq!(record.agent, "agy");
+
+        let lane = crate::lanes::Registry::load(&project).unwrap().get("c-1").cloned().unwrap();
+        assert_eq!(lane.agent_session, live_agy, "lanes.json must overwrite stale non-empty agent_session with live hp_session");
+        assert_eq!(lane.agent_session_kind, "agy");
     }
 }

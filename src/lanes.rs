@@ -239,6 +239,11 @@ pub struct Lane {
     /// shared `coordinator.json` name stands in for it then.
     pub agent_name: String,
     pub agent_session: String,
+    /// The harness kind that produced `agent_session` (e.g. `"pi"`, `"agy"`).
+    /// Empty on older records; guards against passing a session from one
+    /// harness to another when `profile` changes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_session_kind: String,
     /// When `hp lane close` ran.
     pub closed: String,
     /// When the lane last did anything: the default-lane election of §6.4
@@ -314,6 +319,7 @@ impl Registry {
                 pane_id: record.pane_id.clone(),
                 agent_name: record.agent_name.clone(),
                 agent_session: record.agent_session.clone(),
+                agent_session_kind: record.agent_session_kind.clone(),
                 closed: String::new(),
                 last_active: record.updated.clone(),
             }],
@@ -605,6 +611,7 @@ impl Registry {
             agent: shared.agent,
             profile: lane.profile.clone(),
             agent_session: lane.agent_session.clone(),
+            agent_session_kind: lane.agent_session_kind.clone(),
             updated: lane.last_active.clone(),
         }
     }
@@ -634,6 +641,7 @@ impl Registry {
                     pane_id: agent.pane_id.clone(),
                     agent: agent.agent.clone(),
                     agent_status: agent.agent_status.clone(),
+                    agent_status_msg: agent.agent_status_msg.clone(),
                     workspace_id: agent.workspace_id.clone(),
                     resolution,
                 })
@@ -1026,6 +1034,7 @@ pub struct Sighting {
     pub workspace_id: String,
     pub agent: String,
     pub agent_status: String,
+    pub agent_status_msg: String,
     pub resolution: LaneResolution,
 }
 
@@ -1173,11 +1182,17 @@ impl View {
             .iter()
             .map(|s| {
                 let who = if s.pane_id == self.this_pane { "this pane" } else { "other pane" };
+                let err_note = if s.agent_status == "error" {
+                    let msg = s.agent_status_msg.trim();
+                    if msg.is_empty() { ", error".to_string() } else { format!(", error: {msg}") }
+                } else {
+                    String::new()
+                };
                 match &s.resolution {
                     LaneResolution::Known { lane, rule } => {
                         let closed = self.registry.get(lane).is_some_and(|l| !l.is_open());
                         format!(
-                            "{} ({}, lane {lane}{}, {who})",
+                            "{} ({}, lane {lane}{}, {who}{err_note})",
                             s.pane_id,
                             rule.as_str(),
                             if closed { ", closed" } else { "" }
@@ -1186,7 +1201,7 @@ impl View {
                     LaneResolution::Ambiguous { reason } => format!("{} (ambiguous: {reason})", s.pane_id),
                     // A pane in the project folder no lane can claim: §5.4's
                     // fourth rule word, printed rather than hidden.
-                    LaneResolution::None => format!("{} (none, no lane, {who})", s.pane_id),
+                    LaneResolution::None => format!("{} (none, no lane, {who}{err_note})", s.pane_id),
                 }
             })
             .collect()
@@ -1526,11 +1541,14 @@ pub fn sync_instance(
     lane_id: &str,
     pane_id: &str,
     agent_session: &str,
+    agent_session_kind: &str,
     profile: &str,
     agent_name: &str,
     last_active: &str,
 ) -> Result<()> {
-    Registry::update(project, |registry| set_instance(registry, lane_id, pane_id, agent_session, profile, agent_name, last_active))?;
+    Registry::update(project, |registry| {
+        set_instance(registry, lane_id, pane_id, agent_session, agent_session_kind, profile, agent_name, last_active)
+    })?;
     Ok(())
 }
 
@@ -1543,6 +1561,7 @@ pub fn sync_instance_locked(
     lane_id: &str,
     pane_id: &str,
     agent_session: &str,
+    agent_session_kind: &str,
     profile: &str,
     agent_name: &str,
     last_active: &str,
@@ -1553,7 +1572,7 @@ pub fn sync_instance_locked(
     let Some(mut registry) = Registry::load(project) else {
         return Ok(());
     };
-    set_instance(&mut registry, lane_id, pane_id, agent_session, profile, agent_name, last_active);
+    set_instance(&mut registry, lane_id, pane_id, agent_session, agent_session_kind, profile, agent_name, last_active);
     registry.save(project)
 }
 
@@ -1562,6 +1581,7 @@ fn set_instance(
     lane_id: &str,
     pane_id: &str,
     agent_session: &str,
+    agent_session_kind: &str,
     profile: &str,
     agent_name: &str,
     last_active: &str,
@@ -1572,6 +1592,7 @@ fn set_instance(
         // exactly as `coordinator.json` is replaced: otherwise `--new`
         // would inherit a retired coordinator's session id.
         lane.agent_session = agent_session.to_string();
+        lane.agent_session_kind = if agent_session.is_empty() { String::new() } else { agent_session_kind.to_string() };
         if !agent_name.is_empty() {
             lane.agent_name = agent_name.to_string();
         }
@@ -1693,6 +1714,9 @@ pub fn refresh_instances(project: &Project, panes: &[crate::coordinator::LivePan
         lane.pane_id = pane.pane_id.clone();
         if !pane.agent_session.is_empty() {
             lane.agent_session = pane.agent_session.clone();
+            if !pane.agent.is_empty() {
+                lane.agent_session_kind = pane.agent.clone();
+            }
         }
         lane.last_active = now.to_string();
     }
@@ -1788,12 +1812,14 @@ pub fn lane_adopt(ctx: &Ctx, project: Option<&str>, handle: &str) -> Result<()> 
         eprintln!("could not rename pane {pane} to `{agent_name}` ({error})");
     }
     let session_id = agent.session_id().to_string();
+    let session_kind = if session_id.is_empty() { String::new() } else { agent.agent.clone() };
     let now = project::now();
     Registry::update(&project, |registry| {
         if let Some(record) = registry.lanes.iter_mut().find(|record| record.id == lane.id) {
             record.pane_id = pane.clone();
             record.agent_name = agent_name.clone();
             record.agent_session = session_id.clone();
+            record.agent_session_kind = session_kind.clone();
             record.last_active = now.clone();
         }
         if one_lane {
@@ -1816,6 +1842,7 @@ pub fn lane_adopt(ctx: &Ctx, project: Option<&str>, handle: &str) -> Result<()> 
                 agent: agent.agent.clone(),
                 profile: lane.profile.clone(),
                 agent_session: session_id.clone(),
+                agent_session_kind: session_kind.clone(),
                 updated: String::new(),
             }
         })?;
@@ -1878,6 +1905,7 @@ pub fn lane_assign(ctx: &Ctx, project: &Project, handle: &str, pane: &str) -> Re
     }
     let old_pane = lane.pane_id.clone();
     let session_id = agent.session_id().to_string();
+    let session_kind = if session_id.is_empty() { String::new() } else { agent.agent.clone() };
     let now = project::now();
     Registry::update(project, |registry| {
         if let Some(record) = registry.lanes.iter_mut().find(|record| record.id == lane.id) {
@@ -1886,6 +1914,7 @@ pub fn lane_assign(ctx: &Ctx, project: &Project, handle: &str, pane: &str) -> Re
                 record.agent_name = agent.name.clone();
             }
             record.agent_session = session_id.clone();
+            record.agent_session_kind = session_kind.clone();
             record.last_active = now.clone();
         }
     })?;
@@ -1902,10 +1931,12 @@ pub fn lane_assign(ctx: &Ctx, project: &Project, handle: &str, pane: &str) -> Re
     if registry.is_default(&lane.id) {
         let agent_name = agent.name.clone();
         let session_id = agent.session_id().to_string();
+        let session_kind = if session_id.is_empty() { String::new() } else { agent.agent.clone() };
         project.update_coordinator(|record| {
             record.pane_id = pane.to_string();
             record.agent_name = agent_name;
             record.agent_session = session_id;
+            record.agent_session_kind = session_kind;
             if !agent.agent.is_empty() {
                 record.agent = agent.agent.clone();
             }
@@ -3423,5 +3454,18 @@ mod tests {
         let (_world2, plain) = temp_project("plain");
         crate::thread::allocate(&plain, |t| t.status = crate::thread::Status::Open).unwrap();
         assert!(orphan_lanes(&plain, &[]).is_empty());
+    }
+
+    #[test]
+    fn identity_line_shows_coordinator_error_msg_without_changing_normal_states() {
+        let registry = reg(vec![lane_at("c-1", "default", "w1:p1", "sess-1")], "c-1", 2);
+        let mut agent = claiming("w1:p1", HOME, "c-1");
+        agent.agent_status = "error".into();
+        agent.agent_status_msg = "FAILED_PRECONDITION (code 400)".into();
+        let line = identity_line(&view(&registry, vec![agent], "w1:p1", true));
+        assert_eq!(
+            line,
+            "Coordinators: w1:p1 (token, lane c-1, this pane, error: FAILED_PRECONDITION (code 400)) · default lane c-1\n"
+        );
     }
 }

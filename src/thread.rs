@@ -687,6 +687,8 @@ pub struct Live {
     pub pane_exists: bool,
     /// `None` when no agent is detected in the pane.
     pub agent_state: Option<String>,
+    /// Optional status summary from OSC 7501 `status.msg` (e.g. `agy` API error).
+    pub agent_status_msg: String,
     /// How long the agent has been in that state.
     pub state_secs: i64,
     /// The agent's own report (built-in progress), for local panes only.
@@ -755,11 +757,18 @@ pub fn group(thread: &Thread, live: &Live, now: jiff::Timestamp) -> Group {
     if (new_report || (has_report && pr_open)) && !thread.prompt_pending && state != Some("working") {
         return Group::ReadyForReview;
     }
-    // 6: working by the harness or by its own report.
+    // 6: the harness reported an error (e.g. agy OSC 7501 state=error).
+    // Checked after rule 5 so a thread with a new report stays ReadyForReview,
+    // and before `self_working` so a recent progress report cannot mask an
+    // immediate API error.
+    if state == Some("error") && !thread.prompt_pending {
+        return Group::WaitingOnYou;
+    }
+    // 7: working by the harness or by its own report.
     if matches!(state, Some("working") | Some("blocked")) || thread.prompt_pending || live.self_working() {
         return Group::Working;
     }
-    // 7
+    // 8
     Group::Idle
 }
 
@@ -801,6 +810,7 @@ pub fn live_state(thread: &Thread, agents: &[Agent], panes: &[Pane], now: jiff::
     // A pane whose ids match but which holds someone else's agent is not ours.
     let foreign = agent.is_none() && agents.iter().any(|a| a.pane_id == thread.pane_id) && thread.kind != Kind::Adopted;
     let agent_state = agent.map(|a| a.agent_status.clone());
+    let agent_status_msg = agent.map(|a| a.agent_status_msg.clone()).unwrap_or_default();
     let state_secs = match &agent_state {
         Some(state) if *state == thread.last_state => seconds_since(&thread.last_state_change, now),
         _ => 0,
@@ -808,6 +818,7 @@ pub fn live_state(thread: &Thread, agents: &[Agent], panes: &[Pane], now: jiff::
     Live {
         pane_exists: pane_exists && !foreign,
         agent_state,
+        agent_status_msg,
         state_secs,
         self_report: None,
         report_age_secs: 0,
@@ -1113,6 +1124,35 @@ mod tests {
         assert_eq!(group(&open_thread(), &reported("Done", true, 5, "idle"), now()), Group::Idle);
         // A new report beats self-reported progress.
         assert_eq!(group(&t, &reported("Polishing", false, 5, "idle"), now()), Group::ReadyForReview);
+    }
+
+    #[test]
+    fn error_state_waits_on_you_unless_a_new_report_exists() {
+        let err = Live {
+            agent_status_msg: "FAILED_PRECONDITION (code 400): User location is not supported.".into(),
+            ..live(Some("error"), 0)
+        };
+        assert_eq!(group(&open_thread(), &err, now()), Group::WaitingOnYou);
+        // An acked old report does not hide a fresh error on a follow-up turn.
+        let acked = Thread { report_hash: "h".into(), acked_report_hash: "h".into(), ..open_thread() };
+        assert_eq!(group(&acked, &err, now()), Group::WaitingOnYou);
+        // A recent self-report does not mask an immediate API error.
+        assert_eq!(group(&open_thread(), &reported("Writing code", false, 5, "error"), now()), Group::WaitingOnYou);
+        // A new unacked report still goes to ReadyForReview.
+        let with_new = Thread { report_hash: "h".into(), ..open_thread() };
+        assert_eq!(group(&with_new, &err, now()), Group::ReadyForReview);
+        // live_state carries agent_status_msg from the matched Agent.
+        let t = Thread { pane_id: "w2:p1".into(), cwd: "/w".into(), ..open_thread() };
+        let a = Agent {
+            pane_id: "w2:p1".into(),
+            cwd: "/w".into(),
+            agent_status: "error".into(),
+            agent_status_msg: "code 400".into(),
+            ..Agent::default()
+        };
+        let seen = live_state(&t, &[a], &[], now());
+        assert_eq!(seen.agent_state.as_deref(), Some("error"));
+        assert_eq!(seen.agent_status_msg, "code 400");
     }
 
     #[test]

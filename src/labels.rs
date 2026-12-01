@@ -44,6 +44,10 @@ pub fn state_line(group: Group, thread: &Thread, live: &Live, now: jiff::Timesta
         Group::WaitingOnYou if !live.pane_exists => Some("pane closed".to_string()),
         Group::WaitingOnYou if thread.status == crate::thread::Status::Failed => Some("failed".to_string()),
         Group::WaitingOnYou if live.agent_state.as_deref() == Some("blocked") => Some("blocked".to_string()),
+        Group::WaitingOnYou if live.agent_state.as_deref() == Some("error") => {
+            let msg = live.agent_status_msg.trim();
+            if msg.is_empty() { Some("error".to_string()) } else { Some(format!("error: {msg}")) }
+        }
         Group::WaitingOnYou => activity.map(str::to_string),
         Group::ReadyForReview | Group::Landing => pr.or_else(|| Some("report".into())),
         Group::Working => match (&live.self_report, activity) {
@@ -255,5 +259,20 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let project = crate::project::create(&root.path().join("root"), "demo", vec![]).unwrap();
         assert_eq!(coordinator_display(&project, None), "Demo", "a project with no lane registry reads as before");
+    }
+
+    #[test]
+    fn state_line_shows_agent_error_and_status_msg() {
+        let now: jiff::Timestamp = "2026-12-01T12:00:00Z".parse().unwrap();
+        let thread = Thread { id: "t-0125".into(), ..Thread::default() };
+        let with_msg = Live {
+            pane_exists: true,
+            agent_state: Some("error".into()),
+            agent_status_msg: "FAILED_PRECONDITION (code 400)".into(),
+            ..Live::default()
+        };
+        assert_eq!(state_line(Group::WaitingOnYou, &thread, &with_msg, now), "needs you · error: FAILED_PRECONDITION (code 400)");
+        let bare = Live { pane_exists: true, agent_state: Some("error".into()), ..Live::default() };
+        assert_eq!(state_line(Group::WaitingOnYou, &thread, &bare, now), "needs you · error");
     }
 }

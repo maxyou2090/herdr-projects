@@ -38,6 +38,9 @@ pub const END_POLL: Duration = Duration::from_millis(100);
 /// herdr-core 0.1.21 is the first release this binary was written against.
 pub const MIN_VERSION: Version = Version(0, 1, 21);
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Short timeout for opportunistic `hp_session` sync from environment variables
+/// so an unreachable or slow core never stalls an `hp` subcommand.
+const SESSION_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
 pub const AGENT_START_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long `agent_prompt_confirmed` lets core watch for the turn to start.
 pub const PROMPT_WAIT: Duration = Duration::from_secs(8);
@@ -184,6 +187,8 @@ pub struct Agent {
     pub agent: String,
     #[serde(default)]
     pub agent_status: String,
+    #[serde(default)]
+    pub agent_status_msg: String,
     #[serde(default)]
     pub cwd: String,
     #[serde(default)]
@@ -371,6 +376,15 @@ struct TermStatus {
     /// label went missing. `Option` because core can answer `null`.
     #[serde(default)]
     app: Option<String>,
+    /// Optional status summary reported over OSC 7501 (e.g. `agy` API error
+    /// details when `state == "error"`). `Option` because core can omit it or
+    /// answer `null`.
+    #[serde(default)]
+    msg: Option<String>,
+}
+
+fn clean_status_msg(msg: Option<&str>) -> String {
+    msg.unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl Term {
@@ -524,6 +538,25 @@ pub fn session_key(raw: &str) -> String {
     }
 }
 
+/// When `hp` runs inside an `agy` child shell in a herdr-core terminal
+/// (`HC_TERMINAL_ID` and `ANTIGRAVITY_CONVERSATION_ID` both set and non-empty),
+/// mirror the conversation id onto the terminal's `hp_session` label so the
+/// ticker syncs it into `lanes.json` and `coordinator.json`.
+///
+/// Best-effort: if the label already holds the same value, or `hc` is
+/// unreachable / errors / times out, this returns `false` silently and never
+/// blocks or fails the main command.
+pub fn sync_agy_session(ctx: &crate::paths::Ctx) -> bool {
+    let Some(terminal) = ctx.env.this_terminal() else {
+        return false;
+    };
+    let Some(conversation_id) = ctx.env.agy_conversation_id() else {
+        return false;
+    };
+    let herdr = Core::new(ctx.env.hc_bin(), ctx.env.this_session(), ctx.runner);
+    herdr.sync_session_label(terminal, conversation_id).unwrap_or(false)
+}
+
 impl<'a> Core<'a> {
     pub fn new(bin: impl Into<String>, session: impl std::fmt::Display, runner: &'a dyn Runner) -> Self {
         let raw = session.to_string();
@@ -674,6 +707,41 @@ impl<'a> Core<'a> {
         self.label(pane, &pairs)
     }
 
+    /// Opportunistically writes `hp_session=<session_id>` onto `pane` when its
+    /// current `hp_session` label differs. Returns `Ok(true)` when a write was
+    /// performed, `Ok(false)` when already up to date or skipped. Uses a short
+    /// timeout so a slow or unreachable core never stalls an `hp` subcommand.
+    pub fn sync_session_label(&self, pane: &str, session_id: &str) -> Result<bool, CoreError> {
+        let pane = pane.trim();
+        let session_id = session_id.trim();
+        if pane.is_empty() || session_id.is_empty() || session_id.starts_with('-') {
+            return Ok(false);
+        }
+        let current = match view::term(&self.session, pane) {
+            Some(term) => term,
+            None => {
+                let result = self.json(&["get", pane], SESSION_SYNC_TIMEOUT)?;
+                let term: Term = serde_json::from_value(result).map_err(|e| CoreError {
+                    code: "failed".into(),
+                    message: format!("`hc get {pane}` reply changed: {e}"),
+                })?;
+                view::put_term(&self.session, pane, &term);
+                term
+            }
+        };
+        if current.label(L_SESSION) == session_id {
+            return Ok(false);
+        }
+        let pair = format!("{L_SESSION}={session_id}");
+        self.json(&["label", pane, &pair], SESSION_SYNC_TIMEOUT).map(|_| ())?;
+        view::relabel(&self.session, pane, &[(L_SESSION, session_id)]);
+        let pane_id = current.pane_id();
+        if !pane_id.is_empty() && pane_id != pane {
+            view::relabel(&self.session, &pane_id, &[(L_SESSION, session_id)]);
+        }
+        Ok(true)
+    }
+
     pub fn pane_list(&self) -> Result<Vec<Pane>, CoreError> {
         Ok(self
             .terminals()?
@@ -705,6 +773,7 @@ impl<'a> Core<'a> {
                     name: t.label(L_AGENT),
                     agent: t.label(L_KIND),
                     agent_status: if t.reported { status.state.clone() } else { String::new() },
+                    agent_status_msg: if t.reported { clean_status_msg(status.msg.as_deref()) } else { String::new() },
                     cwd: t.cwd(),
                     foreground_cwd: t.cwd(),
                     terminal_id: t.address.clone(),
@@ -1292,6 +1361,7 @@ impl<'a> Core<'a> {
             name: term.label(L_AGENT),
             agent: term.label(L_KIND),
             agent_status: if term.reported { status.state.clone() } else { String::new() },
+            agent_status_msg: if term.reported { clean_status_msg(status.msg.as_deref()) } else { String::new() },
             cwd: term.cwd(),
             foreground_cwd: term.cwd(),
             terminal_id: term.address.clone(),
@@ -1691,5 +1761,90 @@ mod tests {
         let herdr = Core::new("hc", "", &runner);
         let fate = herdr.terminal_fate("hpc-demo").unwrap();
         assert_eq!(fate.status_app, "agy");
+    }
+
+    #[test]
+    fn agent_list_reads_osc_7501_error_status_and_msg() {
+        let fake = crate::fake_hc::FakeCore::new();
+        let herdr = Core::new("hc", "", &fake);
+        fake.terminal("hp-demo-1", "/w", &[(L_AGENT, "t-0125"), (L_KIND, "agy")]);
+        fake.set_status_msg("hp-demo-1", "error", "FAILED_PRECONDITION (code 400):\n  User location is not supported.");
+
+        let agents = herdr.agent_list().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].agent_status, "error");
+        assert_eq!(agents[0].agent_status_msg, "FAILED_PRECONDITION (code 400): User location is not supported.");
+        assert!(!agents[0].ready(), "error is not a ready_state");
+
+        fake.set_status("hp-demo-1", "done");
+        let agents = herdr.agent_list().unwrap();
+        assert_eq!(agents[0].agent_status, "done");
+        assert_eq!(agents[0].agent_status_msg, "");
+        assert!(agents[0].ready());
+    }
+
+    #[test]
+    fn sync_agy_session_writes_hp_session_and_skips_when_unchanged_or_unreachable() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = crate::fake_hc::FakeCore::new();
+        let term = fake.terminal("hp-demo-1", home.path().to_str().unwrap(), &[(L_AGENT, "hpc-demo"), (L_KIND, "agy")]);
+        let conv = "cdc0a506-f69e-4fa1-85e6-714da113562b";
+
+        // Missing env vars: zero `hc` calls.
+        let env_missing = crate::paths::Env::for_test(home.path(), &[("HC_TERMINAL_ID", term.address.as_str())]);
+        let ctx_missing = crate::paths::Ctx {
+            env: &env_missing,
+            root: home.path().join("root"),
+            config_dir: home.path().join("cfg"),
+            runner: &fake,
+            detached_ticker: false,
+        };
+        assert!(!sync_agy_session(&ctx_missing));
+        assert!(fake.calls.borrow().is_empty(), "must not invoke hc when ANTIGRAVITY_CONVERSATION_ID is unset");
+
+        // Both set: writes `hp_session=<conv>`.
+        view::forget();
+        let env = crate::paths::Env::for_test(
+            home.path(),
+            &[("HC_TERMINAL_ID", term.address.as_str()), ("ANTIGRAVITY_CONVERSATION_ID", conv)],
+        );
+        let ctx = crate::paths::Ctx {
+            env: &env,
+            root: home.path().join("root"),
+            config_dir: home.path().join("cfg"),
+            runner: &fake,
+            detached_ticker: false,
+        };
+        assert!(sync_agy_session(&ctx), "first sync writes hp_session");
+        let label_val = fake
+            .terminals
+            .borrow()
+            .iter()
+            .find(|t| t.address == term.address)
+            .unwrap()
+            .labels
+            .get(L_SESSION)
+            .cloned();
+        assert_eq!(label_val.as_deref(), Some(conv));
+
+        // Second call with the same value (even after cache cleared): reads once, does NOT write again.
+        view::forget();
+        let before_labels = fake.calls.borrow().iter().filter(|c| c.contains(" label ")).count();
+        assert!(!sync_agy_session(&ctx), "already matching label must not rewrite");
+        let after_labels = fake.calls.borrow().iter().filter(|c| c.contains(" label ")).count();
+        assert_eq!(before_labels, after_labels, "no redundant `hc label` call when unchanged");
+
+        // Unreachable / failing `hc`: silently returns false without error.
+        view::forget();
+        let failing = crate::runner::fake::FakeRunner::new();
+        failing.on("hc", crate::runner::fake::fail(1, "server not running"));
+        let ctx_fail = crate::paths::Ctx {
+            env: &env,
+            root: home.path().join("root"),
+            config_dir: home.path().join("cfg"),
+            runner: &failing,
+            detached_ticker: false,
+        };
+        assert!(!sync_agy_session(&ctx_fail), "unreachable hc must be ignored silently");
     }
 }

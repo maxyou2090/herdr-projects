@@ -83,7 +83,17 @@ pub fn resume_args(kind: &str, id: &str) -> Option<Vec<String>> {
         // exits, and leaves the pane at a shell — while `hp-agent` had already
         // reported a status, so `open` believed it started (2026-11-21).
         "pi" => vec![if is_minted_session(id) { "--session-id".into() } else { "--session".into() }, id.into()],
-        "agy" | "letta" => vec!["--conversation".into(), id.into()],
+        // `agy --conversation <id>` silently ignores unknown ids (printing a
+        // warning and staying alive with a fresh UUIDv4 on the first message).
+        // `agy` only generates UUIDv4 ids, while leftover `pi` records carry
+        // `hp-*` minted ids, `.jsonl` paths, or UUIDv7 ids — reject all of them.
+        "agy" => {
+            if !is_agy_session_id(id) {
+                return None;
+            }
+            vec!["--conversation".into(), id.into()]
+        }
+        "letta" => vec!["--conversation".into(), id.into()],
         "mastracode" => vec!["--thread".into(), id.into()],
         _ => return None,
     };
@@ -96,6 +106,38 @@ pub fn resume_args(kind: &str, id: &str) -> Option<Vec<String>> {
 /// the shape answers: an id never holds a separator, a path always does.
 pub fn is_minted_session(value: &str) -> bool {
     value.starts_with("hp-") && !value.contains('/') && !value.contains('\\')
+}
+
+/// Whether `value` is a canonical 36-character RFC 4122 / RFC 9562 UUID
+/// (`8-4-4-4-12` ASCII hex digits separated by `-`).
+pub fn is_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        let dash = matches!(i, 8 | 13 | 18 | 23);
+        if dash {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `value` is a canonical UUIDv4 (version nibble `'4'`, RFC 4122
+/// variant nibble `'8'|'9'|'a'|'b'`), which is the format `agy` generates for
+/// conversations. Rejects `hp-*` minted ids, paths, non-UUID strings, and
+/// `pi`'s UUIDv7 session ids (`xxxxxxxx-xxxx-7xxx-...`).
+pub fn is_agy_session_id(value: &str) -> bool {
+    if !is_uuid(value) {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    bytes[14] == b'4' && matches!(bytes[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
 }
 
 /// The arguments that open the session `id` for `kind`, creating it when it does
@@ -262,5 +304,35 @@ mod tests {
         assert_eq!(canonical_kind("agy"), "agy");
         assert_eq!(canonical_kind("claude"), "claude");
         assert_eq!(canonical_kind(""), "");
+    }
+
+    #[test]
+    fn agy_resume_args_only_accepts_uuid_v4() {
+        let valid_lower = "cdc0a506-f69e-4fa1-85e6-714da113562b";
+        let valid_upper = "58210F08-DBE3-4016-AB49-8D8D93EC6F4E";
+        assert_eq!(resume_args("agy", valid_lower).unwrap(), ["--conversation", valid_lower]);
+        assert_eq!(resume_args("agy", valid_upper).unwrap(), ["--conversation", valid_upper]);
+        assert!(is_agy_session_id(valid_lower) && is_agy_session_id(valid_upper));
+
+        // Leftover pi UUIDv7, minted hp-* id, paths, flags, and malformed strings are rejected.
+        for bad in [
+            "01a1fc05-6265-740e-b957-dd416decd412",
+            "01a1fc04-9f81-74e7-aad1-c38bab990b44",
+            "hp-0123456789ab",
+            "/Users/maxyou/.pi/agent/sessions/demo.jsonl",
+            "C:\\sessions\\demo.jsonl",
+            "abc",
+            "--conversation",
+            "",
+            // Wrong variant nibble (not 8/9/a/b)
+            "cdc0a506-f69e-4fa1-05e6-714da113562b",
+            // Non-hex char
+            "gdc0a506-f69e-4fa1-85e6-714da113562b",
+        ] {
+            assert_eq!(resume_args("agy", bad), None, "must reject `{bad}`");
+            assert!(!is_agy_session_id(bad), "must not match agy UUIDv4: `{bad}`");
+        }
+        // `is_uuid` still recognizes UUIDv7 as a valid UUID even though `agy` rejects it.
+        assert!(is_uuid("01a1fc05-6265-740e-b957-dd416decd412"));
     }
 }

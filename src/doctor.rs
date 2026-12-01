@@ -453,10 +453,20 @@ fn report(
                 let (Ok((settings, _)), Ok(safety)) = (project.read_project_md(), project.safety(config_dir)) else {
                     continue;
                 };
+                let mut coordinator_kind = None;
                 for role in [crate::profiles::Role::Thread, crate::profiles::Role::Coordinator] {
-                    if let Err(error) = crate::profiles::resolve(&config, &safety, &settings, role, None, slug) {
-                        check(&mut out, Some(false), &format!("profiles {slug}"), format!("{} {error:#}", role.default_key()));
+                    match crate::profiles::resolve(&config, &safety, &settings, role, None, slug) {
+                        Ok(resolved) if role == crate::profiles::Role::Coordinator => {
+                            coordinator_kind = Some(resolved.agent().to_string());
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            check(&mut out, Some(false), &format!("profiles {slug}"), format!("{} {error:#}", role.default_key()));
+                        }
                     }
+                }
+                if let Some((mark, detail)) = stale_sessions_line(&project, &config, coordinator_kind.as_deref(), fix) {
+                    check(&mut out, mark, &format!("sessions {slug}"), detail);
                 }
             }
         }
@@ -591,6 +601,92 @@ fn report(
     }
 
     (out, healthy)
+}
+
+/// A recorded session id that cannot belong to the harness configured for its
+/// lane or coordinator record — for example a leftover `pi` UUIDv7 or `hp-*`
+/// minted id after switching a lane to `agy`.
+fn stale_session_reason(session: &str, session_kind: &str, target_kind: &str) -> Option<String> {
+    if session.is_empty() || target_kind.is_empty() {
+        return None;
+    }
+    if !session_kind.is_empty() && session_kind != target_kind {
+        return Some(format!("session `{session}` belongs to `{session_kind}`, not `{target_kind}`"));
+    }
+    if target_kind == "agy" && !crate::agents::is_agy_session_id(session) {
+        return Some(format!("session `{session}` is not a valid agy UUIDv4"));
+    }
+    None
+}
+
+fn profile_kind(config: &crate::profiles::Config, profile_name: &str) -> Option<String> {
+    if profile_name.is_empty() {
+        return None;
+    }
+    config
+        .get(profile_name)
+        .map(|profile| profile.agent().to_string())
+        .or_else(|| crate::agents::is_kind(profile_name).then(|| profile_name.to_string()))
+}
+
+fn stale_sessions_line(
+    project: &project::Project,
+    config: &crate::profiles::Config,
+    default_kind: Option<&str>,
+    fix: bool,
+) -> Option<(Option<bool>, String)> {
+    let mut problems: Vec<String> = Vec::new();
+    let mut stale_lanes: Vec<String> = Vec::new();
+    if let Some(registry) = crate::lanes::Registry::load(project) {
+        for lane in &registry.lanes {
+            let target = profile_kind(config, &lane.profile).or_else(|| default_kind.map(str::to_string));
+            if let Some(kind) = target.as_deref()
+                && let Some(reason) = stale_session_reason(&lane.agent_session, &lane.agent_session_kind, kind)
+            {
+                problems.push(format!("lane `{}`: {reason}", lane.id));
+                stale_lanes.push(lane.id.clone());
+            }
+        }
+    }
+    let mut stale_coordinator = false;
+    if let Some(record) = project::read_json::<project::Coordinator>(&project.state_dir().join("coordinator.json")) {
+        let target = profile_kind(config, &record.profile)
+            .or_else(|| (!record.agent.is_empty()).then(|| record.agent.clone()))
+            .or_else(|| default_kind.map(str::to_string));
+        if let Some(kind) = target.as_deref()
+            && let Some(reason) = stale_session_reason(&record.agent_session, &record.agent_session_kind, kind)
+        {
+            problems.push(format!("coordinator.json: {reason}"));
+            stale_coordinator = true;
+        }
+    }
+    if problems.is_empty() {
+        return None;
+    }
+    if !fix {
+        return Some((None, format!("{}; `doctor --fix` clears stale session ids", problems.join("; "))));
+    }
+    if !stale_lanes.is_empty()
+        && let Err(error) = crate::lanes::Registry::update(project, |registry| {
+            for lane in &mut registry.lanes {
+                if stale_lanes.iter().any(|id| id == &lane.id) {
+                    lane.agent_session.clear();
+                    lane.agent_session_kind.clear();
+                }
+            }
+        })
+    {
+        return Some((Some(false), format!("could not clear stale lane sessions ({error:#}): {}", problems.join("; "))));
+    }
+    if stale_coordinator
+        && let Err(error) = project.update_coordinator(|record| {
+            record.agent_session.clear();
+            record.agent_session_kind.clear();
+        })
+    {
+        return Some((Some(false), format!("could not clear stale coordinator session ({error:#}): {}", problems.join("; "))));
+    }
+    Some((Some(true), format!("fixed: cleared stale session ids ({})", problems.join("; "))))
 }
 
 /// The coordinators of one project, as its `project <slug>` line names them:
@@ -1005,5 +1101,58 @@ mod tests {
             "{text}"
         );
         assert_eq!(slow, healthy, "a slow round does not fail doctor");
+    }
+
+    #[test]
+    fn doctor_warns_and_fixes_stale_cross_harness_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let cfg = home.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("config.toml"),
+            "[profiles.agy-neon]\nagent = \"agy\"\nmodel = \"gemini-4-neon-medium\"\n",
+        )
+        .unwrap();
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        let stale_pi_v7 = "01a1fc05-6265-740e-b957-dd416decd412";
+        let valid_agy_v4 = "cdc0a506-f69e-4fa1-85e6-714da113562b";
+        project
+            .update_coordinator(|c| {
+                c.profile = "agy-neon".into();
+                c.agent = "agy".into();
+                c.agent_session = stale_pi_v7.into();
+            })
+            .unwrap();
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+        crate::lanes::Registry::update(&project, |registry| {
+            registry.lanes[0].profile = "agy-neon".into();
+            registry.lanes[0].agent_session = stale_pi_v7.into();
+            let second = registry.create("second", "second");
+            second.profile = "agy-neon".into();
+            second.agent_session = valid_agy_v4.into();
+            second.agent_session_kind = "agy".into();
+        })
+        .unwrap();
+
+        let env = Env::for_test(home.path(), &[]);
+        let runner = FakeRunner::new();
+        let session = SessionFlags { session: None };
+
+        let (text, _) = report(&env, &root, &cfg, &session, &runner, false);
+        assert!(text.contains("[warn] sessions demo:"), "doctor warns about stale pi UUIDv7 on agy lane: {text}");
+        assert!(text.contains(stale_pi_v7), "{text}");
+        assert!(!text.contains(valid_agy_v4), "valid agy UUIDv4 must not be flagged: {text}");
+
+        let (fixed_text, _) = report(&env, &root, &cfg, &session, &runner, true);
+        assert!(fixed_text.contains("[ok  ] sessions demo: fixed:"), "doctor --fix clears stale sessions: {fixed_text}");
+
+        let registry = crate::lanes::Registry::load(&project).unwrap();
+        assert_eq!(registry.get("c-1").unwrap().agent_session, "");
+        assert_eq!(registry.get("c-1").unwrap().agent_session_kind, "");
+        assert_eq!(registry.get("c-2").unwrap().agent_session, valid_agy_v4, "valid agy session is preserved");
+        let coord: project::Coordinator = project::read_json(&project.state_dir().join("coordinator.json")).unwrap();
+        assert_eq!(coord.agent_session, "");
+        assert_eq!(coord.agent_session_kind, "");
     }
 }
