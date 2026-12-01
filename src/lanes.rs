@@ -634,6 +634,7 @@ impl Registry {
                     pane_id: agent.pane_id.clone(),
                     agent: agent.agent.clone(),
                     agent_status: agent.agent_status.clone(),
+                    agent_status_msg: agent.agent_status_msg.clone(),
                     workspace_id: agent.workspace_id.clone(),
                     resolution,
                 })
@@ -1026,6 +1027,7 @@ pub struct Sighting {
     pub workspace_id: String,
     pub agent: String,
     pub agent_status: String,
+    pub agent_status_msg: String,
     pub resolution: LaneResolution,
 }
 
@@ -1173,11 +1175,17 @@ impl View {
             .iter()
             .map(|s| {
                 let who = if s.pane_id == self.this_pane { "this pane" } else { "other pane" };
+                let err_note = if s.agent_status == "error" {
+                    let msg = s.agent_status_msg.trim();
+                    if msg.is_empty() { ", error".to_string() } else { format!(", error: {msg}") }
+                } else {
+                    String::new()
+                };
                 match &s.resolution {
                     LaneResolution::Known { lane, rule } => {
                         let closed = self.registry.get(lane).is_some_and(|l| !l.is_open());
                         format!(
-                            "{} ({}, lane {lane}{}, {who})",
+                            "{} ({}, lane {lane}{}, {who}{err_note})",
                             s.pane_id,
                             rule.as_str(),
                             if closed { ", closed" } else { "" }
@@ -1186,7 +1194,7 @@ impl View {
                     LaneResolution::Ambiguous { reason } => format!("{} (ambiguous: {reason})", s.pane_id),
                     // A pane in the project folder no lane can claim: §5.4's
                     // fourth rule word, printed rather than hidden.
-                    LaneResolution::None => format!("{} (none, no lane, {who})", s.pane_id),
+                    LaneResolution::None => format!("{} (none, no lane, {who}{err_note})", s.pane_id),
                 }
             })
             .collect()
@@ -3423,5 +3431,18 @@ mod tests {
         let (_world2, plain) = temp_project("plain");
         crate::thread::allocate(&plain, |t| t.status = crate::thread::Status::Open).unwrap();
         assert!(orphan_lanes(&plain, &[]).is_empty());
+    }
+
+    #[test]
+    fn identity_line_shows_coordinator_error_msg_without_changing_normal_states() {
+        let registry = reg(vec![lane_at("c-1", "default", "w1:p1", "sess-1")], "c-1", 2);
+        let mut agent = claiming("w1:p1", HOME, "c-1");
+        agent.agent_status = "error".into();
+        agent.agent_status_msg = "FAILED_PRECONDITION (code 400)".into();
+        let line = identity_line(&view(&registry, vec![agent], "w1:p1", true));
+        assert_eq!(
+            line,
+            "Coordinators: w1:p1 (token, lane c-1, this pane, error: FAILED_PRECONDITION (code 400)) · default lane c-1\n"
+        );
     }
 }

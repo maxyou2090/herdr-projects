@@ -250,6 +250,8 @@ pub struct LivePane {
     pub workspace_id: String,
     pub agent: String,
     pub agent_status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_status_msg: String,
     pub state_change_seq: u64,
     /// When the ticker first observed the current `(agent_status, state_change_seq)` pair.
     pub pair_since: String,
@@ -298,6 +300,7 @@ pub fn discover(project: &Project, record: &Coordinator, previous: &[LivePane], 
                     workspace_id: a.workspace_id.clone(),
                     agent: a.agent.clone(),
                     agent_status: a.agent_status.clone(),
+                    agent_status_msg: a.agent_status_msg.clone(),
                     state_change_seq: a.state_change_seq,
                     pair_since: same.map(|p| p.pair_since.clone()).unwrap_or_else(|| now.to_string()),
                     agent_session: a.session_id().to_string(),
@@ -324,8 +327,15 @@ pub fn save_live(project: &Project, panes: &[LivePane]) -> Result<()> {
 /// project with a registry groups by the lane `discover` resolved; a pane with
 /// no lane (an `Ambiguous` one) is never a target, so rule 4 of §5.2 holds on
 /// the hot path: send nothing rather than to the wrong lane.
+/// Whether a coordinator in `status` can be woken by an inbox nudge:
+/// `idle`, `done`, or `error` (e.g. `agy` stopped after an API error; the
+/// input box check in `steps::box_quiet` still guards against a user draft).
+pub fn ready_for_nudge(status: &str) -> bool {
+    crate::core::ready_state(status) || status == "error"
+}
+
 pub fn nudge_target<'a>(project: &Project, panes: &'a [LivePane], now: jiff::Timestamp) -> BTreeMap<String, &'a LivePane> {
-    let idle = |p: &&LivePane| crate::core::ready_state(&p.agent_status) && crate::thread::seconds_since(&p.pair_since, now) >= NUDGE_IDLE_SECS;
+    let idle = |p: &&LivePane| ready_for_nudge(&p.agent_status) && crate::thread::seconds_since(&p.pair_since, now) >= NUDGE_IDLE_SECS;
     let mut out: BTreeMap<String, &'a LivePane> = BTreeMap::new();
     if !crate::lanes::split_in_use(project) {
         if let Some(pane) = panes.iter().filter(idle).max_by_key(|p| p.state_change_seq) {
@@ -3433,6 +3443,24 @@ mod tests {
         // Both busy: nothing at all.
         let all_busy = vec![pane("w1:p1", "c-1", "working", 3), pane("w2:p1", "c-2", "working", 4)];
         assert!(nudge_target(&project, &all_busy, now).is_empty());
+        // A coordinator stopped in `error` (e.g. agy API failure) is still
+        // eligible for a nudge once it has sat for the idle window, while
+        // `blocked` and `working` stay excluded.
+        assert!(ready_for_nudge("error"));
+        assert!(!crate::core::ready_state("error"), "core::ready_state semantics stay unchanged");
+        assert!(!ready_for_nudge("blocked"));
+        assert!(!ready_for_nudge("working"));
+        let errored = vec![
+            LivePane {
+                agent_status_msg: "FAILED_PRECONDITION (code 400)".into(),
+                ..pane("w1:p1", "c-1", "error", 6)
+            },
+            pane("w2:p1", "c-2", "blocked", 7),
+        ];
+        let targets = nudge_target(&project, &errored, now);
+        assert_eq!(targets.keys().collect::<Vec<_>>(), ["c-1"], "{targets:?}");
+        assert_eq!(targets["c-1"].pane_id, "w1:p1");
+        assert_eq!(targets["c-1"].agent_status_msg, "FAILED_PRECONDITION (code 400)");
         // An `Ambiguous` pane has no lane and is never a target, however idle.
         let ambiguous = vec![pane("w9:p9", "", "idle", 99)];
         assert!(nudge_target(&project, &ambiguous, now).is_empty(), "no lane, no nudge");

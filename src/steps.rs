@@ -1075,6 +1075,9 @@ pub struct Transition {
     pub id: String,
     pub to: Group,
     pub note: String,
+    /// Optional extra context for the transition (e.g. OSC 7501 `status.msg`
+    /// when `note == "error"`).
+    pub detail: String,
 }
 
 /// A thread seen idle with a retry failure on its pane.
@@ -1111,6 +1114,9 @@ pub fn write_thread_items(project: &Project, state: &mut State, transitions: &[T
             continue;
         };
         let mut summary = format!("{} is now {} ({})", thread_label(&t), change.to.label(), change.note);
+        if !change.detail.is_empty() {
+            summary.push_str(&format!(": {}", change.detail));
+        }
         if change.to == Group::WaitingOnYou && !t.pane_id.is_empty() && change.note == "blocked" {
             // A screen waits for a key press (trust dialog, question menu,
             // permission prompt): the coordinator can read and answer it.
@@ -1261,7 +1267,7 @@ pub fn write_idle_notes(project: &Project, state: &mut State, now: jiff::Timesta
             state.working_report.entry(t.id.clone()).or_insert_with(|| t.report_hash.clone());
             continue;
         }
-        if t.last_state != "idle"
+        if !crate::core::ready_state(&t.last_state)
             || t.report_hash.is_empty()
             || t.report_hash != t.last_review_item_hash
             || t.last_group == Group::WaitingOnYou.token()
@@ -1316,6 +1322,7 @@ pub fn write_idle_notes(project: &Project, state: &mut State, now: jiff::Timesta
 fn transition_event(change: &Transition) -> &'static str {
     match (change.to, change.note.as_str()) {
         (Group::WaitingOnYou, "blocked") => "blocked on a prompt",
+        (Group::WaitingOnYou, "error") => "agent error",
         (Group::WaitingOnYou, "pane closed") => "pane closed",
         (Group::WaitingOnYou, "no agent") => "agent gone",
         (Group::WaitingOnYou, _) => "waiting on you",
@@ -3836,6 +3843,56 @@ mod tests {
         // The same idle spell is never noted twice.
         write_idle_notes(&project, &mut state, at("2026-10-08T13:40:00Z")).unwrap();
         assert_eq!(inbox::unhandled(&project).len(), 1);
+    }
+
+    #[test]
+    fn write_idle_notes_also_triggers_for_done_state() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let agy_done = thread::allocate(&project, |t| {
+            t.title = "agy done without report".into();
+            t.status = Status::Open;
+            t.last_state = "done".into();
+            t.last_group = "idle".into();
+            t.report_hash = "abc".into();
+            t.last_review_item_hash = "abc".into();
+            t.last_report_change = "2026-10-08T13:00:00Z".into();
+            t.last_state_change = "2026-10-08T13:40:00Z".into();
+        })
+        .unwrap();
+        let mut state = State::default();
+        write_idle_notes(&project, &mut state, at("2026-10-08T14:20:00Z")).unwrap();
+        let items = inbox::unhandled(&project);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].subject, agy_done.id);
+        assert_eq!(items[0].event, "idle without report");
+    }
+
+    #[test]
+    fn error_transition_writes_thread_state_item_with_status_msg() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let t = thread::allocate(&project, |t| {
+            t.title = "agy api failure".into();
+            t.status = Status::Open;
+            t.pane_id = "t1pb".into();
+        })
+        .unwrap();
+        let mut state = State::default();
+        let transitions = vec![Transition {
+            id: t.id.clone(),
+            to: Group::WaitingOnYou,
+            note: "error".into(),
+            detail: "FAILED_PRECONDITION (code 400): User location is not supported.".into(),
+        }];
+        write_thread_items(&project, &mut state, &transitions, false, &BTreeMap::new()).unwrap();
+        let items = inbox::unhandled(&project);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, "thread-state");
+        assert_eq!(items[0].subject, t.id);
+        assert_eq!(items[0].event, "agent error");
+        assert!(items[0].summary.contains("FAILED_PRECONDITION (code 400): User location is not supported."), "{}", items[0].summary);
+        assert!(items[0].summary.contains("pane t1pb"), "{}", items[0].summary);
     }
 
     #[test]
