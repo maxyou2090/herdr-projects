@@ -188,6 +188,8 @@ pub struct Agent {
     #[serde(default)]
     pub agent_status: String,
     #[serde(default)]
+    pub agent_status_msg: String,
+    #[serde(default)]
     pub cwd: String,
     #[serde(default)]
     pub foreground_cwd: String,
@@ -374,6 +376,15 @@ struct TermStatus {
     /// label went missing. `Option` because core can answer `null`.
     #[serde(default)]
     app: Option<String>,
+    /// Optional status summary reported over OSC 7501 (e.g. `agy` API error
+    /// details when `state == "error"`). `Option` because core can omit it or
+    /// answer `null`.
+    #[serde(default)]
+    msg: Option<String>,
+}
+
+fn clean_status_msg(msg: Option<&str>) -> String {
+    msg.unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl Term {
@@ -762,6 +773,7 @@ impl<'a> Core<'a> {
                     name: t.label(L_AGENT),
                     agent: t.label(L_KIND),
                     agent_status: if t.reported { status.state.clone() } else { String::new() },
+                    agent_status_msg: if t.reported { clean_status_msg(status.msg.as_deref()) } else { String::new() },
                     cwd: t.cwd(),
                     foreground_cwd: t.cwd(),
                     terminal_id: t.address.clone(),
@@ -1345,6 +1357,7 @@ impl<'a> Core<'a> {
             name: term.label(L_AGENT),
             agent: term.label(L_KIND),
             agent_status: if term.reported { status.state.clone() } else { String::new() },
+            agent_status_msg: if term.reported { clean_status_msg(status.msg.as_deref()) } else { String::new() },
             cwd: term.cwd(),
             foreground_cwd: term.cwd(),
             terminal_id: term.address.clone(),
@@ -1726,6 +1739,26 @@ mod tests {
         assert_eq!(term.pane_id(), "hp-law-1");
         assert_eq!(term.label(L_WS), "hpw-law-1");
         assert_eq!(term.label(L_TAB), "hpw-law-1-t1");
+    }
+
+    #[test]
+    fn agent_list_reads_osc_7501_error_status_and_msg() {
+        let fake = crate::fake_hc::FakeCore::new();
+        let herdr = Core::new("hc", "", &fake);
+        fake.terminal("hp-demo-1", "/w", &[(L_AGENT, "t-0125"), (L_KIND, "agy")]);
+        fake.set_status_msg("hp-demo-1", "error", "FAILED_PRECONDITION (code 400):\n  User location is not supported.");
+
+        let agents = herdr.agent_list().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].agent_status, "error");
+        assert_eq!(agents[0].agent_status_msg, "FAILED_PRECONDITION (code 400): User location is not supported.");
+        assert!(!agents[0].ready(), "error is not a ready_state");
+
+        fake.set_status("hp-demo-1", "done");
+        let agents = herdr.agent_list().unwrap();
+        assert_eq!(agents[0].agent_status, "done");
+        assert_eq!(agents[0].agent_status_msg, "");
+        assert!(agents[0].ready());
     }
 
     #[test]

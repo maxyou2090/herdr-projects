@@ -1664,7 +1664,8 @@ fn thread_pass(project: &Project, herdr: &Core, socket: &str, threads: &[thread:
         let group = if delivered { thread::Group::Working } else { thread::group(&after, &live, now) };
         if !t.last_group.is_empty() && group.token() != t.last_group {
             let note = if !live.pane_exists { "pane closed".to_string() } else if state.is_empty() { "no agent".to_string() } else { state.clone() };
-            pass.transitions.push(Transition { id: t.id.clone(), to: group, note });
+            let detail = if state == "error" { live.agent_status_msg.clone() } else { String::new() };
+            pass.transitions.push(Transition { id: t.id.clone(), to: group, note, detail });
         }
         let line = crate::labels::state_line(group, &after, &live, now);
         let activity = live.self_report.as_ref().map(|r| r.activity.clone()).unwrap_or_default();
@@ -1692,7 +1693,7 @@ fn thread_pass(project: &Project, herdr: &Core, socket: &str, threads: &[thread:
         // A thread sitting idle with a failed retry on its pane has lost its
         // turn: no report is coming, so it is reported for the coordinator
         // instead.
-        if live.pane_exists && state == "idle"
+        if live.pane_exists && matches!(state.as_str(), "idle" | "done" | "error")
             && let Some(line) = crate::stuck::retry_failure(&herdr.agent_screen(&t.pane_id).unwrap_or_default())
         {
             pass.stuck.push(crate::steps::Stuck { id: t.id.clone(), pane: t.pane_id.clone(), line });
