@@ -1733,10 +1733,22 @@ pub fn write_lane_duplicate_items(project: &Project, state: &mut State) -> Resul
 /// has no one to read its own inbox, and the default line's coordinator is the
 /// project's spokesperson. What changes per lane is only the wording
 /// ([`lost_summary`]).
+///
+/// For a **non-default** lane in a split project, a closed tab is only news
+/// while that lane actually has work that could stall (an `Open` or `Starting`
+/// thread of its own, or an unhandled inbox item addressed to it). Closing an
+/// idle non-default coordinator tab stays silent without touching `lanes.json`,
+/// and clears any prior dedup entry for that lane so later work landing in it
+/// while its terminal is still gone alerts once.
 pub fn write_coordinator_lost_items(project: &Project, state: &mut State, lost: &BTreeMap<String, String>) -> Result<()> {
     state.coordinator_lost.retain(|lane, _| lost.contains_key(lane));
+    let split = crate::lanes::split_in_use(project);
     let default_lane = crate::lanes::default_lane_id(project);
     for (lane, detail) in lost {
+        if split && lane != &default_lane && !lane_has_work(project, lane) {
+            state.coordinator_lost.remove(lane);
+            continue;
+        }
         if state.coordinator_lost.get(lane) == Some(detail) {
             continue;
         }
@@ -1745,6 +1757,19 @@ pub fn write_coordinator_lost_items(project: &Project, state: &mut State, lost: 
         state.coordinator_lost.insert(lane.clone(), detail.clone());
     }
     Ok(())
+}
+
+/// Whether a non-default lane currently has work that would stall without its
+/// coordinator: at least one active (`Open` or `Starting`) thread belonging to
+/// it, or at least one unhandled inbox item addressed to it.
+fn lane_has_work(project: &Project, lane: &str) -> bool {
+    let has_active_thread = thread::list(project)
+        .into_iter()
+        .any(|t| matches!(t.status, Status::Open | Status::Starting) && t.lane == lane);
+    if has_active_thread {
+        return true;
+    }
+    !inbox::unhandled_in(project, lane).is_empty()
 }
 
 /// What the one `coordinator` item about a lost coordinator says, in two
@@ -4281,6 +4306,8 @@ mod tests {
     fn a_lost_non_default_lane_item_states_the_users_commands_and_never_plain_open() {
         let world = tempfile::tempdir().unwrap();
         let project = lost_lane_project(&world.path().join("root"));
+        // Give c-4 pending work so its lost coordinator is reported.
+        inbox::write_in(&project, "c-4", "thread-state", "t-0001", "waiting", "needs review", "").unwrap();
         let mut state = State::default();
         write_coordinator_lost_items(&project, &mut state, &lost("c-4", "the session no longer knows its terminal hp-coordinator-2844b9")).unwrap();
 
@@ -4305,6 +4332,93 @@ mod tests {
         assert_eq!(inbox::unhandled(&project).iter().filter(|item| item.kind == "coordinator").count(), 2);
         write_coordinator_lost_items(&project, &mut state, &BTreeMap::new()).unwrap();
         assert!(state.coordinator_lost.is_empty(), "a coordinator running again forgets the loss");
+    }
+
+    /// Closing an idle non-default coordinator tab stays silent without closing
+    /// the lane in `lanes.json`, and does not swallow a later alert when work
+    /// arrives in that lane while its terminal is still gone.
+    #[test]
+    fn a_lost_idle_non_default_lane_stays_silent_and_alerts_when_work_arrives() {
+        let world = tempfile::tempdir().unwrap();
+        let project = lost_lane_project(&world.path().join("root"));
+        let detail = "the session no longer knows its terminal hp-coordinator-2844b9";
+
+        // Resolved/Failed threads on c-4 and active work on c-1 do not count
+        // as pending work for c-4.
+        thread::allocate(&project, |t| {
+            t.title = "done".into();
+            t.status = Status::Resolved;
+            t.lane = "c-4".into();
+        })
+        .unwrap();
+        thread::allocate(&project, |t| {
+            t.title = "failed".into();
+            t.status = Status::Failed;
+            t.lane = "c-4".into();
+        })
+        .unwrap();
+        thread::allocate(&project, |t| {
+            t.title = "default active".into();
+            t.status = Status::Open;
+            t.lane = "c-1".into();
+        })
+        .unwrap();
+        inbox::write_in(&project, "c-1", "thread-state", "t-0003", "waiting", "default lane work", "").unwrap();
+
+        let mut state = State::default();
+        write_coordinator_lost_items(&project, &mut state, &lost("c-4", detail)).unwrap();
+        assert_eq!(
+            inbox::unhandled(&project).iter().filter(|item| item.kind == "coordinator").count(),
+            0,
+            "idle non-default lane stays silent when its tab closes"
+        );
+        assert!(!state.coordinator_lost.contains_key("c-4"), "silence must not record a dedup entry");
+        let reg = crate::lanes::Registry::load(&project).unwrap();
+        assert!(reg.get("c-4").unwrap().is_open(), "lanes.json status stays open");
+
+        // Later an unhandled inbox item lands in c-4 while its tab is still gone.
+        let c4_item = inbox::write_in(&project, "c-4", "thread-state", "t-0009", "waiting", "stuck in c-4", "").unwrap();
+        write_coordinator_lost_items(&project, &mut state, &lost("c-4", detail)).unwrap();
+        let coord_items: Vec<_> = inbox::unhandled(&project).into_iter().filter(|i| i.kind == "coordinator").collect();
+        assert_eq!(coord_items.len(), 1, "alert fires once work arrives in the lost lane");
+        assert_eq!(coord_items[0].lane, "c-1");
+        assert_eq!(state.coordinator_lost.get("c-4").map(String::as_str), Some(detail));
+
+        // Same tick condition does not repeat.
+        write_coordinator_lost_items(&project, &mut state, &lost("c-4", detail)).unwrap();
+        assert_eq!(inbox::unhandled(&project).iter().filter(|i| i.kind == "coordinator").count(), 1);
+
+        // Once c-4's work is cleared while still closed, the dedup entry is
+        // dropped so a later wave of work alerts again.
+        inbox::done(&project, &[c4_item], false).unwrap();
+        write_coordinator_lost_items(&project, &mut state, &lost("c-4", detail)).unwrap();
+        assert!(!state.coordinator_lost.contains_key("c-4"));
+        assert_eq!(inbox::unhandled(&project).iter().filter(|i| i.kind == "coordinator").count(), 1);
+
+        inbox::write_in(&project, "c-4", "thread-state", "t-0010", "waiting", "second wave", "").unwrap();
+        write_coordinator_lost_items(&project, &mut state, &lost("c-4", detail)).unwrap();
+        assert_eq!(inbox::unhandled(&project).iter().filter(|i| i.kind == "coordinator").count(), 2);
+    }
+
+    /// Active (`Open` or `Starting`) threads on a lost non-default lane also
+    /// trigger the alert even when that lane's inbox is empty.
+    #[test]
+    fn a_lost_non_default_lane_with_active_thread_alerts() {
+        for status in [Status::Open, Status::Starting] {
+            let world = tempfile::tempdir().unwrap();
+            let project = lost_lane_project(&world.path().join("root"));
+            thread::allocate(&project, |t| {
+                t.title = "active".into();
+                t.status = status;
+                t.lane = "c-4".into();
+            })
+            .unwrap();
+            let mut state = State::default();
+            write_coordinator_lost_items(&project, &mut state, &lost("c-4", "detail")).unwrap();
+            let coord_items: Vec<_> = inbox::unhandled(&project).into_iter().filter(|i| i.kind == "coordinator").collect();
+            assert_eq!(coord_items.len(), 1, "active {status:?} thread on c-4 must trigger alert");
+            assert_eq!(coord_items[0].lane, "c-1");
+        }
     }
 
     /// The default line keeps its wording word for word: `hp open <slug>` is
