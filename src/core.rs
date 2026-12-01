@@ -736,7 +736,13 @@ impl<'a> Core<'a> {
                 term
             }
         };
-        let is_agy = crate::agents::canonical_kind(&current.label(L_KIND)) == "agy";
+        let kind_label = current.label(L_KIND);
+        let raw_kind = if !kind_label.is_empty() {
+            kind_label.as_str()
+        } else {
+            current.status.as_ref().and_then(|s| s.app.as_deref()).unwrap_or("")
+        };
+        let is_agy = crate::agents::canonical_kind(raw_kind) == "agy";
         let is_coordinator = current.label(L_AGENT).starts_with("hpc-") || !current.label(crate::lanes::TOKEN).is_empty();
         if !is_agy || !is_coordinator {
             return Ok(false);
@@ -1391,9 +1397,17 @@ impl<'a> Core<'a> {
     /// Submits a prompt. core refuses to type into a `blocked` program unless
     /// forced, which is what the caller wants to hear about.
     pub fn agent_prompt(&self, target: &str, text: &str) -> Result<(), CoreError> {
-        let sent = self.json(&["send", target, text], CALL_TIMEOUT).map(|_| ());
+        self.agent_prompt_started(target, text).map(|_| ())
+    }
+
+    /// Submits a prompt and reports whether core saw the turn start.
+    /// Returns `Ok(false)` only when core explicitly answered `"started": false`;
+    /// `"started": true` or an omitted field returns `Ok(true)`.
+    pub fn agent_prompt_started(&self, target: &str, text: &str) -> Result<bool, CoreError> {
+        let result = self.json(&["send", target, text], CALL_TIMEOUT);
         view::forget();
-        sent
+        let result = result?;
+        Ok(result["started"].as_bool() != Some(false))
     }
 
     /// Submits a prompt and returns core's word on whether the turn started.
@@ -1989,5 +2003,37 @@ mod tests {
         let single = herdr.agent("hp-demo-1").unwrap();
         assert_eq!(single.agent, "agy");
         assert_eq!(herdr.agent_kind("hp-demo-1").as_deref(), Some("agy"));
+    }
+
+    #[test]
+    fn sync_session_label_falls_back_to_status_app_when_kind_label_is_missing() {
+        let runner = crate::runner::fake::FakeRunner::new();
+        let herdr = Core::new("hc", "", &runner);
+        let conv = "cdc0a506-f69e-4fa1-85e6-714da113562b";
+        runner.on(
+            "--json get t9",
+            crate::runner::fake::ok(
+                r#"{"address":"t9","name":"hp-demo-here","labels":{"hp_lane":"c-1"},"status":{"state":"done","app":"antigravity"},"state":"live"}"#,
+            ),
+        );
+        runner.on("--json label t9", crate::runner::fake::ok("{}"));
+
+        assert!(herdr.sync_session_label("t9", conv).unwrap());
+        assert_eq!(runner.count(&format!("label t9 {L_SESSION}={conv}")), 1);
+    }
+
+    #[test]
+    fn agent_prompt_started_distinguishes_started_false_from_true_and_omitted() {
+        let runner = crate::runner::fake::FakeRunner::new();
+        let herdr = Core::new("hc", "", &runner);
+
+        runner.on("send p1", crate::runner::fake::ok(r#"{"started": false}"#));
+        assert!(!herdr.agent_prompt_started("p1", "hi").unwrap());
+
+        runner.on("send p2", crate::runner::fake::ok(r#"{"started": true}"#));
+        assert!(herdr.agent_prompt_started("p2", "hi").unwrap());
+
+        runner.on("send p3", crate::runner::fake::ok(r#"{}"#));
+        assert!(herdr.agent_prompt_started("p3", "hi").unwrap());
     }
 }

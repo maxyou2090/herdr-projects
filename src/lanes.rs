@@ -601,6 +601,18 @@ impl Registry {
         // default lane's coordinator, and handing that name to every lane is
         // how two lines came to answer to `hpc-law-1` at once.
         let agent_name = if lane.agent_name.is_empty() { shared.agent_name } else { lane.agent_name.clone() };
+        // Prefer the lane's own harness when recorded (`agent_session_kind` or a
+        // built-in profile name), and do not inherit the default lane's harness
+        // when this lane runs a different profile.
+        let agent = if !lane.agent_session_kind.is_empty() {
+            crate::agents::canonical_kind(&lane.agent_session_kind).to_string()
+        } else if crate::agents::is_kind(&lane.profile) {
+            lane.profile.clone()
+        } else if lane.id == self.default || lane.profile.is_empty() || lane.profile == shared.profile {
+            shared.agent
+        } else {
+            String::new()
+        };
         Coordinator {
             socket: shared.socket,
             workspace_id: shared.workspace_id,
@@ -608,7 +620,7 @@ impl Registry {
             pane_id: lane.pane_id.clone(),
             agent_name,
             cwd: shared.cwd,
-            agent: shared.agent,
+            agent,
             profile: lane.profile.clone(),
             agent_session: lane.agent_session.clone(),
             agent_session_kind: lane.agent_session_kind.clone(),
@@ -3467,5 +3479,29 @@ mod tests {
             line,
             "Coordinators: w1:p1 (token, lane c-1, this pane, error: FAILED_PRECONDITION (code 400)) · default lane c-1\n"
         );
+    }
+
+    #[test]
+    fn coordinator_for_does_not_leak_default_lane_harness_into_mixed_lane() {
+        let (_world, project) = temp_project("demo");
+        project
+            .update_coordinator(|c| {
+                c.agent = "pi".into();
+                c.profile = "pi-glm-high".into();
+                c.agent_name = "hpc-demo".into();
+            })
+            .unwrap();
+        Registry::ensure_written(&project).unwrap();
+        let mut registry = Registry::load(&project).unwrap();
+        let mut lane_with_kind = lane_at("c-2", "agy-lane", "w2:p2", "sess-2");
+        lane_with_kind.profile = "agy-gemini-neon-medium".into();
+        lane_with_kind.agent_session_kind = "antigravity".into();
+        let mut lane_custom_profile = lane_at("c-3", "other", "w3:p3", "");
+        lane_custom_profile.profile = "agy-gemini-neon-medium".into();
+        registry.lanes.push(lane_with_kind.clone());
+        registry.lanes.push(lane_custom_profile.clone());
+
+        assert_eq!(registry.coordinator_for(&project, &lane_with_kind).agent, "agy");
+        assert_eq!(registry.coordinator_for(&project, &lane_custom_profile).agent, "");
     }
 }

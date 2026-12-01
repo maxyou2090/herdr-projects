@@ -453,13 +453,17 @@ fn advance(ctx: &Ctx, pending: &Pending) -> Result<Option<Next>> {
         let herdr = crate::core::Core::new(ctx.env.hc_bin(), &notify.socket, ctx.runner);
         let agent = herdr.agent_list().ok().and_then(|agents| agents.into_iter().find(|a| a.pane_id == notify.pane));
         return Ok(match agent {
-            Some(agent) if agent.ready() => match herdr.trust_screen(&notify.pane, &agent.agent) {
-                Ok(None) => {
+            Some(agent) if agent.ready() => match herdr.agent_screen(&notify.pane) {
+                Ok(screen)
+                    if crate::trust_screen::detect(&agent.agent, &screen).is_none()
+                        && (!crate::prompt_box::knows(&agent.agent)
+                            || crate::prompt_box::check(&agent.agent, &screen) == crate::prompt_box::Draft::Empty) =>
+                {
                     herdr.agent_prompt(&notify.pane, &notify.text).map_err(|e| anyhow::anyhow!("{e}"))?;
                     Some(Next::Done(format!("told the coordinator in pane {}", notify.pane)))
                 }
-                Ok(Some(_)) | Err(_) if seconds_since(&notify.since) >= NOTIFY_WAIT.as_secs() as i64 => Some(Next::Done(String::new())),
-                Ok(Some(_)) | Err(_) => None,
+                _ if seconds_since(&notify.since) >= NOTIFY_WAIT.as_secs() as i64 => Some(Next::Done(String::new())),
+                _ => None,
             },
             // Gone, or never ready: the inbox item stays.
             _ if seconds_since(&notify.since) >= NOTIFY_WAIT.as_secs() as i64 => Some(Next::Done(String::new())),
@@ -631,6 +635,51 @@ mod tests {
         assert!(
             core.calls.borrow().iter().any(|c| c.contains("send") && c.contains("Note from herdr-projects")),
             "sends notify once the trust screen clears: {:?}",
+            core.calls.borrow()
+        );
+    }
+
+    #[test]
+    fn notify_waits_while_coordinator_has_a_draft_in_prompt_box() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let core = crate::fake_hc::FakeCore::new();
+        core.terminal("hpc-demo", root.to_str().unwrap(), &[("hp_agent", "hpc-demo"), ("hp_kind", "agy")]);
+        core.set_status("hpc-demo", "done");
+        let rule = "─".repeat(40);
+        core.set_screen("hpc-demo", &format!("{rule}\n> half-typed draft\n{rule}\n"));
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.clone(), config_dir: home.path().join("cfg"), runner: &core, detached_ticker: false };
+        let pending = Pending {
+            from: "old".into(),
+            to: "new".into(),
+            name: None,
+            requested: project::now(),
+            reopen: true,
+            notify: Some(Notify {
+                socket: "fake-session".into(),
+                pane: "hpc-demo".into(),
+                text: "Note from herdr-projects: renamed.".into(),
+                since: project::now(),
+            }),
+        };
+
+        let first = advance(&ctx, &pending).unwrap();
+        assert!(first.is_none(), "must wait while a draft sits in the prompt box");
+        assert!(
+            !core.calls.borrow().iter().any(|c| c.contains("send") && c.contains("Note from herdr-projects")),
+            "must not type notify text into a non-empty prompt box: {:?}",
+            core.calls.borrow()
+        );
+
+        core.set_screen("hpc-demo", &format!("{rule}\n> \n{rule}\n"));
+        let second = advance(&ctx, &pending).unwrap();
+        assert!(matches!(second, Some(Next::Done(ref msg)) if msg.contains("hpc-demo")));
+        assert!(
+            core.calls.borrow().iter().any(|c| c.contains("send") && c.contains("Note from herdr-projects")),
+            "sends notify once the prompt box is empty: {:?}",
             core.calls.borrow()
         );
     }

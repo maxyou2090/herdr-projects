@@ -508,7 +508,17 @@ fn live_without_labels(project: &Project, record: &Coordinator, terminal: &crate
         return None;
     }
     let name = if record.agent_name.is_empty() { crate::names::coordinator(&project.slug, 0) } else { record.agent_name.clone() };
-    let raw_kind = if record.agent.is_empty() { terminal.status_app.as_str() } else { record.agent.as_str() };
+    // Prefer the live OSC 7501 `status.app` whenever it normalizes to a known
+    // harness, so a mixed-harness lane never gets relabeled with the default
+    // lane's harness from `coordinator.json`.
+    let live_kind = crate::agents::canonical_kind(terminal.status_app.trim());
+    let raw_kind = if crate::agents::is_kind(live_kind) {
+        live_kind
+    } else if !record.agent.is_empty() {
+        record.agent.as_str()
+    } else {
+        terminal.status_app.as_str()
+    };
     let kind = crate::agents::canonical_kind(raw_kind).to_string();
     (!name.is_empty()).then_some((name, kind))
 }
@@ -1521,6 +1531,13 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         let _ = herdr.clear_labels(&record.pane_id, &[crate::core::L_SESSION]);
     }
     if here.is_some() {
+        let _ = herdr.set_labels(
+            &record.pane_id,
+            &[
+                (crate::core::L_AGENT.to_string(), name.clone()),
+                (crate::core::L_KIND.to_string(), kind.clone()),
+            ],
+        );
         report_tokens(&herdr, &project, &record.pane_id);
         ticker::start(ctx)?;
         return run_here(ctx, &herdr, &project, HereRun { record: &record, lane_id: Some(&target_lane.id), args: &args, base_args: &base_args, prefix: &prefix, resuming: !resume.is_empty() });
@@ -4179,5 +4196,57 @@ mod default_line_tests {
         assert!(line.contains(&format!("--conversation={explicit_id}")), "coordinator_agent_args reaches agy: {line}");
         assert!(!line.contains(recorded_id), "must not append recorded id beside coordinator_agent_args --conversation=: {line}");
         assert_eq!(line.matches("--conversation").count(), 1, "must not duplicate --conversation: {line}");
+    }
+
+    #[test]
+    fn open_here_writes_agent_and_kind_labels_before_run_here() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = crate::project::create(&root, "demo", vec![]).unwrap();
+        let fake = crate::fake_hc::FakeCore::new();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let term = fake.terminal("hp-here-shell", &dir, &[]);
+        let env = crate::paths::Env::for_test(home.path(), &[("HC_TERMINAL_ID", term.address.as_str())]);
+        let test_ctx = Ctx { env: &env, root: root.clone(), config_dir: home.path().join("cfg"), runner: &fake, detached_ticker: false };
+
+        open(&test_ctx, "demo", &OpenOptions { here: true, profile: Some("agy".into()), ..OpenOptions::default() }).unwrap();
+
+        let labels = fake
+            .terminals
+            .borrow()
+            .iter()
+            .find(|t| t.address == term.address)
+            .unwrap()
+            .labels
+            .clone();
+        assert_eq!(labels.get(crate::core::L_AGENT).map(String::as_str), Some("hpc-demo"));
+        assert_eq!(labels.get(crate::core::L_KIND).map(String::as_str), Some("agy"));
+    }
+
+    #[test]
+    fn live_without_labels_prefers_live_status_app_over_default_lane_harness() {
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::project::create(root.path(), "demo", vec![]).unwrap();
+        // Record inherited default lane's harness ("pi"), while the live terminal
+        // reports OSC 7501 app="antigravity".
+        let record = Coordinator {
+            agent_name: "hpc-demo-1".into(),
+            agent: "pi".into(),
+            ..Coordinator::default()
+        };
+        let terminal = crate::core::TerminalFate {
+            pane_id: "hpc-demo-1".into(),
+            address: "t2".into(),
+            state: "live".into(),
+            reason: String::new(),
+            pid: Some(456),
+            exit_code: None,
+            reported: true,
+            status_app: "antigravity".into(),
+            labels: std::collections::BTreeMap::new(),
+        };
+        let (name, kind) = live_without_labels(&project, &record, &terminal, "c-2").expect("recognized as coordinator");
+        assert_eq!(name, "hpc-demo-1");
+        assert_eq!(kind, "agy");
     }
 }
