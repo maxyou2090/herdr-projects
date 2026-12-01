@@ -74,6 +74,12 @@ impl Env {
         self.var("HC_TERMINAL_ID")
     }
 
+    /// The conversation id `agy` exports to every child shell command:
+    /// `ANTIGRAVITY_CONVERSATION_ID`. `None` outside `agy` or when empty.
+    pub fn agy_conversation_id(&self) -> Option<&str> {
+        self.var("ANTIGRAVITY_CONVERSATION_ID")
+    }
+
     /// The core session this process runs in: `HC_SESSION`, empty for the
     /// default core. The same name [`crate::core::Core::cmd`] hands its
     /// children, so a command and the `hc` it runs always agree on the session.

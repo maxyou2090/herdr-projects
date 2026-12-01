@@ -62,6 +62,30 @@ fn is_placeholder(kind: &str, text: &str) -> bool {
     (kind == "claude" && is_claude_suggestion(text)) || placeholders(kind).iter().any(|p| text.starts_with(p))
 }
 
+/// agy shows the shortcuts hint below the box only when the editor is empty.
+/// Require that hint even for a verbatim match: the same text can be a draft.
+fn is_agy_placeholder(row: &[char], border: &[char], footer: Option<&Line>) -> bool {
+    const MODES: &[&str] = &[
+        "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+        "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+        "Plan mode: research & plan only (shift+tab to cycle)",
+        "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+    ];
+    if !footer.is_some_and(|line| trimmed_starts(line, "? for shortcuts")) {
+        return false;
+    }
+
+    let row = text(row);
+    let row = row.trim();
+    // agy leaves two columns for the prompt and one at the right edge.
+    // On a narrow screen it replaces the end of the placeholder with `...`.
+    let width = border.iter().filter(|&&ch| ch == '─').count().saturating_sub(3);
+    MODES.iter().any(|mode| {
+        row == *mode
+            || (row.len() == width && mode.len() > width && row.strip_suffix("...").is_some_and(|prefix| mode.starts_with(prefix)))
+    })
+}
+
 type Line = Vec<char>;
 
 fn text(line: &[char]) -> String {
@@ -148,7 +172,11 @@ fn input_box(kind: &str, lines: &[Line]) -> Option<Vec<Line>> {
         "agy" | "antigravity" => {
             let at = last(&|i, l| trimmed_starts(l, ">") && i > 0 && is_rule(&lines[i - 1]))?;
             let end = (at + 1..lines.len()).find(|&i| is_rule(&lines[i]))?;
-            let mut rows = vec![after(&lines[at], '>')?];
+            let first = after(&lines[at], '>')?;
+            if end == at + 1 && is_agy_placeholder(&first, &lines[at - 1], lines.get(end + 1)) {
+                return Some(Vec::new());
+            }
+            let mut rows = vec![first];
             rows.extend(lines[at + 1..end].iter().cloned());
             Some(rows)
         }
@@ -350,6 +378,19 @@ mod tests {
             assert_eq!(check(kind, &zero_turn), Draft::Empty, "{kind} zero-turn");
             assert_eq!(box_text(kind, &zero_turn).as_deref(), Some(""), "{kind} zero-turn");
 
+            for mode in ["accept-edits", "auto", "auto-narrow", "plan"] {
+                let screen = fixture(&format!("real-agy-zero-turn-{mode}.txt"));
+                assert_eq!(check(kind, &screen), Draft::Empty, "{kind} {mode} placeholder");
+                assert_eq!(box_text(kind, &screen).as_deref(), Some(""), "{kind} {mode} placeholder");
+            }
+            let placeholder_draft = fixture("real-agy-zero-turn-placeholder-draft.txt");
+            assert_eq!(check(kind, &placeholder_draft), Draft::Typed, "{kind} verbatim draft");
+            assert_eq!(
+                box_text(kind, &placeholder_draft).as_deref(),
+                Some("Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"),
+                "{kind} verbatim draft"
+            );
+
             let draft = fixture("real-agy-draft.txt");
             assert_eq!(check(kind, &draft), Draft::Typed, "{kind} draft");
             assert_eq!(box_text(kind, &draft).as_deref(), Some("yes, and check the tests too"), "{kind} draft");
@@ -376,6 +417,20 @@ mod tests {
             // Empty first row with text on the second row still counts as typed.
             let blank_first = format!("{rule}\n> \n  second line typed\n{rule}\n");
             assert_eq!(check(kind, &blank_first), Draft::Typed, "{kind} blank first");
+        }
+    }
+
+    #[test]
+    fn agy_mode_placeholders_require_the_full_rendered_text() {
+        let rule = "─".repeat(100);
+        let best_of_n = "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)";
+        let boxed = |row: &str| format!("{rule}\n> {row}\n{rule}\n? for shortcuts\n");
+        for kind in ["agy", "antigravity"] {
+            assert_eq!(check(kind, &boxed(best_of_n)), Draft::Empty);
+            assert_eq!(check(kind, &boxed(&format!("{best_of_n} please"))), Draft::Typed);
+            assert_eq!(check(kind, &boxed("Discuss these modes (shift+tab to cycle)")), Draft::Typed);
+            assert_eq!(check(kind, &boxed("Auto mode: edits...")), Draft::Typed);
+            assert_eq!(check(kind, &boxed(&format!("{best_of_n}\n  second line typed"))), Draft::Typed);
         }
     }
 

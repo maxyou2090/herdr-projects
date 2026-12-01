@@ -770,6 +770,7 @@ pub fn run() -> Result<()> {
         runner: &runner,
         detached_ticker: true,
     };
+    crate::core::sync_agy_session(&ctx);
 
     match cli.command {
         Command::New { name, repos, thread_profile, coordinator_profile } => {
