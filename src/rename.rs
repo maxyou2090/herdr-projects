@@ -453,10 +453,14 @@ fn advance(ctx: &Ctx, pending: &Pending) -> Result<Option<Next>> {
         let herdr = crate::core::Core::new(ctx.env.hc_bin(), &notify.socket, ctx.runner);
         let agent = herdr.agent_list().ok().and_then(|agents| agents.into_iter().find(|a| a.pane_id == notify.pane));
         return Ok(match agent {
-            Some(agent) if agent.ready() => {
-                herdr.agent_prompt(&notify.pane, &notify.text).map_err(|e| anyhow::anyhow!("{e}"))?;
-                Some(Next::Done(format!("told the coordinator in pane {}", notify.pane)))
-            }
+            Some(agent) if agent.ready() => match herdr.trust_screen(&notify.pane, &agent.agent) {
+                Ok(None) => {
+                    herdr.agent_prompt(&notify.pane, &notify.text).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    Some(Next::Done(format!("told the coordinator in pane {}", notify.pane)))
+                }
+                Ok(Some(_)) | Err(_) if seconds_since(&notify.since) >= NOTIFY_WAIT.as_secs() as i64 => Some(Next::Done(String::new())),
+                Ok(Some(_)) | Err(_) => None,
+            },
             // Gone, or never ready: the inbox item stays.
             _ if seconds_since(&notify.since) >= NOTIFY_WAIT.as_secs() as i64 => Some(Next::Done(String::new())),
             _ => None,
@@ -584,5 +588,50 @@ mod tests {
         let renamed = crate::project::Project::load(&root, "rex-two").unwrap();
         assert_eq!(renamed.display_name(), "Rex Two", "and PROJECT.md says the same");
         assert!(!root.join("rexa").exists(), "the folder moved");
+    }
+
+    #[test]
+    fn notify_waits_while_coordinator_shows_a_trust_screen() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let core = crate::fake_hc::FakeCore::new();
+        core.terminal("hpc-demo", root.to_str().unwrap(), &[("hp_agent", "hpc-demo"), ("hp_kind", "agy")]);
+        core.set_status("hpc-demo", "done");
+        core.set_screen("hpc-demo", "Do you trust the contents of this project?\n> 1. Yes, I trust this project\n");
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.clone(), config_dir: home.path().join("cfg"), runner: &core, detached_ticker: false };
+        let pending = Pending {
+            from: "old".into(),
+            to: "new".into(),
+            name: None,
+            requested: project::now(),
+            reopen: true,
+            notify: Some(Notify {
+                socket: "fake-session".into(),
+                pane: "hpc-demo".into(),
+                text: "Note from herdr-projects: renamed.".into(),
+                since: project::now(),
+            }),
+        };
+
+        let first = advance(&ctx, &pending).unwrap();
+        assert!(first.is_none(), "must wait while the trust screen is shown");
+        assert!(
+            !core.calls.borrow().iter().any(|c| c.contains("send") && c.contains("Note from herdr-projects")),
+            "must not type notify text into the trust screen: {:?}",
+            core.calls.borrow()
+        );
+
+        let rule = "─".repeat(40);
+        core.set_screen("hpc-demo", &format!("{rule}\n> \n{rule}\n"));
+        let second = advance(&ctx, &pending).unwrap();
+        assert!(matches!(second, Some(Next::Done(ref msg)) if msg.contains("hpc-demo")));
+        assert!(
+            core.calls.borrow().iter().any(|c| c.contains("send") && c.contains("Note from herdr-projects")),
+            "sends notify once the trust screen clears: {:?}",
+            core.calls.borrow()
+        );
     }
 }

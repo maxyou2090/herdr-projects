@@ -27,6 +27,8 @@ const PHRASES: &[&str] = &[
     "Workspace Trust Required",
     // Copilot CLI
     "Confirm folder trust",
+    // Antigravity (agy)
+    "Do you trust the contents of this project?",
 ];
 
 /// The trust-screen line on `screen` (`hc read`), or `None`.
@@ -89,6 +91,10 @@ mod tests {
         assert!(detect("codex", old_codex).is_some());
         assert!(detect("gemini", "│ Do you trust this folder?\n│ ● 1. Trust folder (demo)\n").is_some());
         assert!(detect("copilot", "Confirm folder trust\n❯ 1. Yes\n").is_some());
+        assert_eq!(
+            detect("agy", "Do you trust the contents of this project?\n> 1. Yes, I trust this project\n"),
+            Some("Do you trust the contents of this project?")
+        );
         // Styling between words does not hide it.
         assert!(detect("kiro", "Hooks \u{1b}[1mneed\u{1b}[0m   review\n").is_some());
     }

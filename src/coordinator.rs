@@ -495,7 +495,8 @@ fn live_without_labels(project: &Project, record: &Coordinator, terminal: &crate
         return None;
     }
     let name = if record.agent_name.is_empty() { crate::names::coordinator(&project.slug, 0) } else { record.agent_name.clone() };
-    let kind = if record.agent.is_empty() { terminal.status_app.clone() } else { record.agent.clone() };
+    let raw_kind = if record.agent.is_empty() { terminal.status_app.as_str() } else { record.agent.as_str() };
+    let kind = crate::agents::canonical_kind(raw_kind).to_string();
     (!name.is_empty()).then_some((name, kind))
 }
 
@@ -1421,7 +1422,7 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         .unwrap_or_default();
     let legacy = crate::profiles::legacy_agent(&config, &settings, Role::Coordinator);
     let base_args = crate::profiles::expand_home(&crate::profiles::launch_args(&profile, &safety.coordinator_agent_args, &legacy), &ctx.env.home);
-    let base_args = safety.launch_args(&kind, &base_args);
+    let base_args = safety.launch_args(&kind, &base_args, Some(&dir));
     // A coordinator starting with no session to resume gets one `hp` names
     // itself, because core never writes `hp_session` and a record without an id
     // cannot be resumed at all (t-0082): closing the Space and running `open`
@@ -3911,5 +3912,26 @@ mod default_line_tests {
         let books_launch = launched(&fake.calls.borrow()[before..]);
         assert!(books_launch.iter().any(|line| line.contains("sess-b")), "the books line resumes its own: {books_launch:?}");
         assert!(!books_launch.iter().any(|line| line.contains("sess-a")), "and not the default line's: {books_launch:?}");
+    }
+
+    #[test]
+    fn live_without_labels_normalizes_antigravity_to_agy() {
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::project::create(root.path(), "demo", vec![]).unwrap();
+        let record = Coordinator { agent_name: "hpc-demo".into(), ..Coordinator::default() };
+        let terminal = crate::core::TerminalFate {
+            pane_id: "hpc-demo".into(),
+            address: "t1".into(),
+            state: "live".into(),
+            reason: String::new(),
+            pid: Some(123),
+            exit_code: None,
+            reported: true,
+            status_app: "antigravity".into(),
+            labels: std::collections::BTreeMap::new(),
+        };
+        let (name, kind) = live_without_labels(&project, &record, &terminal, "c-1").expect("recognized as coordinator");
+        assert_eq!(name, "hpc-demo");
+        assert_eq!(kind, "agy");
     }
 }

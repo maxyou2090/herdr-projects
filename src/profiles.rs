@@ -269,7 +269,7 @@ fn validate(name: &str, entry: &Entry) -> Result<()> {
 /// use the model id or the profile's `args`.
 pub fn effort_values(agent: &str) -> Option<&'static [&'static str]> {
     match agent {
-        "claude" => Some(&["low", "medium", "high", "xhigh", "max"]),
+        "claude" | "agy" => Some(&["low", "medium", "high", "xhigh", "max"]),
         "codex" => Some(&["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]),
         "copilot" => Some(&["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
         "omp" => Some(&["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]),
@@ -306,7 +306,7 @@ pub fn typed_args(agent: &str, model: &str, effort: &str) -> Result<Vec<String>>
             bail!("effort `{effort}` is not one of {} for {agent}", values.join(", "));
         }
         match agent {
-            "claude" | "copilot" => args.extend(["--effort".to_string(), effort.to_string()]),
+            "claude" | "agy" | "copilot" => args.extend(["--effort".to_string(), effort.to_string()]),
             "codex" => args.extend(["-c".to_string(), format!("model_reasoning_effort=\"{effort}\"")]),
             _ => args.extend(["--thinking".to_string(), effort.to_string()]),
         }
@@ -1045,5 +1045,17 @@ mod tests {
         std::fs::write(dir.path().join("config.toml"), &text).unwrap();
         let safety = project::load_safety(dir.path(), Path::new("/p/demo")).unwrap();
         assert_eq!(safety.coordinator_profiles, Some(strings(&["claude"])));
+    }
+
+    #[test]
+    fn agy_supports_claude_compatible_effort_flag() {
+        assert_eq!(effort_values("agy"), Some(&["low", "medium", "high", "xhigh", "max"][..]));
+        for level in ["low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(
+                typed_args("agy", "gemini-4-neon-medium", level).unwrap(),
+                strings(&["--model", "gemini-4-neon-medium", "--effort", level])
+            );
+        }
+        assert!(typed_args("agy", "", "ultra").is_err());
     }
 }

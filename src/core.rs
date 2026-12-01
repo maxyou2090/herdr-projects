@@ -976,7 +976,11 @@ impl<'a> Core<'a> {
             pid: term.pid,
             exit_code: term.exit_code,
             reported: term.reported,
-            status_app: if term.reported { status.app.unwrap_or_default() } else { String::new() },
+            status_app: if term.reported {
+                status.app.as_deref().map(crate::agents::canonical_kind).unwrap_or_default().to_string()
+            } else {
+                String::new()
+            },
             labels: term.labels.clone(),
         })
     }
@@ -1669,5 +1673,23 @@ mod tests {
         assert_eq!(term.pane_id(), "hp-law-1");
         assert_eq!(term.label(L_WS), "hpw-law-1");
         assert_eq!(term.label(L_TAB), "hpw-law-1-t1");
+    }
+
+    #[test]
+    fn terminal_fate_normalizes_antigravity_status_app_to_agy() {
+        let runner = crate::runner::fake::FakeRunner::new();
+        let body = serde_json::json!({
+            "address": "t1",
+            "name": "hpc-demo",
+            "state": "live",
+            "reported": true,
+            "status": { "app": "antigravity", "state": "done" },
+            "labels": {}
+        })
+        .to_string();
+        runner.on("get", crate::runner::fake::ok(&body));
+        let herdr = Core::new("hc", "", &runner);
+        let fate = herdr.terminal_fate("hpc-demo").unwrap();
+        assert_eq!(fate.status_app, "agy");
     }
 }

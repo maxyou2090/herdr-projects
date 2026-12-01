@@ -51,6 +51,16 @@ pub fn is_kind(kind: &str) -> bool {
     KINDS.contains(&kind)
 }
 
+/// Normalizes a harness's self-reported OSC 7501 `app` name to `hp`'s
+/// canonical agent kind (for example, Antigravity reports `"antigravity"`
+/// while `hp` launches and labels it as `"agy"`).
+pub fn canonical_kind(raw: &str) -> &str {
+    match raw {
+        "antigravity" => "agy",
+        other => other,
+    }
+}
+
 /// The arguments that resume a native session `id` for `kind`, or `None` for
 /// a kind whose resume flag this table does not name (see the module comment:
 /// these are each harness CLI's own flag, kept by hand, not a core-provided
@@ -244,5 +254,13 @@ mod tests {
             assert_eq!(resume_args(kind, "hp-0123456789ab").unwrap(), ["--session", "hp-0123456789ab"], "{kind}");
         }
         assert_eq!(resume_args("pi", "hp-0123456789ab"), fresh_session_args("pi", "hp-0123456789ab"), "one flag, first launch or later one");
+    }
+
+    #[test]
+    fn canonical_kind_normalizes_antigravity_to_agy() {
+        assert_eq!(canonical_kind("antigravity"), "agy");
+        assert_eq!(canonical_kind("agy"), "agy");
+        assert_eq!(canonical_kind("claude"), "claude");
+        assert_eq!(canonical_kind(""), "");
     }
 }

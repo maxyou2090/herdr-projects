@@ -449,8 +449,10 @@ impl Default for Safety {
 
 impl Safety {
     /// The launch arguments for an agent of `kind`: the user's own `args`,
-    /// plus the kind's skip-permissions flag in yolo mode (once).
-    pub fn launch_args(&self, kind: &str, args: &[String]) -> Vec<String> {
+    /// plus the kind's skip-permissions flag in yolo mode (once), plus
+    /// session-scoped workspace trust for `agy` when `trust_screens` is
+    /// `"coordinator"` and no `--settings` flag was already supplied.
+    pub fn launch_args(&self, kind: &str, args: &[String], cwd: Option<&Path>) -> Vec<String> {
         let mut out = args.to_vec();
         if self.yolo {
             for flag in crate::safety::yolo_flags(kind).unwrap_or_default() {
@@ -458,6 +460,16 @@ impl Safety {
                     out.push(flag.to_string());
                 }
             }
+        }
+        if kind == "agy"
+            && self.trust_screens == crate::safety::COORDINATOR
+            && !out.iter().any(|a| a == "--settings" || a.starts_with("--settings="))
+            && let Some(dir) = cwd.filter(|p| !p.as_os_str().is_empty())
+        {
+            let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            let json = serde_json::json!({ "trustedWorkspaces": [canonical.to_string_lossy()] }).to_string();
+            out.push("--settings".to_string());
+            out.push(json);
         }
         out
     }
@@ -1269,12 +1281,12 @@ mod tests {
         let other = load_safety(config.path(), Path::new("/projects/other")).unwrap();
         assert_eq!((other.yolo, other.thread_agent_args), (true, vec!["--a".to_string()]));
 
-        let args = safety.launch_args("claude", &["--model".into(), "opus".into()]);
+        let args = safety.launch_args("claude", &["--model".into(), "opus".into()], None);
         assert_eq!(args, ["--model", "opus", "--dangerously-skip-permissions"]);
-        assert_eq!(safety.launch_args("codex", &[]), ["--dangerously-bypass-approvals-and-sandbox"]);
-        assert_eq!(safety.launch_args("claude", &["--dangerously-skip-permissions".into()]), ["--dangerously-skip-permissions"], "not twice");
-        assert!(safety.launch_args("kiro", &[]).is_empty(), "no known flag: nothing added");
-        assert!(Safety::default().launch_args("claude", &[]).is_empty(), "careful mode adds nothing");
+        assert_eq!(safety.launch_args("codex", &[], None), ["--dangerously-bypass-approvals-and-sandbox"]);
+        assert_eq!(safety.launch_args("claude", &["--dangerously-skip-permissions".into()], None), ["--dangerously-skip-permissions"], "not twice");
+        assert!(safety.launch_args("kiro", &[], None).is_empty(), "no known flag: nothing added");
+        assert!(Safety::default().launch_args("claude", &[], None).is_empty(), "careful mode adds nothing");
     }
 
     #[test]
@@ -1321,5 +1333,49 @@ mod tests {
             .unwrap()
             .flatten()
             .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+    }
+
+    #[test]
+    fn agy_launch_args_injects_trusted_workspaces_only_for_coordinator_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canonical = std::fs::canonicalize(&real).unwrap();
+
+        let coordinator = Safety { trust_screens: crate::safety::COORDINATOR.into(), ..Safety::default() };
+        let user = Safety { trust_screens: crate::safety::USER.into(), ..Safety::default() };
+
+        // Symlink resolves to canonical path (e.g. macOS /var -> /private/var).
+        #[cfg(unix)]
+        {
+            let args = coordinator.launch_args("agy", &[], Some(&link));
+            assert_eq!(args.len(), 2);
+            assert_eq!(args[0], "--settings");
+            let parsed: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+            assert_eq!(parsed, serde_json::json!({ "trustedWorkspaces": [canonical.to_string_lossy()] }));
+        }
+
+        // trust_screens = "user" never injects --settings.
+        assert!(user.launch_args("agy", &[], Some(&real)).is_empty());
+
+        // Existing --settings or --settings=... is preserved without duplication.
+        let with_sep = vec!["--settings".into(), "{}".into()];
+        assert_eq!(coordinator.launch_args("agy", &with_sep, Some(&real)), with_sep);
+        let with_eq = vec!["--settings={}".into()];
+        assert_eq!(coordinator.launch_args("agy", &with_eq, Some(&real)), with_eq);
+
+        // Non-existent path falls back to original path and JSON-escapes special characters.
+        let special = Path::new("/nonexistent/dir with \"quotes\" and \\backslash");
+        let args = coordinator.launch_args("agy", &[], Some(special));
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "--settings");
+        let parsed: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+        assert_eq!(parsed, serde_json::json!({ "trustedWorkspaces": ["/nonexistent/dir with \"quotes\" and \\backslash"] }));
+
+        // Non-agy harnesses never receive --settings.
+        assert!(coordinator.launch_args("claude", &[], Some(&real)).is_empty());
     }
 }
