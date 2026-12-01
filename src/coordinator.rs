@@ -819,13 +819,17 @@ fn fresh_session(kind: &str, base_args: &[String], resuming: bool) -> Option<(St
 
 /// Whether `args` already decide which session the agent opens: the flags a
 /// harness refuses beside one it is given, with or without a value. `-c` and
-/// `-r` are pi's short forms of `--continue` and `--resume`.
+/// `-r` are pi's short forms of `--continue` and `--resume`; `--conversation`
+/// is agy's.
 fn names_a_session(args: &[String]) -> bool {
-    const FLAGS: [&str; 6] = ["--session", "--session-id", "--continue", "--resume", "-c", "-r"];
+    const FLAGS: [&str; 7] = ["--session", "--session-id", "--continue", "--resume", "--conversation", "-c", "-r"];
     args.iter().any(|arg| {
         arg == "--no-session"
             || FLAGS.iter().any(|flag| arg == flag)
-            || arg.starts_with("--session=") || arg.starts_with("--session-id=") || arg.starts_with("--resume=")
+            || arg.starts_with("--session=")
+            || arg.starts_with("--session-id=")
+            || arg.starts_with("--resume=")
+            || arg.starts_with("--conversation=")
     })
 }
 
@@ -1441,15 +1445,21 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
     taken.extend(crate::lanes::coordinator_names(&project));
     taken.extend(previous.as_ref().map(|record| record.agent_name.clone()).filter(|name| !name.is_empty()));
     let name = names::free_coordinator(slug, &taken);
+    let legacy = crate::profiles::legacy_agent(&config, &settings, Role::Coordinator);
+    let base_args = crate::profiles::expand_home(&crate::profiles::launch_args(&profile, &safety.coordinator_agent_args, &legacy), &ctx.env.home);
+    let base_args = safety.launch_args(&kind, &base_args, Some(&dir));
     // With --new the recorded session belongs to a coordinator that stays
     // running: the new agent starts fresh and never inherits its session id.
     // Checking `agent_session_kind` alongside `recorded_kind` stops an in-place
     // `lanes.json` profile edit from handing one harness's session id to
-    // another harness.
+    // another harness. When the profile or `coordinator_agent_args` already
+    // passes a session flag (`--continue`, `--conversation`, etc.), skip
+    // appending resume args so the harness does not receive duplicate flags.
     let resume = previous
         .as_ref()
         .filter(|r| {
             !options.new
+                && !names_a_session(&base_args)
                 && recorded_kind(&config, r) == kind
                 && recorded_profile(r) == profile.name
                 && (r.agent_session_kind.is_empty() || r.agent_session_kind == kind)
@@ -1457,9 +1467,6 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         })
         .and_then(|r| crate::agents::resume_args(&kind, &r.agent_session))
         .unwrap_or_default();
-    let legacy = crate::profiles::legacy_agent(&config, &settings, Role::Coordinator);
-    let base_args = crate::profiles::expand_home(&crate::profiles::launch_args(&profile, &safety.coordinator_agent_args, &legacy), &ctx.env.home);
-    let base_args = safety.launch_args(&kind, &base_args, Some(&dir));
     // A coordinator starting with no session to resume gets one `hp` names
     // itself, because core never writes `hp_session` and a record without an id
     // cannot be resumed at all (t-0082): closing the Space and running `open`
@@ -4077,5 +4084,97 @@ mod default_line_tests {
         let lane = crate::lanes::Registry::load(&project).unwrap().get("c-1").cloned().unwrap();
         assert_eq!(lane.agent_session, agy_uuidv4);
         assert_eq!(lane.agent_session_kind, "agy");
+    }
+
+    #[test]
+    fn names_a_session_recognizes_agy_conversation_flags() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(names_a_session(&to_vec(&["--conversation", "cdc0a506-f69e-4fa1-85e6-714da113562b"])));
+        assert!(names_a_session(&to_vec(&["--conversation=cdc0a506-f69e-4fa1-85e6-714da113562b"])));
+        assert!(names_a_session(&to_vec(&["--continue"])));
+        assert!(names_a_session(&to_vec(&["--resume=abc"])));
+        assert!(names_a_session(&to_vec(&["--session-id=abc"])));
+        assert!(names_a_session(&to_vec(&["--no-session"])));
+        assert!(!names_a_session(&to_vec(&["--model", "gemini-4-neon-medium"])));
+    }
+
+    #[test]
+    fn open_skips_resume_when_base_args_already_name_a_session() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = crate::project::create(&root, "demo", vec![]).unwrap();
+        std::fs::create_dir_all(home.path().join("cfg")).unwrap();
+        let recorded_id = "cdc0a506-f69e-4fa1-85e6-714da113562b";
+        let explicit_id = "11111111-2222-4333-8444-555555555555";
+        let last_launch = |fake: &crate::fake_hc::FakeCore| -> String {
+            fake.calls
+                .borrow()
+                .iter()
+                .rev()
+                .find(|call| call.contains("hp-agent"))
+                .cloned()
+                .unwrap_or_else(|| panic!("no agent was launched: {:?}", fake.calls.borrow()))
+        };
+
+        // Case 1: profile explicitly passes `--conversation <explicit_id>`.
+        std::fs::write(
+            home.path().join("cfg/config.toml"),
+            format!("[profiles.agy-pinned]\nagent = \"agy\"\nargs = [\"--conversation\", \"{explicit_id}\"]\n"),
+        )
+        .unwrap();
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+        crate::lanes::Registry::update(&project, |registry| {
+            registry.lanes[0].profile = "agy-pinned".into();
+            registry.lanes[0].agent_session = recorded_id.into();
+            registry.lanes[0].agent_session_kind = "agy".into();
+        })
+        .unwrap();
+        let fake = crate::fake_hc::FakeCore::new();
+        open(&ctx(home.path(), &root, &fake), "demo", &OpenOptions { profile: Some("agy-pinned".into()), ..OpenOptions::default() }).unwrap();
+        let line = last_launch(&fake);
+        assert!(line.contains(explicit_id), "profile's explicit conversation id reaches agy: {line}");
+        assert!(!line.contains(recorded_id), "must not append recorded id beside profile --conversation: {line}");
+        assert_eq!(line.matches("--conversation").count(), 1, "must not duplicate --conversation: {line}");
+
+        // Case 2: profile explicitly passes `--continue`.
+        let pane = project.coordinator().unwrap().pane_id;
+        fake.terminals.borrow_mut().retain(|t| t.name != pane && t.address != pane);
+        std::fs::write(
+            home.path().join("cfg/config.toml"),
+            "[profiles.agy-cont]\nagent = \"agy\"\nargs = [\"--continue\"]\n",
+        )
+        .unwrap();
+        crate::lanes::Registry::update(&project, |registry| {
+            registry.lanes[0].profile = "agy-cont".into();
+            registry.lanes[0].agent_session = recorded_id.into();
+            registry.lanes[0].agent_session_kind = "agy".into();
+        })
+        .unwrap();
+        open(&ctx(home.path(), &root, &fake), "demo", &OpenOptions { profile: Some("agy-cont".into()), ..OpenOptions::default() }).unwrap();
+        let line = last_launch(&fake);
+        assert!(line.contains("--continue"), "profile's --continue reaches agy: {line}");
+        assert!(!line.contains("--conversation"), "must not append --conversation beside --continue: {line}");
+        assert!(!line.contains(recorded_id), "must not append recorded id beside --continue: {line}");
+
+        // Case 3: `coordinator_agent_args` passes `--conversation=<explicit_id>`.
+        let pane = project.coordinator().unwrap().pane_id;
+        fake.terminals.borrow_mut().retain(|t| t.name != pane && t.address != pane);
+        std::fs::write(project.project_md(), "+++\nname = \"demo\"\ncoordinator_profile = \"agy\"\n+++\n").unwrap();
+        std::fs::write(
+            home.path().join("cfg/config.toml"),
+            format!("[safety.default]\ncoordinator_agent_args = [\"--conversation={explicit_id}\"]\n"),
+        )
+        .unwrap();
+        crate::lanes::Registry::update(&project, |registry| {
+            registry.lanes[0].profile = "agy".into();
+            registry.lanes[0].agent_session = recorded_id.into();
+            registry.lanes[0].agent_session_kind = "agy".into();
+        })
+        .unwrap();
+        open(&ctx(home.path(), &root, &fake), "demo", &OpenOptions { profile: Some("agy".into()), ..OpenOptions::default() }).unwrap();
+        let line = last_launch(&fake);
+        assert!(line.contains(&format!("--conversation={explicit_id}")), "coordinator_agent_args reaches agy: {line}");
+        assert!(!line.contains(recorded_id), "must not append recorded id beside coordinator_agent_args --conversation=: {line}");
+        assert_eq!(line.matches("--conversation").count(), 1, "must not duplicate --conversation: {line}");
     }
 }
