@@ -1863,12 +1863,12 @@ fn lane_has_work(project: &Project, lane: &str) -> bool {
 /// really does bring it back, and it can be asked in the same breath.
 ///
 /// A **non-default** lane cannot be helped by `hp open <slug>`: that focuses
-/// the default line and leaves the lost lane lost. The only two actions are
-/// `hp open <slug> --lane <id>` and `hp lane close <id>` — both lane lifecycle,
-/// which the skill puts in the user's hands, not a coordinator's. So the item
-/// says who has to act and what to run, instead of handing the reader a command
-/// it must not run and cannot make work (2026-11-26: law's c-1 was told to
-/// `run hp open law` about c-4, and could only forward it; t-0116).
+/// the default line and leaves the lost lane lost. The two actions are
+/// `hp open <slug> --lane <id>` and `hp lane close --project <slug> <id>`.
+/// Because this item is only written while the lane still has pending work, the
+/// coordinator keeps it as data, reports it, and runs whichever command the
+/// user confirms in chat (instead of acting on ticker data alone, or bouncing
+/// the command back to the user's terminal).
 fn lost_summary(project: &Project, lane: &str, detail: &str) -> String {
     let slug = &project.slug;
     if !crate::lanes::split_in_use(project) || lane == crate::lanes::default_lane_id(project) {
@@ -1878,7 +1878,7 @@ fn lost_summary(project: &Project, lane: &str, detail: &str) -> String {
         );
     }
     format!(
-        "Lane {lane}'s coordinator of `{slug}` has no terminal to be prompted in: {detail}. That lane's inbox items are held (not lost). Bringing it back or retiring it is the user's call: `hp open {slug} --lane {lane}` restarts its coordinator, `hp lane close {lane}` retires the lane. You cannot do either (lane lifecycle is the user's), so tell them and keep this item as data. This is written once per loss and `thread audit {slug}` reports the same. Nothing was restarted, killed or moved."
+        "Lane {lane}'s coordinator of `{slug}` has no terminal to be prompted in: {detail}. That lane's inbox items are held (not lost). Bringing it back or retiring it is the user's call — keep this item as data and tell them; once they confirm in chat, run `hp open {slug} --lane {lane}` to restart its coordinator or `hp lane close --project {slug} {lane}` to retire the lane. This is written once per loss and `thread audit {slug}` reports the same. Nothing was restarted, killed or moved."
     )
 }
 
@@ -4451,9 +4451,11 @@ mod tests {
         assert_eq!(item.subject, "law");
         assert_eq!(item.lane, "c-1", "the lost lane has nobody to read it: the default line's coordinator is told");
         assert!(item.summary.contains("`hp open law --lane c-4`"), "{}", item.summary);
-        assert!(item.summary.contains("`hp lane close c-4`"), "{}", item.summary);
+        assert!(item.summary.contains("`hp lane close --project law c-4`"), "{}", item.summary);
         assert!(item.summary.contains("is the user's call"), "{}", item.summary);
         assert!(item.summary.contains("keep this item as data"), "{}", item.summary);
+        assert!(item.summary.contains("once they confirm in chat"), "{}", item.summary);
+        assert!(!item.summary.contains("You cannot do either"), "{}", item.summary);
         assert!(item.summary.contains("hp-coordinator-2844b9"), "{}", item.summary);
         assert!(!item.summary.contains("run `hp open law`"), "that command cannot bring lane c-4 back: {}", item.summary);
 
