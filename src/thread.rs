@@ -747,22 +747,22 @@ pub fn group(thread: &Thread, live: &Live, now: jiff::Timestamp) -> Group {
     if blocked_long || live.self_waiting() {
         return Group::WaitingOnYou;
     }
-    // 5: pull request and report facts. The harness showing `working` still
+    // 5: the harness reported an error (e.g. agy OSC 7501 state=error).
+    // Checked before PR / acknowledged-report rules so a follow-up error on a
+    // thread with an open PR is not swallowed into Landing or ReadyForReview,
+    // while a brand-new unread report still stays ReadyForReview.
+    let new_report = has_report && thread.report_hash != thread.acked_report_hash;
+    if state == Some("error") && !thread.prompt_pending && !new_report {
+        return Group::WaitingOnYou;
+    }
+    // 6: pull request and report facts. The harness showing `working` still
     // wins over an unread report: a report written mid-run is not a result.
     let pr_open = thread.pr_state.eq_ignore_ascii_case("open");
     if pr_open && thread.pr_review.eq_ignore_ascii_case("approved") {
         return Group::Landing;
     }
-    let new_report = has_report && thread.report_hash != thread.acked_report_hash;
     if (new_report || (has_report && pr_open)) && !thread.prompt_pending && state != Some("working") {
         return Group::ReadyForReview;
-    }
-    // 6: the harness reported an error (e.g. agy OSC 7501 state=error).
-    // Checked after rule 5 so a thread with a new report stays ReadyForReview,
-    // and before `self_working` so a recent progress report cannot mask an
-    // immediate API error.
-    if state == Some("error") && !thread.prompt_pending {
-        return Group::WaitingOnYou;
     }
     // 7: working by the harness or by its own report.
     if matches!(state, Some("working") | Some("blocked")) || thread.prompt_pending || live.self_working() {
@@ -1646,6 +1646,41 @@ mod tests {
         runner.on("du -sk", ok("4\t/x\n"));
         runner.on("rsync", fail(23, "rsync: write failed"));
         assert!(matches!(copy_home_local(&project, &t, true, &runner).outcome, CopyOutcome::Failed(_)));
+    }
+
+    #[test]
+    fn open_pr_follow_up_error_is_waiting_on_you_unless_new_report_exists() {
+        let now: jiff::Timestamp = "2026-12-01T12:00:00Z".parse().unwrap();
+        let live_error = Live {
+            pane_exists: true,
+            agent_state: Some("error".into()),
+            agent_status_msg: "429 quota exceeded".into(),
+            ..Live::default()
+        };
+
+        // Open PR + acknowledged report + state=error -> WaitingOnYou (not ReadyForReview).
+        let open_pr_acked = Thread {
+            status: Status::Open,
+            pr_state: "open".into(),
+            report_hash: "h1".into(),
+            acked_report_hash: "h1".into(),
+            ..Thread::default()
+        };
+        assert_eq!(group(&open_pr_acked, &live_error, now), Group::WaitingOnYou);
+
+        // Approved open PR + acknowledged report + state=error -> WaitingOnYou (not Landing).
+        let approved_pr_acked = Thread {
+            pr_review: "approved".into(),
+            ..open_pr_acked.clone()
+        };
+        assert_eq!(group(&approved_pr_acked, &live_error, now), Group::WaitingOnYou);
+
+        // Brand-new unread report + state=error -> stays ReadyForReview.
+        let unread_report = Thread {
+            acked_report_hash: String::new(),
+            ..open_pr_acked
+        };
+        assert_eq!(group(&unread_report, &live_error, now), Group::ReadyForReview);
     }
 }
 

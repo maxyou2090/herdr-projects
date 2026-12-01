@@ -1412,6 +1412,8 @@ fn row(t: &Thread, root: &Path, view: Option<&SessionView>, now: jiff::Timestamp
         format!("failed: {}", t.error)
     } else if !live.pane_exists {
         "pane closed".to_string()
+    } else if live.agent_state.as_deref() == Some("error") && !live.agent_status_msg.trim().is_empty() {
+        format!("error: {}", live.agent_status_msg.trim())
     } else {
         live.agent_state.unwrap_or_else(|| "no agent".into())
     };
@@ -2695,5 +2697,60 @@ mod coordinator_caller_tests {
         );
         let (ctx, project) = setup(home.path(), &runner, "t44");
         assert!(!called_from_coordinator(&ctx, &project));
+    }
+
+    #[test]
+    fn row_includes_agent_status_msg_on_error_state() {
+        let root = tempfile::tempdir().unwrap();
+        let now: jiff::Timestamp = "2026-12-01T12:00:00Z".parse().unwrap();
+        let runner = crate::runner::fake::FakeRunner::new();
+        let thread = Thread {
+            id: "t-0001".into(),
+            status: Status::Open,
+            kind: Kind::Local,
+            pane_id: "w1:p1".into(),
+            cwd: "/w/t-0001".into(),
+            agent: "agy".into(),
+            agent_name: "hp-demo-t-0001".into(),
+            ..Thread::default()
+        };
+        let pane = Pane { pane_id: "w1:p1".into(), cwd: "/w/t-0001".into(), ..Pane::default() };
+
+        let view_with_msg = SessionView {
+            herdr: Core::new("hc", "", &runner),
+            socket: String::new(),
+            agents: vec![Agent {
+                pane_id: "w1:p1".into(),
+                cwd: "/w/t-0001".into(),
+                name: "hp-demo-t-0001".into(),
+                agent: "agy".into(),
+                agent_status: "error".into(),
+                agent_status_msg: "  429 quota exceeded  ".into(),
+                interactive_ready: true,
+                ..Agent::default()
+            }],
+            panes: vec![pane.clone()],
+        };
+        let got = row(&thread, root.path(), Some(&view_with_msg), now);
+        assert_eq!(got.group, Group::WaitingOnYou);
+        assert_eq!(got.note, "error: 429 quota exceeded");
+
+        let view_blank_msg = SessionView {
+            herdr: Core::new("hc", "", &runner),
+            socket: String::new(),
+            agents: vec![Agent {
+                pane_id: "w1:p1".into(),
+                cwd: "/w/t-0001".into(),
+                name: "hp-demo-t-0001".into(),
+                agent: "agy".into(),
+                agent_status: "error".into(),
+                agent_status_msg: "   ".into(),
+                interactive_ready: true,
+                ..Agent::default()
+            }],
+            panes: vec![pane],
+        };
+        let got_blank = row(&thread, root.path(), Some(&view_blank_msg), now);
+        assert_eq!(got_blank.note, "error");
     }
 }

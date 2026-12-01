@@ -33,6 +33,11 @@ pub const RE_NUDGE_AFTER_SECS: i64 = 30 * 60;
 /// At most one aged reminder per project per this long: a coordinator that
 /// leaves items sitting is reminded, not spammed.
 pub const RE_NUDGE_EVERY_SECS: i64 = 30 * 60;
+/// Base backoff before retrying an unread inbox nudge after `hc send` reported
+/// `started == false` or the coordinator returned to `error`.
+pub const NUDGE_RETRY_BASE_SECS: i64 = 60;
+/// Upper bound on the exponential retry backoff for an unread inbox nudge.
+pub const NUDGE_RETRY_MAX_SECS: i64 = 15 * 60;
 /// How often the ticker reruns the registry audit ([`crate::audit`]) on its own.
 ///
 /// The check cannot ride on the sweep routine any more: a prompt routine is
@@ -120,6 +125,11 @@ pub struct State {
     /// accepted on read (§4.4).
     #[serde(default, deserialize_with = "string_or_map")]
     pub nudged: BTreeMap<String, String>,
+    /// lane id -> retry/backoff state for the current unseen-inbox batch when
+    /// `hc send` reported `started == false` or the coordinator returned to
+    /// `error` before reading the inbox.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nudge_retry: BTreeMap<String, NudgeRetry>,
     /// lane id -> when that lane's aged reminder last went out.
     #[serde(default, deserialize_with = "string_or_map")]
     pub renudged_at: BTreeMap<String, String>,
@@ -226,6 +236,25 @@ pub struct State {
     /// [`crate::lanes::FALLBACK_ID`].
     #[serde(skip)]
     pub default_lane: String,
+}
+
+/// Retry tracking for one lane's current unseen-inbox batch: records the batch
+/// hash, when the last nudge attempt went out, how many attempts have been made
+/// for this batch, and whether `hc send` reported `started == true`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NudgeRetry {
+    pub hash: String,
+    pub at: String,
+    pub attempts: u32,
+    pub started: bool,
+}
+
+/// Bounded exponential backoff in seconds for `attempts` (>= 1):
+/// 60s, 120s, 240s, 480s, capped at 900s (15m).
+pub fn nudge_retry_backoff_secs(attempts: u32) -> i64 {
+    let exp = attempts.saturating_sub(1).min(4);
+    (NUDGE_RETRY_BASE_SECS.saturating_mul(1i64 << exp)).min(NUDGE_RETRY_MAX_SECS)
 }
 
 /// One thread's report as `auto_resolve_nopr` last saw it: the hash, and when
@@ -924,6 +953,9 @@ pub fn load_state(project: &Project) -> State {
                 slots.entry(default_lane.clone()).or_insert(value);
             }
         }
+        if let Some(value) = state.nudge_retry.remove(crate::lanes::FALLBACK_ID) {
+            state.nudge_retry.entry(default_lane.clone()).or_insert(value);
+        }
     }
     state.default_lane = default_lane;
     state
@@ -955,6 +987,8 @@ pub fn save_state(project: &Project, state: &State) -> Result<()> {
         routines: &'a routine::States,
         config_errors: &'a BTreeSet<String>,
         nudged: String,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        nudge_retry: &'a BTreeMap<String, NudgeRetry>,
         renudged_at: String,
         idle_noted: &'a BTreeMap<String, String>,
         working_report: &'a BTreeMap<String, String>,
@@ -985,6 +1019,7 @@ pub fn save_state(project: &Project, state: &State) -> Result<()> {
             routines: &state.routines,
             config_errors: &state.config_errors,
             nudged: value(&state.nudged),
+            nudge_retry: &state.nudge_retry,
             renudged_at: value(&state.renudged_at),
             idle_noted: &state.idle_noted,
             working_report: &state.working_report,
@@ -1399,6 +1434,7 @@ pub(crate) const NO_COORDINATOR: &str = "items wait but no coordinator is idle l
 /// forever (2026-11-18, t-0053).
 pub(crate) const NO_COORDINATOR_GONE: &str = "items wait because the coordinator's terminal is gone; restart it with `open` in the project";
 pub(crate) const BOX_NOT_QUIET: &str = "items wait for the coordinator's input box to look empty";
+pub(crate) const NUDGE_NOT_STARTED: &str = "a nudge was sent but the coordinator did not start; waiting before retrying";
 const WAITING_FOR_READ: &str = "items were announced and wait for the coordinator to read them";
 const NOT_AGED: &str = "shown items sit unhandled but none is old enough for a reminder";
 const REMINDED: &str = "a reminder went out recently; the next waits for its spacing";
@@ -1426,18 +1462,51 @@ pub fn nudge(project: &Project, state: &mut State, settings: &Settings, herdr: &
     // lane, so this is one run over the old files and the old slots.
     let seen = inbox::seen_in(project, lane);
     let unhandled = inbox::unhandled_in(project, lane);
+    let key = state.key(lane).to_string();
     if unhandled.is_empty() {
+        state.nudge_retry.remove(&key);
         forget_box(state, lane);
         return Ok(NudgeOutcome::Quiet);
     }
     let unseen: Vec<inbox::Item> = unhandled.iter().filter(|i| !seen.contains(&i.id)).cloned().collect();
     if unseen.is_empty() {
+        state.nudge_retry.remove(&key);
         return aged_renudge(state, settings, herdr, lane, coordinator_ready, &unhandled, now);
     }
     let hash = hash_ids(&unseen.iter().map(|i| i.id.clone()).collect());
-    if state.slot_value(&state.nudged, lane) == hash {
-        forget_box(state, lane);
-        return Ok(NudgeOutcome::Held(WAITING_FOR_READ));
+    // A changed unseen batch resets any prior retry backoff.
+    if state.nudge_retry.get(&key).is_some_and(|r| r.hash != hash) {
+        state.nudge_retry.remove(&key);
+    }
+    let already_nudged = state.slot_value(&state.nudged, lane) == hash;
+    let in_error = coordinator_ready.is_some_and(|p| p.agent_status == "error");
+    if already_nudged {
+        if !in_error {
+            forget_box(state, lane);
+            return Ok(NudgeOutcome::Held(WAITING_FOR_READ));
+        }
+        // Coordinator returned to `error` while this batch is still unread:
+        // allow a bounded-backoff retry once the wait has elapsed.
+        let retry = state.nudge_retry.entry(key.clone()).or_insert_with(|| {
+            let since = coordinator_ready
+                .map(|p| p.pair_since.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| now.to_string());
+            NudgeRetry { hash: hash.clone(), at: since, attempts: 1, started: true }
+        });
+        let backoff = nudge_retry_backoff_secs(retry.attempts);
+        if thread::seconds_since(&retry.at, now) < backoff {
+            forget_box(state, lane);
+            return Ok(NudgeOutcome::Held(WAITING_FOR_READ));
+        }
+    } else if let Some(retry) = state.nudge_retry.get(&key) {
+        // Previous attempt did not start (`started == false`): wait out backoff.
+        let backoff = nudge_retry_backoff_secs(retry.attempts);
+        if thread::seconds_since(&retry.at, now) < backoff {
+            forget_box(state, lane);
+            return Ok(NudgeOutcome::Held(NUDGE_NOT_STARTED));
+        }
     }
     // This step only wakes a coordinator. Without one ready (or with
     // `nudge = false`) the one announcement is not spent: the items wait for
@@ -1455,10 +1524,18 @@ pub fn nudge(project: &Project, state: &mut State, settings: &Settings, herdr: &
     }
     // `agent_blocked` and other errors are returned, logged by the caller,
     // and the nudge is retried on a later tick.
-    herdr.agent_prompt(&pane.pane_id, &nudge_text(&unseen))?;
-    let key = state.key(lane).to_string();
-    state.nudged.insert(key, hash);
+    let started = herdr.agent_prompt_started(&pane.pane_id, &nudge_text(&unseen))?;
+    let attempts = state.nudge_retry.get(&key).map(|r| r.attempts.saturating_add(1)).unwrap_or(1);
+    state.nudge_retry.insert(
+        key.clone(),
+        NudgeRetry { hash: hash.clone(), at: now.to_string(), attempts, started },
+    );
     forget_box(state, lane);
+    if !started {
+        state.nudged.remove(&key);
+        return Ok(NudgeOutcome::Held(NUDGE_NOT_STARTED));
+    }
+    state.nudged.insert(key, hash);
     Ok(NudgeOutcome::Delivered)
 }
 
@@ -1564,7 +1641,7 @@ pub fn held_note(project: &Project, lane: &str, waiting: usize, now: jiff::Times
     // The aged-reminder reasons (`WAITING_FOR_READ`, `NOT_AGED`, `REMINDED`)
     // all describe items a coordinator was already told about: those keep the
     // usual heading, because an announced item costs no space.
-    if reason != NO_COORDINATOR && reason != BOX_NOT_QUIET && reason != NO_COORDINATOR_GONE {
+    if reason != NO_COORDINATOR && reason != BOX_NOT_QUIET && reason != NO_COORDINATOR_GONE && reason != NUDGE_NOT_STARTED {
         return None;
     }
     let tick_age = thread::seconds_since(&state.tick_at, now);
@@ -4505,6 +4582,133 @@ mod tests {
         assert_eq!(
             item.summary,
             "The coordinator of `demo` has no terminal to be prompted in: detail. Inbox items are held (not lost) until a coordinator runs again: run `hp open demo` in the project's session, and `hp context` shows what waited. This is written once per loss and `thread audit demo` reports the same. Nothing was restarted, killed or moved."
+        );
+    }
+
+    #[test]
+    fn nudge_retries_with_backoff_when_send_reports_started_false() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        unseen_item(&project, "20261008T140000Z-thread-state-t-0001-1", "2026-10-08T14:00:00Z");
+        let runner = FakeRunner::new();
+        runner.on("read w1:p1", ok(&screen("")));
+        runner.on("send w1:p1", ok(r#"{"started": false}"#));
+        let herdr = Core::new("herdr", "sock", &runner);
+        let mut state = State::default();
+        let settings = Settings::default();
+        let pane = idle_pane("2026-10-08T14:09:45Z");
+
+        assert_eq!(
+            nudge(&project, &mut state, &settings, &herdr, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-10-08T14:10:00Z")).unwrap(),
+            NudgeOutcome::Held(BOX_NOT_QUIET)
+        );
+        assert_eq!(
+            nudge(&project, &mut state, &settings, &herdr, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-10-08T14:10:10Z")).unwrap(),
+            NudgeOutcome::Held(NUDGE_NOT_STARTED)
+        );
+        assert!(state.nudged.is_empty(), "started=false must not permanently lock state.nudged");
+        assert_eq!(runner.count("send w1:p1"), 1);
+
+        // During backoff (< 60s), stays held without re-sending.
+        assert_eq!(
+            nudge(&project, &mut state, &settings, &herdr, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-10-08T14:10:50Z")).unwrap(),
+            NudgeOutcome::Held(NUDGE_NOT_STARTED)
+        );
+        assert_eq!(runner.count("send w1:p1"), 1);
+
+        // LegacyState persists nudge_retry across ticks.
+        save_state(&project, &state).unwrap();
+        let mut state = load_state(&project);
+        assert_eq!(state.nudge_retry.get(crate::lanes::FALLBACK_ID).map(|r| r.attempts), Some(1));
+
+        // After 60s backoff, goes through box_quiet again and succeeds when started=true.
+        let runner2 = FakeRunner::new();
+        runner2.on("read w1:p1", ok(&screen("")));
+        runner2.on("send w1:p1", ok(r#"{"started": true}"#));
+        let herdr2 = Core::new("herdr", "sock", &runner2);
+        assert_eq!(
+            nudge(&project, &mut state, &settings, &herdr2, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-10-08T14:11:10Z")).unwrap(),
+            NudgeOutcome::Held(BOX_NOT_QUIET)
+        );
+        assert_eq!(
+            nudge(&project, &mut state, &settings, &herdr2, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-10-08T14:11:20Z")).unwrap(),
+            NudgeOutcome::Delivered
+        );
+        assert_eq!(runner2.count("send w1:p1"), 1);
+        assert_eq!(state.nudged.len(), 1);
+    }
+
+    #[test]
+    fn nudge_retries_with_bounded_backoff_when_coordinator_returns_to_error() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        unseen_item(&project, "20261008T140000Z-thread-state-t-0001-1", "2026-10-08T14:00:00Z");
+        let runner = FakeRunner::new();
+        runner.on("read w1:p1", ok(&screen("")));
+        runner.on("send w1:p1", ok(r#"{"started": true}"#));
+        let herdr = Core::new("herdr", "sock", &runner);
+        let mut state = State::default();
+        let settings = Settings::default();
+        let pane_idle = idle_pane("2026-10-08T14:09:45Z");
+
+        // Initial delivery succeeds.
+        assert_eq!(
+            nudge(&project, &mut state, &settings, &herdr, crate::lanes::FALLBACK_ID, Some(&pane_idle), at("2026-10-08T14:10:00Z")).unwrap(),
+            NudgeOutcome::Held(BOX_NOT_QUIET)
+        );
+        assert_eq!(
+            nudge(&project, &mut state, &settings, &herdr, crate::lanes::FALLBACK_ID, Some(&pane_idle), at("2026-10-08T14:10:10Z")).unwrap(),
+            NudgeOutcome::Delivered
+        );
+        assert_eq!(runner.count("send w1:p1"), 1);
+
+        // Coordinator hits an API error without reading inbox.
+        let pane_err = crate::coordinator::LivePane {
+            pane_id: "w1:p1".into(),
+            agent: "codex".into(),
+            agent_status: "error".into(),
+            pair_since: "2026-10-08T14:10:20Z".into(),
+            ..Default::default()
+        };
+        // Still inside 60s backoff -> WAITING_FOR_READ.
+        assert_eq!(
+            nudge(&project, &mut state, &settings, &herdr, crate::lanes::FALLBACK_ID, Some(&pane_err), at("2026-10-08T14:10:50Z")).unwrap(),
+            NudgeOutcome::Held(WAITING_FOR_READ)
+        );
+        assert_eq!(runner.count("send w1:p1"), 1);
+
+        // Past 60s backoff, a draft in the box still blocks the retry.
+        let runner_draft = FakeRunner::new();
+        runner_draft.on("read w1:p1", ok(&screen("user draft")));
+        runner_draft.on("send w1:p1", ok(r#"{"started": true}"#));
+        let herdr_draft = Core::new("herdr", "sock", &runner_draft);
+        assert_eq!(
+            nudge(&project, &mut state, &settings, &herdr_draft, crate::lanes::FALLBACK_ID, Some(&pane_err), at("2026-10-08T14:11:10Z")).unwrap(),
+            NudgeOutcome::Held(BOX_NOT_QUIET)
+        );
+        assert_eq!(runner_draft.count("send w1:p1"), 0);
+
+        // Once the box is empty and quiet for 10s, the retry goes out.
+        assert_eq!(
+            nudge(&project, &mut state, &settings, &herdr, crate::lanes::FALLBACK_ID, Some(&pane_err), at("2026-10-08T14:11:20Z")).unwrap(),
+            NudgeOutcome::Held(BOX_NOT_QUIET)
+        );
+        assert_eq!(
+            nudge(&project, &mut state, &settings, &herdr, crate::lanes::FALLBACK_ID, Some(&pane_err), at("2026-10-08T14:11:30Z")).unwrap(),
+            NudgeOutcome::Delivered
+        );
+        assert_eq!(runner.count("send w1:p1"), 2);
+
+        // Next backoff doubles to 120s (and is bounded at NUDGE_RETRY_MAX_SECS).
+        assert_eq!(nudge_retry_backoff_secs(1), 60);
+        assert_eq!(nudge_retry_backoff_secs(2), 120);
+        assert_eq!(nudge_retry_backoff_secs(3), 240);
+        assert_eq!(nudge_retry_backoff_secs(4), 480);
+        assert_eq!(nudge_retry_backoff_secs(5), NUDGE_RETRY_MAX_SECS);
+        assert_eq!(nudge_retry_backoff_secs(20), NUDGE_RETRY_MAX_SECS);
+        assert_eq!(
+            nudge(&project, &mut state, &settings, &herdr, crate::lanes::FALLBACK_ID, Some(&pane_err), at("2026-10-08T14:13:00Z")).unwrap(),
+            NudgeOutcome::Held(WAITING_FOR_READ)
         );
     }
 }
