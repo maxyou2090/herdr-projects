@@ -43,8 +43,19 @@ pub fn adoptable_agent_except(ctx: &Ctx, herdr: &Core, socket: &str, pane: &str,
         if record.socket != socket {
             continue;
         }
-        if own != Some(slug.as_str()) && coordinator::is_coordinator(&record, &agent) {
-            bail!("pane {pane} is a coordinator of `{slug}` (its working directory is the project folder)");
+        if own != Some(slug.as_str()) {
+            let is_coord = if let Some(registry) = crate::lanes::Registry::load(&other) {
+                crate::lanes::classify(&other, &record, &agent).counts_as_coordinator()
+                    || registry
+                        .open_lanes()
+                        .into_iter()
+                        .any(|lane| coordinator::is_coordinator(&registry.coordinator_for(&other, lane), &agent))
+            } else {
+                coordinator::is_coordinator(&record, &agent)
+            };
+            if is_coord {
+                bail!("pane {pane} is a coordinator of `{slug}` (its working directory is the project folder)");
+            }
         }
         if let Some(t) = thread::list(&other).iter().find(|t| t.status != Status::Resolved && t.pane_id == pane && thread::agent_matches(t, &agent)) {
             bail!("pane {pane} is already thread {} of `{slug}`", t.id);
@@ -138,4 +149,99 @@ pub fn adopt(ctx: &Ctx, slug: &str, pane: &str, title: &str, task: Option<String
     let adopted = thread::load(&project, &id)?;
     threads::report_thread_tokens(&herdr, &adopted, slug);
     Ok(adopted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_hc::FakeCore;
+
+    #[test]
+    fn adoptable_agent_except_refuses_non_default_lane_coordinator_even_after_cwd_drift() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "Alpha", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let elsewhere = home.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let elsewhere_str = elsewhere.to_string_lossy().into_owned();
+
+        project
+            .update_coordinator(|c| {
+                c.socket = "sock-1".into();
+                c.pane_id = "p-1".into();
+                c.cwd = dir.clone();
+                c.agent_session = "sess-1".into();
+            })
+            .unwrap();
+        let registry = crate::lanes::Registry {
+            lanes: vec![
+                crate::lanes::Lane {
+                    id: "c-1".into(),
+                    name: "default".into(),
+                    label: "Alpha".into(),
+                    status: crate::lanes::Status::Open,
+                    pane_id: "p-1".into(),
+                    agent_session: "sess-1".into(),
+                    ..crate::lanes::Lane::default()
+                },
+                crate::lanes::Lane {
+                    id: "c-2".into(),
+                    name: "side".into(),
+                    label: "side".into(),
+                    status: crate::lanes::Status::Open,
+                    pane_id: "p-2".into(),
+                    agent_session: "sess-2".into(),
+                    ..crate::lanes::Lane::default()
+                },
+            ],
+            default: "c-1".into(),
+            next: 3,
+        };
+        registry.save(&project).unwrap();
+
+        let core = FakeCore::new();
+        core.terminal("p-2", &elsewhere_str, &[("hp_agent", "hpc-alpha-2"), ("hp_kind", "agy"), ("hp_session", "sess-2")]);
+        core.terminal("p-free", &elsewhere_str, &[("hp_agent", "free-agent"), ("hp_kind", "agy")]);
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let ctx = Ctx { env: &env, root, config_dir: home.path().join("cfg"), runner: &core, detached_ticker: false };
+        let herdr = Core::new("hc", "sock-1", &core);
+
+        let err = adoptable_agent_except(&ctx, &herdr, "sock-1", "p-2", None).unwrap_err();
+        assert!(err.to_string().contains("is a coordinator of `alpha`"), "{err:#}");
+
+        // Exempting `alpha` itself (for `hp lane adopt`) allows adopting `p-2`.
+        assert!(adoptable_agent_except(&ctx, &herdr, "sock-1", "p-2", Some("alpha")).is_ok());
+
+        // An unrelated pane in the same session is still adoptable.
+        assert!(adoptable_agent_except(&ctx, &herdr, "sock-1", "p-free", None).is_ok());
+    }
+
+    #[test]
+    fn adoptable_agent_except_falls_back_to_coordinator_json_without_lanes() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "Beta", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        assert!(!crate::lanes::exists(&project));
+
+        project
+            .update_coordinator(|c| {
+                c.socket = "sock-1".into();
+                c.pane_id = "p-1".into();
+                c.cwd = dir.clone();
+            })
+            .unwrap();
+
+        let core = FakeCore::new();
+        core.terminal("p-1", &dir, &[("hp_agent", "hpc-beta"), ("hp_kind", "agy")]);
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let ctx = Ctx { env: &env, root, config_dir: home.path().join("cfg"), runner: &core, detached_ticker: false };
+        let herdr = Core::new("hc", "sock-1", &core);
+
+        let err = adoptable_agent_except(&ctx, &herdr, "sock-1", "p-1", None).unwrap_err();
+        assert!(err.to_string().contains("is a coordinator of `beta`"), "{err:#}");
+    }
 }

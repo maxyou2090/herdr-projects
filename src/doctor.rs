@@ -476,6 +476,9 @@ fn report(
         if let Some((mark, detail)) = memory_size_line(&project) {
             check(&mut out, mark, &format!("memory {slug}"), detail);
         }
+        if let Some((mark, detail)) = lanes_registry_line(&project, fix) {
+            check(&mut out, mark, &format!("lanes {slug}"), detail);
+        }
         // The routine journal is append-only and never rotated: a hint, never a
         // failure, once it is long enough that a person may want to clean it.
         if let Some(lines) = crate::routine::journal_lines(&project).filter(|lines| *lines > 2000) {
@@ -681,6 +684,33 @@ fn profile_kind(config: &crate::profiles::Config, profile_name: &str) -> Option<
             let kind = crate::agents::canonical_kind(profile_name);
             crate::agents::is_kind(kind).then(|| kind.to_string())
         })
+}
+
+fn lanes_registry_line(project: &project::Project, fix: bool) -> Option<(Option<bool>, String)> {
+    if crate::lanes::exists(project) {
+        if crate::lanes::Registry::load(project).is_none() {
+            return Some((Some(false), ".state/lanes.json is unreadable; fix or remove it before running `open`".into()));
+        }
+        return None;
+    }
+    if !fix {
+        return Some((None, "no .state/lanes.json; `doctor --fix` initializes default lane c-1".into()));
+    }
+    match crate::lanes::Registry::ensure_written(project) {
+        Ok(true) => {
+            // Preserve pre-lane inbox-seen state under the default lane so seen
+            // items are not nudged a second time.
+            let old_seen = project.state_dir().join("inbox-seen.json");
+            let new_seen_dir = project.state_dir().join("inbox-seen");
+            let new_seen = new_seen_dir.join(format!("{}.json", crate::lanes::FALLBACK_ID));
+            if old_seen.is_file() && !new_seen.exists() {
+                let _ = std::fs::create_dir_all(&new_seen_dir).and_then(|()| std::fs::copy(&old_seen, &new_seen).map(|_| ()));
+            }
+            Some((Some(true), "fixed: initialized .state/lanes.json with default lane c-1".into()))
+        }
+        Ok(false) => None,
+        Err(error) => Some((Some(false), format!("could not initialize .state/lanes.json ({error:#})"))),
+    }
 }
 
 fn stale_sessions_line(
@@ -1446,5 +1476,44 @@ mod tests {
         assert!(text.contains("[warn] tasks size demo:"), "{text}");
         assert!(text.contains("[FAIL] memory demo:"), "{text}");
         assert!(!healthy);
+    }
+
+    #[test]
+    fn doctor_fix_initializes_missing_lanes_json_and_preserves_inbox_seen() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "Legacy", vec![]).unwrap();
+        assert!(!crate::lanes::exists(&project));
+        project
+            .update_coordinator(|c| {
+                c.pane_id = "p-1".into();
+                c.agent_name = "hpc-legacy".into();
+                c.agent_session = "sess-legacy".into();
+                c.profile = "agy".into();
+            })
+            .unwrap();
+        let seen = std::collections::BTreeSet::from(["item-1".to_string(), "item-2".to_string()]);
+        project::write_json(&project.state_dir().join("inbox-seen.json"), &seen).unwrap();
+
+        // Read-only doctor warns and does not write lanes.json.
+        let (mark, detail) = lanes_registry_line(&project, false).expect("missing lanes.json warns");
+        assert_eq!(mark, None);
+        assert!(detail.contains("doctor --fix"), "{detail}");
+        assert!(!crate::lanes::exists(&project));
+
+        // doctor --fix initializes default lane c-1 and carries inbox-seen.json.
+        let (mark, detail) = lanes_registry_line(&project, true).expect("doctor --fix writes lanes.json");
+        assert_eq!(mark, Some(true));
+        assert!(detail.contains("fixed:"), "{detail}");
+        let reg = crate::lanes::Registry::load(&project).expect("lanes.json written");
+        assert_eq!(reg.default, "c-1");
+        assert_eq!(reg.lanes.len(), 1);
+        assert_eq!(reg.lanes[0].pane_id, "p-1");
+        assert_eq!(reg.lanes[0].agent_session, "sess-legacy");
+        assert_eq!(reg.lanes[0].profile, "agy");
+        assert_eq!(crate::inbox::seen_in(&project, "c-1"), seen, "pre-lane inbox-seen carries over to c-1");
+
+        // Second check is clean (no output).
+        assert!(lanes_registry_line(&project, false).is_none());
+        assert!(lanes_registry_line(&project, true).is_none());
     }
 }

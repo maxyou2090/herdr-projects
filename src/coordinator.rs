@@ -82,6 +82,7 @@ pub fn coordinator_space_ids(project: &Project) -> Vec<String> {
     let mut ids = crate::lanes::open_spaces(project);
     if let Some(record) = project.coordinator()
         && !record.workspace_id.is_empty()
+        && !ids.contains(&record.workspace_id)
     {
         ids.push(record.workspace_id.clone());
     }

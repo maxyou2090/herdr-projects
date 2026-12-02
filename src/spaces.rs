@@ -302,18 +302,18 @@ pub fn sync_home_label(project: &Project, herdr: &Core) {
 }
 
 fn sync_home_label_in(project: &Project, herdr: &Core, workspaces: &[Workspace]) {
-    let Some(record) = project.coordinator() else {
-        return;
-    };
-    if record.workspace_id.is_empty() {
+    let space_ids = crate::lanes::open_spaces(project);
+    if space_ids.is_empty() {
         return;
     }
     let Ok((settings, _)) = project.read_project_md() else {
         return;
     };
     let label = project::home_label(&settings.name, &project.slug);
-    if workspaces.iter().find(|w| w.workspace_id == record.workspace_id).is_some_and(|w| w.label != label) {
-        let _ = herdr.name_space(&record.workspace_id, &label);
+    for space_id in space_ids {
+        if workspaces.iter().find(|w| w.workspace_id == space_id).is_some_and(|w| w.label != label) {
+            let _ = herdr.name_space(&space_id, &label);
+        }
     }
 }
 
@@ -399,5 +399,73 @@ mod tests {
 
         let ls_calls = core.calls.borrow().iter().filter(|c| c.as_str() == "hc --json ls").count();
         assert_eq!(ls_calls, 1, "sync_labels must share one workspace_list call: {:?}", core.calls.borrow());
+    }
+
+    #[test]
+    fn sync_home_label_renames_all_open_lane_spaces_and_skips_closed_lanes() {
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::project::create(root.path(), "REXA", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        let sp1 = app.shown_space("old-1");
+        let sp2 = app.shown_space("old-2");
+        let sp3 = app.shown_space("closed-3");
+        core.terminal("p-1", &dir, &[("hp_ws", sp1.as_str()), (L_WS_LABEL, "old-1")]);
+        core.terminal("p-2", &dir, &[("hp_ws", sp2.as_str()), (L_WS_LABEL, "old-2")]);
+        core.terminal("p-3", &dir, &[("hp_ws", sp3.as_str()), (L_WS_LABEL, "closed-3")]);
+
+        project
+            .update_coordinator(|c| {
+                c.socket = "fake-session".into();
+                c.workspace_id = sp1.clone();
+                c.cwd = dir.clone();
+            })
+            .unwrap();
+        let registry = crate::lanes::Registry {
+            lanes: vec![
+                crate::lanes::Lane {
+                    id: "c-1".into(),
+                    name: "default".into(),
+                    label: "REXA".into(),
+                    status: crate::lanes::Status::Open,
+                    pane_id: "p-1".into(),
+                    ..crate::lanes::Lane::default()
+                },
+                crate::lanes::Lane {
+                    id: "c-2".into(),
+                    name: "side".into(),
+                    label: "side".into(),
+                    status: crate::lanes::Status::Open,
+                    pane_id: "p-2".into(),
+                    ..crate::lanes::Lane::default()
+                },
+                crate::lanes::Lane {
+                    id: "c-3".into(),
+                    name: "retired".into(),
+                    label: "retired".into(),
+                    status: crate::lanes::Status::Closed,
+                    pane_id: "p-3".into(),
+                    ..crate::lanes::Lane::default()
+                },
+            ],
+            default: "c-1".into(),
+            next: 4,
+        };
+        registry.save(&project).unwrap();
+        let live = vec![
+            crate::coordinator::LivePane { pane_id: "p-1".into(), workspace_id: sp1.clone(), lane: "c-1".into(), ..Default::default() },
+            crate::coordinator::LivePane { pane_id: "p-2".into(), workspace_id: sp2.clone(), lane: "c-2".into(), ..Default::default() },
+            crate::coordinator::LivePane { pane_id: "p-3".into(), workspace_id: sp3.clone(), lane: "c-3".into(), ..Default::default() },
+        ];
+        project::write_json(&project.state_dir().join("coordinators.json"), &live).unwrap();
+
+        let herdr = Core::new("hc", "", &app);
+        sync_home_label(&project, &herdr);
+
+        let spaces = app.spaces.borrow();
+        assert_eq!(spaces.iter().find(|(id, _)| id == &sp1).map(|(_, n)| n.as_str()), Some("REXA"));
+        assert_eq!(spaces.iter().find(|(id, _)| id == &sp2).map(|(_, n)| n.as_str()), Some("REXA"));
+        assert_eq!(spaces.iter().find(|(id, _)| id == &sp3).map(|(_, n)| n.as_str()), Some("closed-3"), "closed lane Space is untouched");
     }
 }
