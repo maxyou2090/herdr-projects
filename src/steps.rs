@@ -41,7 +41,7 @@ pub const NUDGE_RETRY_MAX_SECS: i64 = 15 * 60;
 /// How often the ticker reruns the registry audit ([`crate::audit`]) on its own.
 ///
 /// The check cannot ride on the sweep routine any more: a prompt routine is
-/// suppressed when nothing needs a person ([`prompt_fingerprint`]), and a
+/// suppressed when nothing needs a person ([`prompt_threads`]), and a
 /// thread that already says `resolved` never needs one — it is exactly the
 /// thread that runs for 22 hours unnoticed while the project looks quiet. So
 /// the ticker asks the question itself, on a clock, no matter how quiet the
@@ -2469,7 +2469,7 @@ fn git_text(ctx: &Ctx, folder: &str, args: &[&str]) -> Option<String> {
 ///   the law project produced about 40 in three hours (t-0029) and the sweep
 ///   could never stay quiet. Nothing is lost by leaving it out: a thread that
 ///   waits on you or has a report to read is counted from its record's group
-///   ([`prompt_fingerprint`]), a failed launch sets `Status::Failed` (also
+///   ([`prompt_threads`]), a failed launch sets `Status::Failed` (also
 ///   counted there), a stuck pane writes a `thread-error` item (counted), and
 ///   the item itself still reaches the coordinator through the nudge, whose
 ///   own kinds do include `thread-state` ([`RE_NUDGE_KINDS`]). The events
@@ -2489,43 +2489,66 @@ const PROMPT_IGNORED_KINDS: [&str; 2] = ["routine", "thread-state"];
 
 /// The unhandled items a prompt-only routine may have to act on, oldest
 /// first ([`inbox::unhandled`] already sorts by id).
+///
+/// Routine items are written with `lane = ""` (routed to the default lane), so
+/// when the project uses `lanes.json` only items routed to the default lane
+/// count; pre-lane projects keep the project-wide list unchanged (t-0139).
 fn prompt_items(project: &Project) -> Vec<inbox::Item> {
-    let mut items = inbox::unhandled(project);
+    let mut items = if crate::lanes::split_in_use(project) {
+        inbox::unhandled_in(project, &crate::lanes::default_lane_id(project))
+    } else {
+        inbox::unhandled(project)
+    };
     items.retain(|i| !PROMPT_IGNORED_KINDS.contains(&i.kind.as_str()));
     items
 }
 
-/// What a prompt-only routine could act on, measured by the one question it
-/// asks: does anything need a person? A thread counts when the group the
-/// ticker last computed for it is one the project counts as needing the user
-/// ([`crate::labels::needs_you`]: waiting on you, or ready for review — a new
-/// report, an open pull request, a prompt on its pane, a failed or dead
-/// thread), or when its launch failed before a group was ever computed. A
+/// The threads a prompt-only routine could act on, measured by the one
+/// question it asks: does anything need a person? A thread counts when the
+/// group the ticker last computed for it is one the project counts as needing
+/// the user ([`crate::labels::needs_you`]: waiting on you, or ready for review
+/// — a new report, an open pull request, a prompt on its pane, a failed or
+/// dead thread), or when its launch failed before a group was ever computed. A
 /// thread that is merely working, reporting or landing contributes nothing: a
 /// thread talking to itself is not a reason to sweep. The group comes from
 /// `last_group`, which the ticker writes from the live view earlier in the
-/// same tick, so this adds no Herdr call. The routine's own prompt stays in:
-/// editing it re-arms the routine. Unhandled items are **not** hashed here:
-/// they are compared by id against the ids seen at the last fire
-/// (`routine::State::seen_items`), because a hash of the current set changes
-/// when the coordinator archives an item — which is how it answers a sweep,
-/// so the sweep would call itself back (t-0029). Everything is sorted by id
-/// and holds no timestamp, so a restart or a different read order produces the
-/// same hash.
-fn prompt_fingerprint(project: &Project, routine: &routine::Routine) -> String {
-    let mut text = String::new();
+/// same tick, so this adds no Herdr call.
+///
+/// When the project has `lanes.json`, only threads admitted by the default
+/// lane are counted, matching the default-lane routine item and its
+/// coordinator's `hp context`; pre-lane projects keep every thread (t-0139).
+///
+/// Returned as `"<thread_id> <group>"` strings and compared incrementally
+/// against `routine::State::seen_threads`, so resolving a thread or returning
+/// it to `working` does not trigger a bounce empty sweep.
+fn prompt_threads(project: &Project) -> BTreeSet<String> {
+    let default_scope = crate::lanes::split_in_use(project).then(|| {
+        let lane = crate::lanes::default_lane_id(project);
+        crate::lanes::Scope { lane: lane.clone(), default_lane: lane }
+    });
+    let mut threads = BTreeSet::new();
     for t in thread::list(project).into_iter().filter(|t| t.status != Status::Resolved) {
+        if let Some(scope) = &default_scope
+            && !scope.admits(&t.lane)
+        {
+            continue;
+        }
         let needs_person = if t.status == Status::Failed {
             Some("failed")
         } else {
             Group::from_token(&t.last_group).filter(|g| crate::labels::needs_you(*g)).map(Group::token)
         };
         if let Some(group) = needs_person {
-            text.push_str(&format!("{} {group}\n", t.id));
+            threads.insert(format!("{} {group}", t.id));
         }
     }
-    text.push_str(&routine.prompt);
-    thread::sha256_hex(text.as_bytes())
+    threads
+}
+
+/// Hash of a routine's prompt text alone: editing the prompt re-arms the
+/// routine without folding the thread set into the hash (t-0139).
+fn prompt_hash(routine: &routine::Routine) -> String {
+    thread::sha256_hex(routine.prompt.as_bytes())
 }
 
 /// Step 3, plus `config-error` items for files that do not parse or still
@@ -2595,22 +2618,27 @@ pub fn routines(project: &Project, state: &mut State, coordinator: bool, project
         // re-derive what it already knows and wait for the user again.
         // Counted, nothing delivered; any new needs-you fact re-arms it.
         //
-        // Items are compared by id against the set seen at the last fire,
-        // not against the current set: the coordinator answers a sweep by
-        // archiving the items it read, and archiving must not itself be
-        // news (t-0029). An item that appeared after the last fire and is
-        // still unhandled is news; one that was already there is not,
-        // whether it was archived since or not.
-        let fingerprint = prompt_fingerprint(project, r);
+        // Both threads (`seen_threads`) and items (`seen_items`) are compared
+        // incrementally against the set seen at the last fire: archiving an
+        // item (t-0029) or resolving / resuming a thread (t-0139) is how the
+        // coordinator answers a sweep and must not itself schedule another.
+        // On a quiet run, `seen_threads` is intersected with the current set so
+        // a thread that leaves `needs_you` and later re-enters it is news again.
+        let hash = prompt_hash(r);
+        let threads = prompt_threads(project);
         let items = prompt_items(project);
-        let unseen = items.iter().any(|i| !entry.seen_items.contains(&i.id));
-        if fingerprint == entry.output_hash && !unseen {
+        let prompt_changed = hash != entry.output_hash;
+        let unseen_thread = threads.iter().any(|t| !entry.seen_threads.contains(t));
+        let unseen_item = items.iter().any(|i| !entry.seen_items.contains(&i.id));
+        if !prompt_changed && !unseen_thread && !unseen_item {
+            entry.seen_threads.retain(|t| threads.contains(t));
             entry.quiet += 1;
             continue;
         }
         entry.skipped = 0;
         entry.quiet = 0;
-        entry.output_hash = fingerprint;
+        entry.output_hash = hash;
+        entry.seen_threads = threads;
         entry.seen_items = items.into_iter().map(|i| i.id).collect();
         errors.extend(inbox::write(project, "routine", &r.name, "due", &format!("routine `{}` is due", r.name), &r.prompt).err());
     }
@@ -3471,47 +3499,250 @@ mod tests {
         assert_eq!(state.routines["sweep"].quiet, 6);
     }
 
-    /// The fingerprint is the needs-you shape of the project plus the prompt.
-    /// Item ids are compared separately, and only for kinds that need a
-    /// person: a restating kind is not a fact, and a needs-you kind is not part
-    /// of the hash, so archiving it cannot change the hash.
+    /// `prompt_threads` holds the needs-you threads, `prompt_hash` holds only
+    /// the prompt text, and `prompt_items` holds only unhandled kinds that need
+    /// a person: a restating kind is ignored, and archiving an item or
+    /// resolving a thread never alters `prompt_hash`.
     #[test]
     fn the_fingerprint_holds_the_people_who_are_owed_something_and_not_the_item_ids() {
         let root = tempfile::tempdir().unwrap();
         let project = sweep_project(root.path());
         let sweep = |project: &Project| routine::load_all(project).0.into_iter().find(|r| r.name == "sweep").unwrap();
-        let empty = prompt_fingerprint(&project, &sweep(&project));
+        let initial_hash = prompt_hash(&sweep(&project));
+        assert!(prompt_threads(&project).is_empty());
 
         // Restating kinds and the routine's own lifecycle are left out.
         inbox::write_in(&project, "", "thread-state", "t-0001", "idle", "s", "").unwrap();
         inbox::write_in(&project, "", "routine", "sweep", "due", "s", "").unwrap();
-        assert_eq!(prompt_fingerprint(&project, &sweep(&project)), empty);
+        assert_eq!(prompt_hash(&sweep(&project)), initial_hash);
+        assert!(prompt_threads(&project).is_empty());
         assert!(prompt_items(&project).is_empty(), "no kind here needs a person");
 
         // A kind that needs a person is seen, but by id, not by hash.
         let pr = inbox::write_in(&project, "", "pr", "t-0001", "merged", "s", "").unwrap();
-        assert_eq!(prompt_fingerprint(&project, &sweep(&project)), empty);
+        assert_eq!(prompt_hash(&sweep(&project)), initial_hash);
         assert_eq!(prompt_items(&project).into_iter().map(|i| i.id).collect::<Vec<_>>(), vec![pr.clone()]);
 
-        // A thread that waits on you, and a failed launch, are in the hash.
+        // A thread that waits on you, and a failed launch, are in `prompt_threads`.
         let t = thread::allocate(&project, |t| {
             t.title = "blocked".into();
             t.status = Status::Open;
             t.last_group = Group::WaitingOnYou.token().into();
         })
         .unwrap();
-        assert_ne!(prompt_fingerprint(&project, &sweep(&project)), empty);
+        assert_eq!(prompt_threads(&project), BTreeSet::from([format!("{} waiting-on-you", t.id)]));
         thread::update(&project, &t.id, |t| t.last_group = Group::Working.token().into()).unwrap();
-        assert_eq!(prompt_fingerprint(&project, &sweep(&project)), empty);
+        assert!(prompt_threads(&project).is_empty());
         thread::update(&project, &t.id, |t| t.status = Status::Failed).unwrap();
-        assert_ne!(prompt_fingerprint(&project, &sweep(&project)), empty);
+        assert_eq!(prompt_threads(&project), BTreeSet::from([format!("{} failed", t.id)]));
 
         // Editing the prompt re-arms it.
-        let before = prompt_fingerprint(&project, &sweep(&project));
+        let before = prompt_hash(&sweep(&project));
         std::fs::write(project.dir().join("routines").join("sweep.md"), "+++\nschedule = \"every 1m\"\n+++\nGo, differently.\n").unwrap();
-        let edited = prompt_fingerprint(&project, &sweep(&project));
+        let edited = prompt_hash(&sweep(&project));
         assert_ne!(edited, before);
-        assert_ne!(edited, empty);
+        assert_ne!(edited, initial_hash);
+    }
+
+    /// B1 (t-0139): resolving a thread (1->0 or 2->1) or returning it to
+    /// `working` must not trigger a bounce empty sweep, while the same thread
+    /// re-entering `needs_you` later still re-arms the sweep.
+    #[test]
+    fn resolving_or_resuming_threads_does_not_bounce_and_reentering_rearms() {
+        let root = tempfile::tempdir().unwrap();
+        let project = sweep_project(root.path());
+        let mut state = State::default();
+        let due = |state: &mut State, t: &str| routines(&project, state, true, None, &zoned(t));
+        assert!(due(&mut state, "2026-10-08T14:00:00Z").is_empty());
+        assert!(due(&mut state, "2026-10-08T14:01:00Z").is_empty());
+        take_fired(&project, "routine");
+
+        // Two threads enter needs_you -> fires once, both recorded in seen_threads.
+        let t1 = thread::allocate(&project, |t| {
+            t.title = "one".into();
+            t.status = Status::Open;
+            t.last_group = Group::ReadyForReview.token().into();
+        })
+        .unwrap();
+        let t2 = thread::allocate(&project, |t| {
+            t.title = "two".into();
+            t.status = Status::Open;
+            t.last_group = Group::WaitingOnYou.token().into();
+        })
+        .unwrap();
+        assert!(due(&mut state, "2026-10-08T14:02:00Z").is_empty());
+        take_fired(&project, "routine");
+        assert_eq!(state.routines["sweep"].quiet, 0);
+        assert_eq!(
+            state.routines["sweep"].seen_threads,
+            BTreeSet::from([format!("{} ready-for-review", t1.id), format!("{} waiting-on-you", t2.id)])
+        );
+
+        // 2 -> 1: resolving t1 must NOT bounce a sweep, and seen_threads prunes t1.
+        thread::update(&project, &t1.id, |t| t.status = Status::Resolved).unwrap();
+        assert!(due(&mut state, "2026-10-08T14:03:00Z").is_empty());
+        assert!(inbox::unhandled(&project).is_empty(), "2->1 resolve must stay quiet");
+        assert_eq!(state.routines["sweep"].quiet, 1);
+        assert_eq!(state.routines["sweep"].seen_threads, BTreeSet::from([format!("{} waiting-on-you", t2.id)]));
+
+        // 1 -> 0: t2 returns to working -> must NOT bounce an empty sweep, and seen_threads empties.
+        thread::update(&project, &t2.id, |t| t.last_group = Group::Working.token().into()).unwrap();
+        assert!(due(&mut state, "2026-10-08T14:04:00Z").is_empty());
+        assert!(inbox::unhandled(&project).is_empty(), "1->0 working must stay quiet");
+        assert_eq!(state.routines["sweep"].quiet, 2);
+        assert!(state.routines["sweep"].seen_threads.is_empty());
+
+        // t2 re-enters waiting-on-you later -> re-arms the sweep!
+        thread::update(&project, &t2.id, |t| t.last_group = Group::WaitingOnYou.token().into()).unwrap();
+        assert!(due(&mut state, "2026-10-08T14:05:00Z").is_empty());
+        take_fired(&project, "routine");
+        assert_eq!(state.routines["sweep"].quiet, 0);
+        assert_eq!(state.routines["sweep"].seen_threads, BTreeSet::from([format!("{} waiting-on-you", t2.id)]));
+
+        // 1 -> 0 via resolve -> must stay quiet.
+        thread::update(&project, &t2.id, |t| t.status = Status::Resolved).unwrap();
+        assert!(due(&mut state, "2026-10-08T14:06:00Z").is_empty());
+        assert!(inbox::unhandled(&project).is_empty(), "1->0 resolve must stay quiet");
+        assert_eq!(state.routines["sweep"].quiet, 1);
+        assert!(state.routines["sweep"].seen_threads.is_empty());
+
+        // LegacyState (no lanes.json) persists seen_threads across save/load.
+        thread::update(&project, &t2.id, |t| {
+            t.status = Status::Open;
+            t.last_group = Group::ReadyForReview.token().into();
+        })
+        .unwrap();
+        assert!(due(&mut state, "2026-10-08T14:07:00Z").is_empty());
+        take_fired(&project, "routine");
+        save_state(&project, &state).unwrap();
+        let reloaded = load_state(&project);
+        assert_eq!(reloaded.routines["sweep"].seen_threads, BTreeSet::from([format!("{} ready-for-review", t2.id)]));
+    }
+
+    /// A1 (t-0139): when `lanes.json` is present, non-default lane threads and
+    /// inbox items must not break the default lane's routine quiet streak,
+    /// while default-lane (including empty-lane) threads and items still fire.
+    #[test]
+    fn non_default_lane_activity_does_not_break_default_lane_routine_quiet() {
+        let root = tempfile::tempdir().unwrap();
+        let project = sweep_project(root.path());
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+        let mut registry = crate::lanes::Registry::load(&project).unwrap();
+        registry.create("side", "辅线");
+        registry.save(&project).unwrap();
+
+        let mut state = State::default();
+        let due = |state: &mut State, t: &str| routines(&project, state, true, None, &zoned(t));
+        assert!(due(&mut state, "2026-10-08T14:00:00Z").is_empty());
+        assert!(due(&mut state, "2026-10-08T14:01:00Z").is_empty());
+        take_fired(&project, "routine");
+
+        // Non-default lane `c-2` thread enters ready-for-review + non-default inbox item arrives.
+        let side_t = thread::allocate(&project, |t| {
+            t.title = "side-work".into();
+            t.lane = "c-2".into();
+            t.status = Status::Open;
+            t.last_group = Group::ReadyForReview.token().into();
+        })
+        .unwrap();
+        let side_item = inbox::write_in(&project, "c-2", "pr", &side_t.id, "opened", "s", "").unwrap();
+        assert!(prompt_threads(&project).is_empty(), "c-2 thread must not enter default lane prompt_threads");
+        assert!(prompt_items(&project).is_empty(), "c-2 item must not enter default lane prompt_items");
+
+        assert!(due(&mut state, "2026-10-08T14:02:00Z").is_empty());
+        let left = inbox::unhandled(&project);
+        assert_eq!(left.len(), 1, "only c-2's own pr item exists, no routine item written");
+        assert_eq!(left[0].id, side_item);
+        assert_eq!(state.routines["sweep"].quiet, 1);
+
+        // Default-lane thread (`lane = ""` or `"c-1"`) DOES fire the routine.
+        let main_t = thread::allocate(&project, |t| {
+            t.title = "main-work".into();
+            t.lane = "c-1".into();
+            t.status = Status::Open;
+            t.last_group = Group::ReadyForReview.token().into();
+        })
+        .unwrap();
+        assert_eq!(prompt_threads(&project), BTreeSet::from([format!("{} ready-for-review", main_t.id)]));
+        assert!(due(&mut state, "2026-10-08T14:03:00Z").is_empty());
+        take_fired(&project, "routine");
+        assert_eq!(state.routines["sweep"].quiet, 0);
+
+        // Default-lane inbox item (`lane = ""`) also fires the routine.
+        let main_item = inbox::write_in(&project, "", "pr", &main_t.id, "review", "s", "").unwrap();
+        assert_eq!(prompt_items(&project).into_iter().map(|i| i.id).collect::<Vec<_>>(), vec![main_item]);
+        assert!(due(&mut state, "2026-10-08T14:04:00Z").is_empty());
+        take_fired(&project, "routine");
+    }
+
+    /// Pre-lane regression: without `lanes.json`, threads and items with any
+    /// lane string are still counted project-wide.
+    #[test]
+    fn without_lanes_json_prompt_routine_counts_all_threads_and_items() {
+        let root = tempfile::tempdir().unwrap();
+        let project = sweep_project(root.path());
+        assert!(!crate::lanes::split_in_use(&project));
+
+        let t = thread::allocate(&project, |t| {
+            t.title = "legacy".into();
+            t.lane = "c-2".into();
+            t.status = Status::Open;
+            t.last_group = Group::WaitingOnYou.token().into();
+        })
+        .unwrap();
+        let item = inbox::write_in(&project, "c-2", "pr", &t.id, "opened", "s", "").unwrap();
+        assert_eq!(prompt_threads(&project), BTreeSet::from([format!("{} waiting-on-you", t.id)]));
+        assert_eq!(prompt_items(&project).into_iter().map(|i| i.id).collect::<Vec<_>>(), vec![item]);
+    }
+
+    /// Upgrade compatibility from pre-B1 `ticker.json` (no `seen_threads`
+    /// field, `output_hash` holds old combined hash):
+    /// - if the project was quiet with 0 needs_you threads, `output_hash`
+    ///   already equals `sha256(prompt)` so the first run stays quiet;
+    /// - if `output_hash` held a thread+prompt combined hash, the first due
+    ///   run fires once, migrates `output_hash` to `sha256(prompt)` and
+    ///   populates `seen_threads`, then goes quiet on the next run.
+    #[test]
+    fn upgrading_old_ticker_state_without_seen_threads_is_predictable() {
+        let root = tempfile::tempdir().unwrap();
+        let project = sweep_project(root.path());
+        let sweep = routine::load_all(&project).0.into_iter().find(|r| r.name == "sweep").unwrap();
+
+        // Case 1: old state was quiet with 0 threads -> output_hash == sha256(prompt).
+        let old_empty_json = format!(
+            r#"{{"routines": {{"sweep": {{"last_run": "2026-10-08T14:00:00Z", "output_hash": "{}", "seen_items": [], "quiet": 5, "skipped": 0, "no_coordinator": 0}}}}}}"#,
+            thread::sha256_hex(sweep.prompt.as_bytes())
+        );
+        std::fs::write(project.state_dir().join("ticker.json"), old_empty_json).unwrap();
+        let mut state = load_state(&project);
+        assert!(state.routines["sweep"].seen_threads.is_empty());
+        assert!(routines(&project, &mut state, true, None, &zoned("2026-10-08T14:01:00Z")).is_empty());
+        assert!(inbox::unhandled(&project).is_empty(), "empty quiet state stays quiet across upgrade");
+        assert_eq!(state.routines["sweep"].quiet, 6);
+
+        // Case 2: old state had combined thread+prompt hash -> fires once, migrates cleanly, then quiet.
+        let t = thread::allocate(&project, |t| {
+            t.title = "existing".into();
+            t.status = Status::Open;
+            t.last_group = Group::ReadyForReview.token().into();
+        })
+        .unwrap();
+        let old_combined = thread::sha256_hex(format!("{} ready-for-review\n{}", t.id, sweep.prompt).as_bytes());
+        let old_combined_json = format!(
+            r#"{{"routines": {{"sweep": {{"last_run": "2026-10-08T14:00:00Z", "output_hash": "{old_combined}", "seen_items": [], "quiet": 2, "skipped": 0, "no_coordinator": 0}}}}}}"#
+        );
+        std::fs::write(project.state_dir().join("ticker.json"), old_combined_json).unwrap();
+        let mut state = load_state(&project);
+        assert!(routines(&project, &mut state, true, None, &zoned("2026-10-08T14:01:00Z")).is_empty());
+        take_fired(&project, "routine");
+        assert_eq!(state.routines["sweep"].output_hash, thread::sha256_hex(sweep.prompt.as_bytes()));
+        assert_eq!(state.routines["sweep"].seen_threads, BTreeSet::from([format!("{} ready-for-review", t.id)]));
+
+        // Subsequent due run with the thread resolved stays quiet (no bounce).
+        thread::update(&project, &t.id, |t| t.status = Status::Resolved).unwrap();
+        assert!(routines(&project, &mut state, true, None, &zoned("2026-10-08T14:02:00Z")).is_empty());
+        assert!(inbox::unhandled(&project).is_empty());
+        assert_eq!(state.routines["sweep"].quiet, 1);
     }
 
     /// A routine file that still carries a `command`: the command never runs

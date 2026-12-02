@@ -1509,7 +1509,20 @@ fn headless_routines(project: &Project) -> Vec<anyhow::Error> {
     errors
 }
 
-/// `coordinator`: the project has a live coordinator this tick.
+/// Whether the lane that receives scheduled routine items has a live
+/// coordinator this tick. Routine items are written with `lane = ""` (routed
+/// to the default lane), so when `lanes.json` is in use only a live
+/// coordinator in the default lane counts; pre-lane projects keep
+/// `!coordinators.is_empty()` (t-0139).
+fn has_routine_coordinator(project: &Project, coordinators: &[coordinator::LivePane]) -> bool {
+    if !crate::lanes::split_in_use(project) {
+        return !coordinators.is_empty();
+    }
+    let default_lane = crate::lanes::default_lane_id(project);
+    coordinators.iter().any(|c| c.lane == default_lane)
+}
+
+/// `coordinator`: the routine's target lane has a live coordinator this tick.
 fn routine_pass(project: &Project, state: &mut steps::State, coordinator: bool) -> Vec<anyhow::Error> {
     let zoned = jiff::Zoned::now();
     match project.read_project_md() {
@@ -1532,7 +1545,8 @@ pub struct Seen {
     transitions: Vec<Transition>,
     /// Threads seen idle with a failed retry on their pane.
     stuck: Vec<crate::steps::Stuck>,
-    /// At least one agent works in the project folder: routines may fire.
+    /// The routine's target lane (default lane when `lanes.json` is present,
+    /// else any coordinator) has a live coordinator: routines may fire.
     coordinator: bool,
     /// The session answered, the project has at least two recorded local
     /// panes, and every one of them is missing: herdr was restarted.
@@ -1988,7 +2002,7 @@ fn tick_cheap_body(ctx: &Ctx, project: &Project, sessions: &mut Sessions, state:
             panes,
             transitions: pass.transitions,
             stuck: pass.stuck,
-            coordinator: !coordinators.is_empty(),
+            coordinator: has_routine_coordinator(project, &coordinators),
             session_lost: recorded_panes >= 2 && missing_panes == recorded_panes,
             nudge_held,
             interrupted,
@@ -3357,5 +3371,61 @@ mod tests {
         let lane = crate::lanes::Registry::load(&project).unwrap().get("c-1").cloned().unwrap();
         assert_eq!(lane.agent_session, live_agy, "lanes.json must overwrite stale non-empty agent_session with live hp_session");
         assert_eq!(lane.agent_session_kind, "agy");
+    }
+
+    /// A1 (t-0139): when `lanes.json` is present, routines require a live
+    /// coordinator in the default lane — a live coordinator on a side lane
+    /// alone must not cause a routine item to be written to the default lane.
+    /// Pre-lane projects keep `!coordinators.is_empty()`.
+    #[test]
+    fn routine_coordinator_check_aligns_with_default_lane_when_split() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let live_pane = |pane_id: &str, lane: &str| coordinator::LivePane {
+            pane_id: pane_id.into(),
+            workspace_id: "w1".into(),
+            agent: "agy".into(),
+            agent_status: "idle".into(),
+            agent_status_msg: String::new(),
+            state_change_seq: 1,
+            pair_since: "2026-10-08T14:00:00Z".into(),
+            agent_session: String::new(),
+            lane: lane.into(),
+        };
+
+        // Pre-lane project (no lanes.json): any live coordinator counts.
+        assert!(!has_routine_coordinator(&project, &[]));
+        assert!(has_routine_coordinator(&project, &[live_pane("p1", "")]));
+
+        // With lanes.json (default = c-1, side = c-2):
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+        let mut registry = crate::lanes::Registry::load(&project).unwrap();
+        registry.create("side", "辅线");
+        registry.save(&project).unwrap();
+
+        // Only side lane `c-2` live (or ambiguous pane with empty lane) -> false.
+        assert!(!has_routine_coordinator(&project, &[live_pane("p2", "c-2")]));
+        assert!(!has_routine_coordinator(&project, &[live_pane("p3", "")]));
+
+        // Verify routine_pass records `no_coordinator` and writes no routine item
+        // when only `c-2` is online.
+        std::fs::create_dir_all(project.dir().join("routines")).unwrap();
+        std::fs::write(project.dir().join("routines/sweep.md"), "+++\nschedule = \"every 1m\"\n+++\nGo.\n").unwrap();
+        let mut state = steps::State::default();
+        state.routines.insert(
+            "sweep".into(),
+            crate::routine::State {
+                last_run: "2026-10-08T14:00:00Z".into(),
+                ..Default::default()
+            },
+        );
+        let coord_online = has_routine_coordinator(&project, &[live_pane("p2", "c-2")]);
+        assert!(!coord_online);
+        assert!(routine_pass(&project, &mut state, coord_online).is_empty());
+        assert!(inbox::unhandled(&project).is_empty(), "side-lane coordinator must not trigger default-lane routine");
+        assert_eq!(state.routines["sweep"].no_coordinator, 1);
+
+        // Default lane `c-1` live -> true.
+        assert!(has_routine_coordinator(&project, &[live_pane("p2", "c-2"), live_pane("p1", "c-1")]));
     }
 }
