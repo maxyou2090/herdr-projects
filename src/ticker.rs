@@ -1294,17 +1294,11 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
         };
         match tick_cheap(ctx, &project, &mut sessions, timings) {
             Ok(Some(seen)) => {
-                let held = (!seen.nudge_held.is_empty()).then(|| held_text(&seen.nudge_held));
-                match (&held, memory.nudge_held.get(&slug)) {
-                    (Some(held), previous) if previous.map(String::as_str) != Some(held.as_str()) => {
-                        log.line(&format!("{slug}: nudge held: {held}"));
-                        memory.nudge_held.insert(slug.clone(), held.clone());
-                    }
-                    (None, Some(previous)) => {
-                        log.line(&format!("{slug}: nudge no longer held (was: {previous})"));
-                        memory.nudge_held.remove(&slug);
-                    }
-                    _ => {}
+                if let Some(line) = update_held_log(memory, &slug, &seen.nudge_held, jiff::Timestamp::now()) {
+                    log.line(&line);
+                }
+                for error in &seen.nudge_errors {
+                    log.line(&format!("{slug}: {error:#}"));
                 }
                 for fixed in &seen.repaired {
                     log.line(&format!("{slug}: lane {}'s coordinator repaired on pane {}: {}", fixed.lane, fixed.pane, fixed.why));
@@ -1556,6 +1550,9 @@ pub struct Seen {
     /// verdict on one lane cannot hide behind another lane's delivery (§12
     /// commit 3, the shape of the 2026-10-18 stall).
     nudge_held: std::collections::BTreeMap<String, String>,
+    /// Non-fatal per-lane nudge errors logged in `tick_with` without skipping
+    /// this project's `tick_slow`.
+    nudge_errors: Vec<anyhow::Error>,
     /// lane id -> one line about a coordinator whose recorded terminal is gone
     /// and whose agent could not be found either, for the `coordinator` item.
     lost_coordinators: std::collections::BTreeMap<String, String>,
@@ -1574,6 +1571,87 @@ pub struct Seen {
 /// reason. One line per project, because a project's state is one state.
 fn held_text(held: &std::collections::BTreeMap<String, String>) -> String {
     held.iter().map(|(lane, why)| format!("{lane}: {why}")).collect::<Vec<_>>().join("; ")
+}
+
+/// Minimum duration a transient held reason must persist before logging.
+const HELD_LOG_DELAY_SECS: i64 = 60;
+/// Repeat interval for a continuing transient held reason once logged.
+const HELD_LOG_REPEAT_SECS: i64 = 10 * 60;
+
+/// Updates in-memory held-log tracking for `slug` and returns the `.ticker.log`
+/// line to emit, if any.
+fn update_held_log(
+    memory: &mut Memory,
+    slug: &str,
+    held: &std::collections::BTreeMap<String, String>,
+    now: jiff::Timestamp,
+) -> Option<String> {
+    if held.is_empty() {
+        let previous = memory.nudge_held.remove(slug)?;
+        return previous
+            .logged_text
+            .map(|was| format!("{slug}: nudge no longer held (was: {was})"));
+    }
+    let text = held_text(held);
+    let persistent = held.values().any(|why| !steps::is_transient_held(why));
+    if persistent {
+        let entry = memory.nudge_held.entry(slug.to_string()).or_insert_with(|| steps::HeldLog {
+            text: text.clone(),
+            since: now,
+            last_logged: None,
+            logged_text: None,
+        });
+        if entry.text != text {
+            entry.text = text.clone();
+            entry.since = now;
+        }
+        if entry.logged_text.as_deref() != Some(text.as_str()) {
+            entry.last_logged = Some(now);
+            entry.logged_text = Some(text.clone());
+            return Some(format!("{slug}: nudge held: {text}"));
+        }
+        return None;
+    }
+    match memory.nudge_held.get_mut(slug) {
+        Some(entry) if entry.text == text => match entry.last_logged {
+            None => {
+                if now.as_second() - entry.since.as_second() >= HELD_LOG_DELAY_SECS {
+                    entry.last_logged = Some(now);
+                    entry.logged_text = Some(text.clone());
+                    Some(format!("{slug}: nudge held: {text}"))
+                } else {
+                    None
+                }
+            }
+            Some(last) => {
+                if now.as_second() - last.as_second() >= HELD_LOG_REPEAT_SECS {
+                    entry.last_logged = Some(now);
+                    entry.logged_text = Some(text.clone());
+                    Some(format!("{slug}: nudge held: {text}"))
+                } else {
+                    None
+                }
+            }
+        },
+        Some(entry) => {
+            entry.text = text;
+            entry.since = now;
+            entry.last_logged = None;
+            None
+        }
+        None => {
+            memory.nudge_held.insert(
+                slug.to_string(),
+                steps::HeldLog {
+                    text,
+                    since: now,
+                    last_logged: None,
+                    logged_text: None,
+                },
+            );
+            None
+        }
+    }
 }
 
 /// Both passes for one project; `Ok(false)` when its session is unreachable.
@@ -1807,17 +1885,36 @@ pub(crate) fn open_threads(project: &Project) -> Vec<thread::Thread> {
         .collect()
 }
 
-/// The tick's heartbeat, written for every active project before anything can
-/// return early. `hp context` runs in another process, so the persisted state
-/// is the only place the two meet: the time goes there and nowhere else.
+/// Minimum interval between heartbeat-only `tick_at` writes to `.state/ticker.json`
+/// when no business field changed (well below `steps::TICK_STALE_SECS = 300s`).
+const TICK_AT_FLUSH_SECS: i64 = 60;
+
+fn should_save_cheap_state(before: &steps::State, after: &steps::State, now: jiff::Timestamp) -> bool {
+    if after != before {
+        return true;
+    }
+    before
+        .tick_at
+        .parse::<jiff::Timestamp>()
+        .map_or(true, |then| now.as_second() - then.as_second() >= TICK_AT_FLUSH_SECS)
+}
+
+/// The tick's heartbeat, written for every active project when business state
+/// changed or at least [`TICK_AT_FLUSH_SECS`] elapsed since the last persisted
+/// `tick_at`. `hp context` runs in another process, so the persisted state is
+/// the only place the two meet.
 fn tick_cheap(ctx: &Ctx, project: &Project, sessions: &mut Sessions, timings: &mut Timings) -> Result<Option<Seen>> {
     timings.stage(&project.slug, "state");
     let mut state = steps::load_state(project);
     let before = state.clone();
-    state.tick_at = project::now();
     let result = tick_cheap_body(ctx, project, sessions, &mut state, timings);
+    let now = jiff::Timestamp::now();
+    let should_save = should_save_cheap_state(&before, &state, now);
+    if should_save {
+        state.tick_at = now.to_string();
+    }
     timings.stage(&project.slug, "save_state");
-    let saved = if state == before { Ok(()) } else { steps::save_state(project, &state) };
+    let saved = if should_save { steps::save_state(project, &state) } else { Ok(()) };
     match result {
         Err(error) => Err(error),
         Ok(seen) => saved.map(|()| seen),
@@ -1972,6 +2069,7 @@ fn tick_cheap_body(ctx: &Ctx, project: &Project, sessions: &mut Sessions, state:
     // being that — is recorded per lane, because the ticker's log is not what
     // a coordinator reads: `hp context` is (see `steps::held_note`).
     let mut nudge_held: std::collections::BTreeMap<String, String> = Default::default();
+    let mut nudge_errors: Vec<anyhow::Error> = Vec::new();
     timings.stage(slug, "nudge");
     if let Ok((settings, _)) = project.read_project_md() {
         let now = jiff::Timestamp::now();
@@ -1992,7 +2090,9 @@ fn tick_cheap_body(ctx: &Ctx, project: &Project, sessions: &mut Sessions, state:
                     state.hold(&lane, why, now);
                 }
                 Err(error) => {
-                    first_error = first_error.or(Some(error.context(format!("nudge {lane}"))));
+                    // Isolate per-lane non-fatal nudge errors so one failing
+                    // lane does not abort `tick_cheap` and skip `tick_slow`.
+                    nudge_errors.push(error.context(format!("nudge {lane}")));
                 }
             }
         }
@@ -2009,6 +2109,7 @@ fn tick_cheap_body(ctx: &Ctx, project: &Project, sessions: &mut Sessions, state:
             coordinator: has_routine_coordinator(project, &coordinators),
             session_lost: recorded_panes >= 2 && missing_panes == recorded_panes,
             nudge_held,
+            nudge_errors,
             interrupted,
             lost_coordinators: repair.lost,
             repaired: repair.fixed,
@@ -2155,6 +2256,8 @@ fn tick_slow(ctx: &Ctx, project: &Project, seen: &Seen, memory: &mut Memory, log
     crate::spaces::sync_home_label(project, &herdr);
     crate::spaces::sync_threads_label(project, &herdr);
     inbox::prune_done(project, steps::DONE_RETENTION_DAYS);
+    let open_ids: std::collections::BTreeSet<String> = open_threads(project).into_iter().map(|t| t.id).collect();
+    state.prune_closed_threads(&open_ids);
     if state != before {
         errors.extend(steps::save_state(project, &state).err());
     }
@@ -3431,5 +3534,157 @@ mod tests {
 
         // Default lane `c-1` live -> true.
         assert!(has_routine_coordinator(&project, &[live_pane("p2", "c-2"), live_pane("p1", "c-1")]));
+    }
+
+    #[test]
+    fn should_save_cheap_state_skips_noop_within_60s_and_flushes_after_60s() {
+        let at = |s: &str| s.parse::<jiff::Timestamp>().unwrap();
+        let mut before = steps::State::default();
+        // Empty tick_at always saves.
+        assert!(should_save_cheap_state(&before, &before, at("2026-10-08T14:00:00Z")));
+
+        before.tick_at = "2026-10-08T14:00:00Z".into();
+        let unchanged = before.clone();
+        assert!(!should_save_cheap_state(&before, &unchanged, at("2026-10-08T14:00:15Z")));
+        assert!(!should_save_cheap_state(&before, &unchanged, at("2026-10-08T14:00:59Z")));
+        assert!(should_save_cheap_state(&before, &unchanged, at("2026-10-08T14:01:00Z")));
+
+        let mut changed = before.clone();
+        changed.session_item_written = true;
+        assert!(should_save_cheap_state(&before, &changed, at("2026-10-08T14:00:05Z")));
+    }
+
+    #[test]
+    fn held_log_debounces_transient_reasons_and_logs_persistent_immediately() {
+        let home = tempfile::tempdir().unwrap();
+        let env = Env::for_test(home.path(), &[]);
+        let runner = FakeRunner::new();
+        let ctx = Ctx {
+            env: &env,
+            root: home.path().join("root"),
+            config_dir: home.path().join("cfg"),
+            runner: &runner,
+            detached_ticker: false,
+        };
+        let mut memory = Memory::new(&ctx);
+        let at = |s: &str| s.parse::<jiff::Timestamp>().unwrap();
+        let empty = std::collections::BTreeMap::new();
+        let transient = std::collections::BTreeMap::from([("c-1".to_string(), steps::BOX_NOT_QUIET.to_string())]);
+        let persistent = std::collections::BTreeMap::from([("c-1".to_string(), steps::NO_COORDINATOR_GONE.to_string())]);
+
+        // Transient hold that clears before 60s writes neither held nor no-longer-held.
+        assert_eq!(update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:00:00Z")), None);
+        assert_eq!(update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:00:45Z")), None);
+        assert_eq!(update_held_log(&mut memory, "demo", &empty, at("2026-10-08T14:00:50Z")), None);
+
+        // Transient hold lasting >= 60s logs once, repeats at +10m, and logs release.
+        assert_eq!(update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:01:00Z")), None);
+        let logged = update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:02:00Z"));
+        assert!(logged.as_deref().is_some_and(|l| l.contains("nudge held:")), "{logged:?}");
+        assert_eq!(update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:11:59Z")), None);
+        let repeated = update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:12:00Z"));
+        assert!(repeated.as_deref().is_some_and(|l| l.contains("nudge held:")), "{repeated:?}");
+        let cleared = update_held_log(&mut memory, "demo", &empty, at("2026-10-08T14:12:15Z"));
+        assert!(cleared.as_deref().is_some_and(|l| l.contains("nudge no longer held")), "{cleared:?}");
+
+        // Persistent hold logs immediately on first sight, not duplicated, and logs release.
+        let imm = update_held_log(&mut memory, "demo", &persistent, at("2026-10-08T14:20:00Z"));
+        assert!(imm.as_deref().is_some_and(|l| l.contains(steps::NO_COORDINATOR_GONE)), "{imm:?}");
+        assert_eq!(update_held_log(&mut memory, "demo", &persistent, at("2026-10-08T14:20:15Z")), None);
+        let rel = update_held_log(&mut memory, "demo", &empty, at("2026-10-08T14:20:30Z"));
+        assert!(rel.as_deref().is_some_and(|l| l.contains("nudge no longer held")), "{rel:?}");
+    }
+
+    #[test]
+    fn tick_cheap_isolates_per_lane_nudge_error_so_tick_slow_still_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        let home_dir = project.canonical_dir().to_string_lossy().into_owned();
+
+        // Write an unhandled inbox item and pre-populate a stale closed-thread
+        // entry in ticker state so we can prove tick_slow ran and pruned it.
+        inbox::write(&project, "thread-state", "t-0001", "idle", "done", "").unwrap();
+        let mut initial = steps::State::default();
+        initial.prs.insert("t-9999".into(), crate::pr::Summary::default());
+        steps::save_state(&project, &initial).unwrap();
+
+        // Coordinator pane is idle long enough to be nudged, but `hc read`
+        // (for box_quiet) fails with an error, causing `steps::nudge` to Err.
+        project
+            .update_coordinator(|c| {
+                c.socket = "sock".into();
+                c.pane_id = "p1".into();
+                c.workspace_id = "w1".into();
+                c.tab_id = "tb1".into();
+                c.agent = "claude".into();
+                c.cwd = home_dir.clone();
+            })
+            .unwrap();
+        coordinator::save_live(
+            &project,
+            &[coordinator::LivePane {
+                pane_id: "p1".into(),
+                workspace_id: "w1".into(),
+                agent: "claude".into(),
+                agent_status: "idle".into(),
+                agent_status_msg: String::new(),
+                state_change_seq: 1,
+                pair_since: "2020-01-01T00:00:00Z".into(),
+                agent_session: String::new(),
+                lane: String::new(),
+            }],
+        )
+        .unwrap();
+
+        let runner = FakeRunner::new();
+        runner.on("--json ls", ok(r#"{"terminals":[{"name":"p1","address":"t1"}]}"#));
+        runner.on(
+            "--json get p1",
+            ok(&serde_json::json!({
+                "address": "t1",
+                "name": "p1",
+                "cwd": home_dir,
+                "state": "live",
+                "reported": true,
+                "turn": 1,
+                "status": { "state": "idle", "app": "claude" },
+                "labels": {
+                    "hp_ws": "w1",
+                    "hp_ws_label": "Demo",
+                    "hp_tab": "tb1",
+                    "hp_tab_label": "c-1",
+                    "hp_agent": "hpc-demo",
+                    "hp_kind": "claude",
+                    "hp_project": "demo"
+                }
+            })
+            .to_string()),
+        );
+        runner.on("--json read p1", fail(1, r#"{"error":{"kind":"failed","message":"screen read failed"}}"#));
+        runner.on("herdr-app", fail(1, "not running"));
+        runner.on("--json label", ok("{}"));
+
+        let env = Env::for_test(home.path(), &[]);
+        let ctx = Ctx {
+            env: &env,
+            root,
+            config_dir: home.path().join("cfg"),
+            runner: &runner,
+            detached_ticker: false,
+        };
+        let log_file = home.path().join("tick.log");
+        let log = Log::at(log_file.clone());
+        let mut memory = Memory::new(&ctx);
+
+        assert!(tick_with(&ctx, &log, &mut memory, &mut Timings::off()));
+
+        // The per-lane nudge error was logged...
+        let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(logged.contains("nudge "), "expected nudge error in log: {logged}");
+
+        // ...AND tick_slow still ran and pruned closed thread `t-9999` from State::prs!
+        let after = steps::load_state(&project);
+        assert!(!after.prs.contains_key("t-9999"), "tick_slow must still run and prune closed threads");
     }
 }
