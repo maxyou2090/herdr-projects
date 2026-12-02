@@ -42,8 +42,8 @@ enum Command {
         /// The project's name: it makes the slug (its folder) and, humanized
         /// when it is slug-like, the name every Space, row and brief shows
         name: String,
-        /// A repository, as PATH or PATH@MACHINE; repeatable
-        #[arg(long = "repo", value_name = "PATH[@MACHINE]")]
+        /// A repository path; repeatable
+        #[arg(long = "repo", value_name = "PATH")]
         repos: Vec<String>,
         /// The project's default thread profile (default: thread_profile in [defaults] of config.toml, else claude)
         #[arg(long, value_name = "NAME")]
@@ -248,7 +248,7 @@ enum TaskCommand {
         /// The list: a shared `## <list>` heading, or with --lane the part after `<lane>/`
         list: String,
         title: String,
-        /// The owner, in TASKS.md's existing syntax: me, PROFILE, @MACHINE or PROFILE@MACHINE
+        /// The owner, in TASKS.md's existing syntax: me or PROFILE
         #[arg(long, value_name = "OWNER")]
         owner: Option<String>,
         /// Write into this lane's list (`## <label>/<list>`) instead of the shared one
@@ -264,13 +264,25 @@ enum TaskCommand {
         title: String,
         /// The target list: a shared `## <list>` heading or `<lane>/<list>` for your own lane
         list: String,
+        /// Operate as this lane (by id, name or label) instead of the caller's own
+        #[arg(long, value_name = "LANE")]
+        lane: Option<String>,
     },
     /// Tick a task's checkbox (`- [ ]` -> `- [x]`); the line stays
-    Done { slug: String, title: String },
+    Done {
+        slug: String,
+        title: String,
+        /// Operate as this lane (by id, name or label) instead of the caller's own
+        #[arg(long, value_name = "LANE")]
+        lane: Option<String>,
+    },
     /// Delete a task and its indented notes; an empty list heading stays
     Delete {
         slug: String,
         title: String,
+        /// Operate as this lane (by id, name or label) instead of the caller's own
+        #[arg(long, value_name = "LANE")]
+        lane: Option<String>,
     },
     /// Clear stale blank lines; no task line, note or heading text changes, and no heading goes without --prune-empty
     Tidy {
@@ -294,6 +306,9 @@ enum TaskCommand {
         /// Set or replace the task's owner in the same write
         #[arg(long, value_name = "OWNER")]
         owner: Option<String>,
+        /// Operate as this lane (by id, name or label) instead of the caller's own
+        #[arg(long, value_name = "LANE")]
+        lane: Option<String>,
     },
 }
 
@@ -369,6 +384,20 @@ enum LaneCommand {
         #[arg(long, value_name = "SLUG")]
         project: Option<String>,
     },
+    /// Send an asynchronous handoff item to a project lane's inbox (offline-safe, nudged when idle)
+    Send {
+        /// Target project slug
+        project: String,
+        /// Target lane (by id, name or label); default: the target project's default lane
+        #[arg(long, value_name = "LANE")]
+        lane: Option<String>,
+        /// Short topic for the handoff item
+        #[arg(long, value_name = "TOPIC")]
+        subject: String,
+        /// The message body; `-` reads standard input
+        #[arg(long, value_name = "FILE")]
+        text_file: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -409,6 +438,12 @@ enum ThreadCommand {
         /// Delegating this TASKS.md task (its title as written there): its notes are added to the task, and its owner gives --profile
         #[arg(long, value_name = "TITLE")]
         from_task: Option<String>,
+        /// Wait until this upstream thread resolves without error before launching; repeatable
+        #[arg(long = "after", value_name = "THREAD_ID")]
+        after: Vec<String>,
+        /// Override lightweight conflict guards (such as a second active `--kind checkout` thread on the same repository)
+        #[arg(long)]
+        force: bool,
     },
     /// Bring back a thread whose pane is gone or whose start failed
     Restart {
@@ -795,6 +830,24 @@ fn resolve_inbox_done_lane(ctx: &Ctx, project: &Project, lane: Option<&str>, all
     Ok(Some(if caller.is_empty() { lanes::default_lane_id(project) } else { caller }))
 }
 
+/// Resolves the lane `hp task move/done/delete/thread` operate as:
+/// explicit `--lane <id|name|label>` when given, else the caller's own lane.
+fn resolve_task_lane(ctx: &Ctx, project: &Project, lane: Option<&str>) -> Result<Option<String>> {
+    if let Some(handle) = lane {
+        if let Some(registry) = lanes::Registry::load(project) {
+            let found = registry
+                .find(handle)
+                .ok_or_else(|| anyhow::anyhow!("no lane `{handle}` in `{}`", project.slug))?;
+            return Ok(Some(found.id.clone()));
+        }
+        if handle == lanes::FALLBACK_ID || handle == lanes::DEFAULT_NAME {
+            return Ok(Some(lanes::FALLBACK_ID.to_string()));
+        }
+        bail!("no lane `{handle}` in `{}`", project.slug);
+    }
+    Ok(task_caller_lane(ctx, project))
+}
+
 /// The lane `hp task move` / `hp task done` run as, for the cross-lane guard.
 /// A project without a registry has no lanes, so there is nothing to guard; a
 /// pane that resolves to no lane reads as the default lane (§10).
@@ -922,21 +975,21 @@ pub fn run() -> Result<()> {
                 println!("{}", crate::tasks::add(&project, &list, &title, &options)?);
                 Ok(())
             }
-            TaskCommand::Move { slug, title, list } => {
+            TaskCommand::Move { slug, title, list, lane } => {
                 let project = Project::load(&ctx.root, &slug)?;
-                let lane = task_caller_lane(&ctx, &project);
+                let lane = resolve_task_lane(&ctx, &project, lane.as_deref())?;
                 println!("{}", crate::tasks::move_task(&project, &title, &list, lane.as_deref())?);
                 Ok(())
             }
-            TaskCommand::Done { slug, title } => {
+            TaskCommand::Done { slug, title, lane } => {
                 let project = Project::load(&ctx.root, &slug)?;
-                let lane = task_caller_lane(&ctx, &project);
+                let lane = resolve_task_lane(&ctx, &project, lane.as_deref())?;
                 println!("{}", crate::tasks::done(&project, &title, lane.as_deref())?);
                 Ok(())
             }
-            TaskCommand::Delete { slug, title } => {
+            TaskCommand::Delete { slug, title, lane } => {
                 let project = Project::load(&ctx.root, &slug)?;
-                let lane = task_caller_lane(&ctx, &project);
+                let lane = resolve_task_lane(&ctx, &project, lane.as_deref())?;
                 println!("{}", crate::tasks::delete(&project, &title, lane.as_deref())?);
                 Ok(())
             }
@@ -945,12 +998,12 @@ pub fn run() -> Result<()> {
                 println!("{}", crate::tasks::tidy(&project, dry_run, prune_empty)?);
                 Ok(())
             }
-            TaskCommand::Thread { slug, title, thread, clear, owner } => {
+            TaskCommand::Thread { slug, title, thread, clear, owner, lane } => {
                 let project = Project::load(&ctx.root, &slug)?;
                 if let Some(owner) = owner.as_deref() {
                     crate::assign::check_owner(&ctx, &project, owner)?;
                 }
-                let lane = task_caller_lane(&ctx, &project);
+                let lane = resolve_task_lane(&ctx, &project, lane.as_deref())?;
                 let options = crate::tasks::ThreadOptions { thread: thread.as_deref(), owner: owner.as_deref(), clear };
                 println!("{}", crate::tasks::record_thread(&project, &title, &options, lane.as_deref())?);
                 Ok(())
@@ -975,9 +1028,15 @@ pub fn run() -> Result<()> {
                 let project = lanes::project_for_command(&ctx, &lane, project.as_deref())?;
                 lanes::lane_open(&ctx, &project, &lane)
             }
+            LaneCommand::Send { project, lane, subject, text_file } => {
+                let text = read_text(&text_file)?;
+                let id = coordinator::send_handoff(&ctx, &project, lane.as_deref(), &subject, &text)?;
+                println!("queued handoff {id} in `{project}`");
+                Ok(())
+            }
         },
         Command::Thread { command } => match command {
-            ThreadCommand::Start { slug, title, repo, mut profile, kind, base, task_file, from_task } => {
+            ThreadCommand::Start { slug, title, repo, mut profile, kind, base, task_file, from_task, after, force } => {
                 let mut task = read_text(&task_file)?;
                 if let Some(from) = from_task {
                     // The task's owner picks the profile.
@@ -1000,8 +1059,8 @@ pub fn run() -> Result<()> {
                     };
                 }
                 let kind = kind.as_deref().map(crate::thread::Kind::parse).transpose()?;
-                let thread = threads::start(&ctx, &slug, StartArgs { title, repo, profile, kind, base, task })?;
-                println!("{}", serde_json::json!({ "id": thread.id, "kind": thread.kind, "profile": thread.profile, "agent": thread.agent, "branch": thread.branch, "pane_id": thread.pane_id }));
+                let thread = threads::start(&ctx, &slug, StartArgs { title, repo, profile, kind, base, task, after, force })?;
+                println!("{}", serde_json::json!({ "id": thread.id, "kind": thread.kind, "profile": thread.profile, "agent": thread.agent, "branch": thread.branch, "pane_id": thread.pane_id, "after": thread.after, "queued": thread.is_queued() }));
                 Ok(())
             }
             ThreadCommand::Restart { slug, id, profile } => {
@@ -1202,5 +1261,55 @@ mod tests {
         assert_eq!(resolve_inbox_done_lane(&ctx, &project, Some("books"), false).unwrap().as_deref(), Some("c-2"));
         assert_eq!(resolve_inbox_done_lane(&ctx, &project, None, false).unwrap().as_deref(), Some("c-1"));
         assert!(resolve_inbox_done_lane(&ctx, &project, Some("no-such-lane"), false).is_err());
+    }
+
+    #[test]
+    fn task_lane_send_and_thread_after_force_cli_flags_parse() {
+        // `hp task move/done/delete/thread --lane`
+        assert!(Cli::try_parse_from(["hp", "task", "move", "demo", "T", "Doing", "--lane", "books"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "task", "done", "demo", "T", "--lane", "c-2"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "task", "delete", "demo", "T", "--lane", "收藏"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "task", "thread", "demo", "T", "t-0001", "--lane", "books"]).is_ok());
+
+        // `hp lane send`
+        let send = Cli::try_parse_from([
+            "hp", "lane", "send", "demo", "--lane", "books", "--subject", "api", "--text-file", "-",
+        ])
+        .unwrap();
+        assert!(matches!(
+            send.command,
+            Command::Lane {
+                command: LaneCommand::Send { ref project, ref lane, ref subject, ref text_file }
+            } if project == "demo" && lane.as_deref() == Some("books") && subject == "api" && text_file == "-"
+        ));
+
+        // `hp thread start --after ... --force`
+        let start = Cli::try_parse_from([
+            "hp", "thread", "start", "demo", "--title", "Step 2", "--task-file", "-",
+            "--after", "t-0001", "--after", "t-0002", "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            start.command,
+            Command::Thread {
+                command: ThreadCommand::Start { ref after, force: true, .. }
+            } if after == &vec!["t-0001".to_string(), "t-0002".to_string()]
+        ));
+
+        // `resolve_task_lane` resolves by id, name, and label.
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        lanes::Registry::ensure_written(&project).unwrap();
+        let mut reg = lanes::Registry::load(&project).unwrap();
+        reg.create("books", "收藏");
+        reg.save(&project).unwrap();
+        let env = Env::for_test(home.path(), &[]);
+        let runner = crate::runner::fake::FakeRunner::new();
+        let ctx = Ctx { env: &env, root, config_dir: home.path().join("cfg"), runner: &runner, detached_ticker: false };
+        assert_eq!(resolve_task_lane(&ctx, &project, Some("c-2")).unwrap().as_deref(), Some("c-2"));
+        assert_eq!(resolve_task_lane(&ctx, &project, Some("books")).unwrap().as_deref(), Some("c-2"));
+        assert_eq!(resolve_task_lane(&ctx, &project, Some("收藏")).unwrap().as_deref(), Some("c-2"));
+        assert!(resolve_task_lane(&ctx, &project, Some("missing")).is_err());
     }
 }

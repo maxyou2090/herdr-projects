@@ -29,6 +29,9 @@
 
 #[path = "agent_state.rs"]
 mod agent_state;
+#[allow(dead_code)]
+#[path = "harness.rs"]
+mod harness;
 #[path = "prompt_box.rs"]
 mod prompt_box;
 #[path = "sigpipe.rs"]
@@ -41,14 +44,6 @@ use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::time::Duration;
 
 use agent_state::{State, Watcher};
-
-/// Kinds that report their own 7501 status, so this wrapper must not speak for
-/// them. pi documents its Program Status Protocol in its own manual
-/// ("Program status": working, blocked, done, error, idle), and agy
-/// (antigravity) emits OSC 7501 natively (`app=antigravity`); a harness that
-/// starts reporting natively belongs in this list, and one that stops belongs
-/// out of it.
-const SELF_REPORTING: &[&str] = &["pi", "agy", "antigravity"];
 
 /// How long one `hc read` may take before it is killed. A core that stops
 /// answering must not stop this wrapper from noticing that its agent exited.
@@ -78,7 +73,7 @@ fn state_report(state: State, app: &str) {
 /// kind that reports itself, or `HP_AGENT_WATCH=0`.
 fn watch_kind(command: &str) -> Option<String> {
     let kind = std::path::Path::new(command).file_name()?.to_string_lossy().into_owned();
-    if !prompt_box::knows(&kind) || SELF_REPORTING.contains(&kind.as_str()) {
+    if !prompt_box::knows(&kind) || harness::is_self_reporting_7501(&kind) {
         return None;
     }
     if std::env::var("HP_AGENT_WATCH").is_ok_and(|value| value == "0") {

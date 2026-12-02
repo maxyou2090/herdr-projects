@@ -42,24 +42,15 @@
 //! "No session found matching" and exits when that session file does not exist
 //! yet, which `hp-agent` had already reported as started (2026-11-21, my-net).
 
+#[allow(unused_imports)]
+pub use crate::harness::{
+    EffortFlag, EffortSpec, HarnessSpec, ResumePolicy, SPECS, canonical_kind, is_kind, is_model_name, spec,
+};
+
 pub const KINDS: [&str; 24] = [
     "pi", "claude", "codex", "gemini", "cursor", "devin", "agy", "cline", "omp", "mastracode", "opencode", "copilot", "kimi", "kiro", "droid",
     "amp", "grok", "hermes", "kilo", "qodercli", "qwen", "letta", "maki", "muse",
 ];
-
-pub fn is_kind(kind: &str) -> bool {
-    KINDS.contains(&kind)
-}
-
-/// Normalizes a harness's self-reported OSC 7501 `app` name to `hp`'s
-/// canonical agent kind (for example, Antigravity reports `"antigravity"`
-/// while `hp` launches and labels it as `"agy"`).
-pub fn canonical_kind(raw: &str) -> &str {
-    match raw {
-        "antigravity" => "agy",
-        other => other,
-    }
-}
 
 /// The arguments that resume a native session `id` for `kind`, or `None` for
 /// a kind whose resume flag this table does not name (see the module comment:
@@ -73,29 +64,26 @@ pub fn resume_args(kind: &str, id: &str) -> Option<Vec<String>> {
     if id.is_empty() || id.starts_with('-') {
         return None;
     }
-    let args: Vec<String> = match kind {
-        "claude" | "cursor" | "grok" | "devin" | "droid" | "qodercli" | "qwen" | "hermes" => vec!["--resume".into(), id.into()],
-        "codex" => vec!["resume".into(), id.into()],
-        "omp" | "copilot" => vec![format!("--resume={id}")],
-        "opencode" | "kimi" | "kilo" => vec!["--session".into(), id.into()],
+    let policy = spec(kind)?.resume;
+    let args: Vec<String> = match policy {
+        ResumePolicy::None => return None,
+        ResumePolicy::Flag(flag) => vec![flag.into(), id.into()],
+        ResumePolicy::Equals(flag) => vec![format!("{flag}={id}")],
         // `pi --session hp-<12 hex>` says "No session found matching" while the
         // session file does not exist yet (pi writes it after the first turn),
         // exits, and leaves the pane at a shell — while `hp-agent` had already
         // reported a status, so `open` believed it started (2026-11-21).
-        "pi" => vec![if is_minted_session(id) { "--session-id".into() } else { "--session".into() }, id.into()],
+        ResumePolicy::Pi => vec![if is_minted_session(id) { "--session-id".into() } else { "--session".into() }, id.into()],
         // `agy --conversation <id>` silently ignores unknown ids (printing a
         // warning and staying alive with a fresh UUIDv4 on the first message).
         // `agy` only generates UUIDv4 ids, while leftover `pi` records carry
         // `hp-*` minted ids, `.jsonl` paths, or UUIDv7 ids — reject all of them.
-        "agy" => {
+        ResumePolicy::AgyUuidV4 => {
             if !is_agy_session_id(id) {
                 return None;
             }
             vec!["--conversation".into(), id.into()]
         }
-        "letta" => vec!["--conversation".into(), id.into()],
-        "mastracode" => vec!["--thread".into(), id.into()],
-        _ => return None,
     };
     Some(args)
 }
@@ -152,14 +140,8 @@ pub fn fresh_session_args(kind: &str, id: &str) -> Option<Vec<String>> {
     if id.is_empty() || id.starts_with('-') {
         return None;
     }
-    let args: Vec<String> = match kind {
-        // `pi --session-id <id>`: the current directory's session with that id,
-        // created when it is not there yet. Needs letters, digits, `.`, `_`,
-        // `-`, and a letter or digit at both ends — [`session_id`] satisfies it.
-        "pi" => vec!["--session-id".into(), id.into()],
-        _ => return None,
-    };
-    Some(args)
+    let flag = spec(kind)?.fresh_session_flag?;
+    Some(vec![flag.into(), id.into()])
 }
 
 /// The session id `hp` hands a coordinator whose harness accepts one:
@@ -174,26 +156,19 @@ pub fn session_id() -> String {
     format!("hp-{}", &crate::thread::sha256_hex(mixed.as_bytes())[..12])
 }
 
-/// Whether `value` looks like a model name: `opus`, `gpt-5.5`,
-/// `anthropic/claude-sonnet-5`, `claude-opus-5-5[1m]`. Never a flag.
-fn is_model_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && !value.starts_with('-')
-        && value.chars().all(|c| c.is_ascii_alphanumeric() || "._-/:@+[]".contains(c))
-}
-
 /// Splits a thread's or coordinator's `--agent-arg` values into the model
 /// flags they may carry and everything else, read as pairs: `--model NAME`
-/// and `--model=NAME` for every kind, plus `-m NAME` for Codex. Any other
-/// launch flag belongs in the user's own `*_agent_args` safety settings, so
-/// an agent can never widen another agent's powers.
+/// and `--model=NAME` for every kind, plus any harness-specific short model
+/// flag (`-m NAME` for Codex). Any other launch flag belongs in the user's own
+/// `*_agent_args` safety settings, so an agent can never widen another agent's
+/// powers.
 pub fn split_model_args(kind: &str, args: &[String]) -> (Vec<String>, Vec<String>) {
+    let short_flag = spec(kind).and_then(|s| s.short_model_flag);
     let (mut allowed, mut refused) = (Vec::new(), Vec::new());
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        let is_flag = arg == "--model" || (kind == "codex" && arg == "-m");
+        let is_flag = arg == "--model" || short_flag.is_some_and(|flag| arg == flag);
         if is_flag && args.get(i + 1).is_some_and(|v| is_model_name(v)) {
             allowed.extend([arg.clone(), args[i + 1].clone()]);
             i += 2;
@@ -334,5 +309,85 @@ mod tests {
         }
         // `is_uuid` still recognizes UUIDv7 as a valid UUID even though `agy` rejects it.
         assert!(is_uuid("01a1fc05-6265-740e-b957-dd416decd412"));
+    }
+
+    #[test]
+    fn harness_spec_registry_is_complete_and_consistent_across_subsystems() {
+        use std::collections::HashSet;
+
+        // 1. SPECS matches KINDS 1-to-1 in order, with unique kinds and non-colliding aliases.
+        let spec_kinds: Vec<&str> = SPECS.iter().map(|s| s.kind).collect();
+        assert_eq!(spec_kinds, KINDS.to_vec(), "SPECS and KINDS must stay in lockstep");
+        let mut seen_kinds = HashSet::new();
+        let mut seen_aliases = HashSet::new();
+        for s in &SPECS {
+            assert!(seen_kinds.insert(s.kind), "duplicate kind `{}` in SPECS", s.kind);
+            assert_eq!(canonical_kind(s.kind), s.kind);
+            assert!(is_kind(s.kind));
+            for &alias in s.aliases {
+                assert!(seen_aliases.insert(alias), "duplicate alias `{alias}` in SPECS");
+                assert!(!is_kind(alias), "alias `{alias}` must not collide with a canonical kind");
+                assert_eq!(canonical_kind(alias), s.kind, "alias `{alias}` must map to `{}`", s.kind);
+                assert_eq!(spec(alias).map(|found| found.kind), Some(s.kind));
+            }
+        }
+
+        // 2. Every adapted primary harness is registered with complete capabilities across
+        //    profiles, safety, prompt_box, and OSC 7501 self-reporting metadata.
+        for kind in ["agy", "pi", "codex", "claude", "gemini", "cursor", "opencode"] {
+            let s = spec(kind).unwrap_or_else(|| panic!("adapted harness `{kind}` missing from SPECS"));
+            assert!(s.prompt_box, "adapted harness `{kind}` must declare prompt_box support");
+            assert!(crate::prompt_box::knows(kind), "prompt_box::knows must recognize `{kind}`");
+            assert!(crate::safety::yolo_flags(kind).is_some(), "adapted harness `{kind}` must declare yolo_flags");
+            for &alias in s.aliases {
+                assert!(crate::prompt_box::knows(alias), "prompt_box::knows must recognize alias `{alias}` of `{kind}`");
+            }
+        }
+
+        // 3. Every harness declaring prompt_box support actually has a working prompt_box parser,
+        //    and every effort/yolo/executable entry round-trips through profiles & safety.
+        for s in &SPECS {
+            assert_eq!(crate::prompt_box::knows(s.kind), s.prompt_box, "prompt_box::knows mismatch for `{}`", s.kind);
+            assert_eq!(crate::safety::yolo_flags(s.kind), s.yolo_flags, "safety::yolo_flags mismatch for `{}`", s.kind);
+            assert_eq!(crate::profiles::executable(s.kind), s.executable_name(), "profiles::executable mismatch for `{}`", s.kind);
+            assert_eq!(
+                crate::profiles::effort_values(s.kind),
+                s.effort.map(|e| e.values),
+                "profiles::effort_values mismatch for `{}`",
+                s.kind
+            );
+            if let Some(effort) = s.effort {
+                assert!(!effort.values.is_empty(), "`{}` effort spec has no allowed values", s.kind);
+                let first = effort.values[0];
+                let formatted = crate::profiles::typed_args(s.kind, "", first)
+                    .unwrap_or_else(|e| panic!("typed_args failed for `{}` effort `{first}`: {e}", s.kind));
+                assert_eq!(formatted, effort.flag.format_args(first), "effort args mismatch for `{}`", s.kind);
+            }
+            if s.prompt_box {
+                let sample = match s.kind {
+                    "agy" => "─".repeat(40) + "\n> draft\n" + &"─".repeat(40) + "\n",
+                    "claude" => "─".repeat(40) + "\n❯ draft\n" + &"─".repeat(40) + "\n",
+                    "codex" => "  › draft\n".to_string(),
+                    "cursor" => "  → draft\n".to_string(),
+                    "gemini" => "│ > draft │\n╰──────────╯\n".to_string(),
+                    "opencode" => "┃  draft\n┃\n╹▀▀▀▀▀▀▀▀▀▀\n".to_string(),
+                    "pi" => "─".repeat(40) + "\ndraft\n" + &"─".repeat(40) + "\n",
+                    other => panic!("prompt_box = true for `{other}` without a sample screen in completeness test"),
+                };
+                assert_eq!(
+                    crate::prompt_box::check(s.kind, &sample),
+                    crate::prompt_box::Draft::Typed,
+                    "prompt_box parser missing or broken for `{}`",
+                    s.kind
+                );
+            }
+        }
+
+        // 4. Known self-reporting OSC 7501 harnesses (and their aliases) are flagged consistently.
+        assert!(crate::harness::is_self_reporting_7501("pi"));
+        assert!(crate::harness::is_self_reporting_7501("agy"));
+        assert!(crate::harness::is_self_reporting_7501("antigravity"));
+        assert!(!crate::harness::is_self_reporting_7501("claude"));
+        assert!(!crate::harness::is_self_reporting_7501("codex"));
     }
 }

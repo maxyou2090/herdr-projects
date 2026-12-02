@@ -268,48 +268,27 @@ fn validate(name: &str, entry: &Entry) -> Result<()> {
 /// OpenCode's `--variant` is documented for `opencode run` only. For those,
 /// use the model id or the profile's `args`.
 pub fn effort_values(agent: &str) -> Option<&'static [&'static str]> {
-    match agent {
-        "claude" | "agy" => Some(&["low", "medium", "high", "xhigh", "max"]),
-        "codex" => Some(&["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]),
-        "copilot" => Some(&["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
-        "omp" => Some(&["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]),
-        "pi" => Some(&["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
-        _ => None,
-    }
-}
-
-/// Whether `value` looks like a model name: `opus`, `gpt-5.5`,
-/// `anthropic/claude-sonnet-5`, `claude-opus-5-5[1m]`. Never a flag.
-pub fn is_model_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && !value.starts_with('-')
-        && value.chars().all(|c| c.is_ascii_alphanumeric() || "._-/:@+[]".contains(c))
+    crate::harness::spec(agent).and_then(|s| s.effort).map(|e| e.values)
 }
 
 /// The model and effort flags for `agent`: `--model NAME` for every harness,
-/// and the harness's own effort flag: Claude Code and Copilot CLI `--effort`,
-/// Codex `-c model_reasoning_effort="…"`, pi and oh-my-pi `--thinking`.
+/// and the harness's own effort flag from [`crate::harness::SPECS`].
 pub fn typed_args(agent: &str, model: &str, effort: &str) -> Result<Vec<String>> {
     let mut args = Vec::new();
     if !model.is_empty() {
-        if !is_model_name(model) {
+        if !crate::agents::is_model_name(model) {
             bail!("`{model}` does not look like a model name");
         }
         args.extend(["--model".to_string(), model.to_string()]);
     }
     if !effort.is_empty() {
-        let Some(values) = effort_values(agent) else {
+        let Some(spec) = crate::harness::spec(agent).and_then(|s| s.effort) else {
             bail!("herdr-projects knows no reasoning-effort flag for {agent}; leave effort empty and put the flag in the profile's args");
         };
-        if !values.contains(&effort) {
-            bail!("effort `{effort}` is not one of {} for {agent}", values.join(", "));
+        if !spec.values.contains(&effort) {
+            bail!("effort `{effort}` is not one of {} for {agent}", spec.values.join(", "));
         }
-        match agent {
-            "claude" | "agy" | "copilot" => args.extend(["--effort".to_string(), effort.to_string()]),
-            "codex" => args.extend(["-c".to_string(), format!("model_reasoning_effort=\"{effort}\"")]),
-            _ => args.extend(["--thinking".to_string(), effort.to_string()]),
-        }
+        args.extend(spec.flag.format_args(effort));
     }
     Ok(args)
 }
@@ -402,13 +381,9 @@ pub fn expand_home(args: &[String], home: &Path) -> Vec<String> {
 
 // ---------------------------------------------------------------- detection
 
-/// The executable a Herdr kind starts (Herdr's `interactive_agent_executable`).
+/// The executable a Herdr kind starts (from [`crate::harness::SPECS`]).
 pub fn executable(kind: &str) -> &str {
-    match kind {
-        "cursor" => "cursor-agent",
-        "kiro" => "kiro-cli",
-        other => other,
-    }
+    crate::harness::spec(kind).map(|s| s.executable_name()).unwrap_or(kind)
 }
 
 fn on_path(env: &Env, name: &str) -> bool {

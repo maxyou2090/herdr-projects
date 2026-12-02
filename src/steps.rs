@@ -88,7 +88,7 @@ const NUDGE_SUBJECTS: usize = 5;
 /// still runs leaks tokens for as long as nobody acts, and the audit writes
 /// each standing finding once, so without this reminder that one item could
 /// sit unread for days.
-const RE_NUDGE_KINDS: [&str; 3] = ["thread-state", "routine", AUDIT_KIND];
+const RE_NUDGE_KINDS: [&str; 4] = ["thread-state", "routine", AUDIT_KIND, "handoff"];
 /// How often the ticker asks `gh` about a project's pull requests. Five
 /// minutes, not two: a pull request's state may lag five minutes without
 /// anybody acting on a stale fact, while one `gh pr list` costs 2–8 seconds of
@@ -238,6 +238,10 @@ pub struct State {
     /// pane.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub screens: BTreeMap<String, Screen>,
+    /// queued `--after` thread id -> failure signature already reported to the
+    /// coordinator via a `thread-state` inbox item.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub queued_blocked: BTreeMap<String, String>,
     /// The default lane in force for this load. Not part of the file: the
     /// per-lane maps are keyed by lane id, and an empty lane argument reads as
     /// this one. `State::default()` (a test or a fresh ticker) falls back to
@@ -1025,6 +1029,8 @@ pub fn save_state(project: &Project, state: &State) -> Result<()> {
         coordinator_turns: &'a BTreeMap<String, Turn>,
         interrupted_turns: &'a BTreeMap<String, u64>,
         screens: &'a BTreeMap<String, Screen>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        queued_blocked: &'a BTreeMap<String, String>,
     }
     project::write_json(
         &path,
@@ -1056,6 +1062,7 @@ pub fn save_state(project: &Project, state: &State) -> Result<()> {
             coordinator_turns: &state.coordinator_turns,
             interrupted_turns: &state.interrupted_turns,
             screens: &state.screens,
+            queued_blocked: &state.queued_blocked,
         },
     )
 }
@@ -2276,10 +2283,26 @@ fn fire_pr_routines(ctx: &Ctx, project: &Project, t: &Thread, url: &str, events:
         return errors;
     }
     let (routines, _) = routine::load_all(project);
+    let thread_lane = if t.lane.is_empty() { inbox::lane_of_thread(project, &t.id) } else { t.lane.clone() };
+    let effective_thread_lane = if thread_lane.is_empty() {
+        crate::lanes::default_lane_id(project)
+    } else {
+        thread_lane.clone()
+    };
     for r in routines.iter().filter(|r| r.enabled) {
         let routine::Trigger::Pr(wanted) = &r.trigger else {
             continue;
         };
+        if let Some(target) = r.lane.as_deref()
+            && target != routine::ALL_OPEN_LANES
+            && crate::lanes::split_in_use(project)
+        {
+            let registry = crate::lanes::Registry::for_project(project);
+            let matches_lane = registry.find(target).is_some_and(|lane| lane.id == effective_thread_lane);
+            if !matches_lane {
+                continue;
+            }
+        }
         let hit: Vec<&str> = events.iter().copied().filter(|e| wanted.iter().any(|w| w == e)).collect();
         if hit.is_empty() {
             continue;
@@ -2289,7 +2312,7 @@ fn fire_pr_routines(ctx: &Ctx, project: &Project, t: &Thread, url: &str, events:
             Ok(state) => ("prompted its thread", format!("prompted {} (agent was {state}) about: {}", t.id, hit.join(", "))),
             Err(error) => ("could not prompt its thread", format!("could not prompt {} about {}: {error:#}", t.id, hit.join(", "))),
         };
-        errors.extend(inbox::write(project, "routine", &r.name, event, &format!("routine `{}` {outcome}", r.name), "").err());
+        errors.extend(inbox::write_in(project, &thread_lane, "routine", &r.name, event, &format!("routine `{}` {outcome}", r.name), "").err());
     }
     errors
 }
@@ -2768,9 +2791,15 @@ const PROMPT_IGNORED_KINDS: [&str; 2] = ["routine", "thread-state"];
 /// Routine items are written with `lane = ""` (routed to the default lane), so
 /// when the project uses `lanes.json` only items routed to the default lane
 /// count; pre-lane projects keep the project-wide list unchanged (t-0139).
+#[cfg(test)]
 fn prompt_items(project: &Project) -> Vec<inbox::Item> {
+    prompt_items_in(project, None)
+}
+
+fn prompt_items_in(project: &Project, lane: Option<&str>) -> Vec<inbox::Item> {
     let mut items = if crate::lanes::split_in_use(project) {
-        inbox::unhandled_in(project, &crate::lanes::default_lane_id(project))
+        let target = lane.map(str::to_string).unwrap_or_else(|| crate::lanes::default_lane_id(project));
+        inbox::unhandled_in(project, &target)
     } else {
         inbox::unhandled(project)
     };
@@ -2778,33 +2807,16 @@ fn prompt_items(project: &Project) -> Vec<inbox::Item> {
     items
 }
 
-/// The threads a prompt-only routine could act on, measured by the one
-/// question it asks: does anything need a person? A thread counts when the
-/// group the ticker last computed for it is one the project counts as needing
-/// the user ([`crate::labels::needs_you`]: waiting on you, or ready for review
-/// — a new report, an open pull request, a prompt on its pane, a failed or
-/// dead thread), or when its launch failed before a group was ever computed. A
-/// thread that is merely working, reporting or landing contributes nothing: a
-/// thread talking to itself is not a reason to sweep. The group comes from
-/// `last_group`, which the ticker writes from the live view earlier in the
-/// same tick, so this adds no Herdr call.
-///
-/// When the project has `lanes.json`, only threads admitted by the default
-/// lane are counted, matching the default-lane routine item and its
-/// coordinator's `hp context`; pre-lane projects keep every thread (t-0139).
-///
-/// Returned as `"<thread_id> <group>"` strings and compared incrementally
-/// against `routine::State::seen_threads`, so resolving a thread or returning
-/// it to `working` does not trigger a bounce empty sweep.
 #[cfg(test)]
 fn prompt_threads(project: &Project) -> BTreeSet<String> {
-    prompt_threads_with(project, None)
+    prompt_threads_in(project, None, None)
 }
 
-fn prompt_threads_with(project: &Project, cached: Option<&[Thread]>) -> BTreeSet<String> {
-    let default_scope = crate::lanes::split_in_use(project).then(|| {
-        let lane = crate::lanes::default_lane_id(project);
-        crate::lanes::Scope { lane: lane.clone(), default_lane: lane }
+fn prompt_threads_in(project: &Project, lane: Option<&str>, cached: Option<&[Thread]>) -> BTreeSet<String> {
+    let scope = crate::lanes::split_in_use(project).then(|| {
+        let default_lane = crate::lanes::default_lane_id(project);
+        let lane = lane.map(str::to_string).unwrap_or_else(|| default_lane.clone());
+        crate::lanes::Scope { lane, default_lane }
     });
     let owned;
     let list: &[Thread] = match cached {
@@ -2816,7 +2828,7 @@ fn prompt_threads_with(project: &Project, cached: Option<&[Thread]>) -> BTreeSet
     };
     let mut threads = BTreeSet::new();
     for t in list.iter().filter(|t| t.status != Status::Resolved) {
-        if let Some(scope) = &default_scope
+        if let Some(scope) = &scope
             && !scope.admits(&t.lane)
         {
             continue;
@@ -2840,19 +2852,37 @@ fn prompt_hash(routine: &routine::Routine) -> String {
 }
 
 /// Step 3, plus `config-error` items for files that do not parse or still
-/// carry a `command`. A due scheduled routine does nothing unless the project
-/// has a live coordinator (`coordinator`): no item. The run still counts as
-/// its last, so a coordinator that appears later gets the next scheduled run,
-/// not a backlog. A routine never runs a shell command (t-0039).
+/// carry a `command`. A due scheduled routine does nothing unless its target
+/// lane has a live coordinator (`coordinator` for the default lane).
 #[cfg(test)]
 pub fn routines(project: &Project, state: &mut State, coordinator: bool, project_md_error: Option<(String, String)>, now: &jiff::Zoned) -> Vec<anyhow::Error> {
-    routines_with(project, state, coordinator, project_md_error, now, None)
+    let mut online = BTreeSet::new();
+    if coordinator {
+        online.insert(crate::lanes::default_lane_id(project));
+    }
+    routines_for_lanes_with(project, state, &online, project_md_error, now, None)
 }
 
-pub fn routines_with(
+/// Lane-aware routine pass: `online_lanes` holds the lane ids that currently
+/// have a live coordinator (for pre-lane projects, `default_lane_id` when any
+/// coordinator is online). Supports `lane = "<id|name|label>"` and
+/// `lane = "all-open"` in routine front matter; unset `lane` preserves the
+/// exact default-lane behavior.
+#[cfg(test)]
+pub fn routines_for_lanes(
     project: &Project,
     state: &mut State,
-    coordinator: bool,
+    online_lanes: &BTreeSet<String>,
+    project_md_error: Option<(String, String)>,
+    now: &jiff::Zoned,
+) -> Vec<anyhow::Error> {
+    routines_for_lanes_with(project, state, online_lanes, project_md_error, now, None)
+}
+
+pub fn routines_for_lanes_with(
+    project: &Project,
+    state: &mut State,
+    online_lanes: &BTreeSet<String>,
     project_md_error: Option<(String, String)>,
     now: &jiff::Zoned,
     cached_threads: Option<&[Thread]>,
@@ -2887,60 +2917,119 @@ pub fn routines_with(
             errors.extend(inbox::write(project, "config-error", &r.name, "command ignored", &summary, "").err());
         }
     }
+    let split = crate::lanes::split_in_use(project);
+    let default_lane = crate::lanes::default_lane_id(project);
+    let registry = split.then(|| crate::lanes::Registry::for_project(project));
+
     for r in routines.iter().filter(|r| r.enabled) {
         let routine::Trigger::Schedule(schedule) = &r.trigger else {
             continue; // `pr` routines fire from the pull request poll
         };
-        let entry = state.routines.entry(r.name.clone()).or_default();
-        let Ok(last_run) = entry.last_run.parse::<jiff::Timestamp>() else {
-            // First seen counts as the last run: nothing fires the moment a
-            // routine file appears.
-            entry.last_run = now.timestamp().to_string();
-            continue;
+        // Resolve (state_key, inbox_lane, scope_lane) targets for this routine.
+        let targets: Vec<(String, String, Option<String>)> = match r.lane.as_deref() {
+            None => vec![(r.name.clone(), String::new(), None)],
+            Some(routine::ALL_OPEN_LANES) => match &registry {
+                Some(reg) => reg
+                    .open_lanes()
+                    .into_iter()
+                    .map(|lane| (format!("{}:{}", r.name, lane.id), lane.id.clone(), Some(lane.id.clone())))
+                    .collect(),
+                None => vec![(r.name.clone(), String::new(), None)],
+            },
+            Some(handle) => match &registry {
+                Some(reg) => match reg.find(handle) {
+                    Some(lane) if lane.is_open() => vec![(r.name.clone(), lane.id.clone(), Some(lane.id.clone()))],
+                    Some(_) => Vec::new(), // Closed lane: skip quietly.
+                    None => {
+                        if state.config_errors.insert(format!("routine-lane:{}:{handle}", r.name)) {
+                            let summary = format!(
+                                "routine `{}` targets unknown lane `{handle}`; check `hp lane list {}` or fix `lane` in routines/{}.md",
+                                r.name, project.slug, r.name
+                            );
+                            errors.extend(inbox::write(project, "config-error", &r.name, "unknown lane", &summary, "").err());
+                        }
+                        Vec::new()
+                    }
+                },
+                None => {
+                    if handle == crate::lanes::FALLBACK_ID || handle == crate::lanes::DEFAULT_NAME {
+                        vec![(r.name.clone(), String::new(), None)]
+                    } else {
+                        if state.config_errors.insert(format!("routine-lane:{}:{handle}", r.name)) {
+                            let summary = format!(
+                                "routine `{}` targets lane `{handle}`, but `{}` has no lanes yet",
+                                r.name, project.slug
+                            );
+                            errors.extend(inbox::write(project, "config-error", &r.name, "unknown lane", &summary, "").err());
+                        }
+                        Vec::new()
+                    }
+                }
+            },
         };
-        if !routine::is_due(schedule, last_run, now) {
-            continue;
-        }
-        entry.last_run = now.timestamp().to_string();
-        if !coordinator {
-            entry.no_coordinator += 1;
-            continue;
-        }
-        entry.no_coordinator = 0;
 
-        // One unhandled item per routine: a run while it waits is counted.
-        if inbox::unhandled(project).iter().any(|i| i.kind == "routine" && i.subject == r.name) {
-            entry.skipped += 1;
-            continue;
+        for (state_key, inbox_lane, scope_lane) in targets {
+            let entry = state.routines.entry(state_key).or_default();
+            let Ok(last_run) = entry.last_run.parse::<jiff::Timestamp>() else {
+                // First seen counts as the last run: nothing fires the moment a
+                // routine file appears.
+                entry.last_run = now.timestamp().to_string();
+                continue;
+            };
+            if !routine::is_due(schedule, last_run, now) {
+                continue;
+            }
+            entry.last_run = now.timestamp().to_string();
+            let effective_lane = scope_lane.as_deref().unwrap_or(&default_lane);
+            if !online_lanes.contains(effective_lane) {
+                entry.no_coordinator += 1;
+                continue;
+            }
+            entry.no_coordinator = 0;
+
+            // One unhandled item per routine per target lane: a run while it waits is counted.
+            let already_unhandled = if split {
+                inbox::unhandled_in(project, effective_lane)
+                    .iter()
+                    .any(|i| i.kind == "routine" && i.subject == r.name)
+            } else {
+                inbox::unhandled(project)
+                    .iter()
+                    .any(|i| i.kind == "routine" && i.subject == r.name)
+            };
+            if already_unhandled {
+                entry.skipped += 1;
+                continue;
+            }
+            let hash = prompt_hash(r);
+            let threads = prompt_threads_in(project, scope_lane.as_deref(), cached_threads);
+            let items = prompt_items_in(project, scope_lane.as_deref());
+            let prompt_changed = hash != entry.output_hash;
+            let unseen_thread = threads.iter().any(|t| !entry.seen_threads.contains(t));
+            let unseen_item = items.iter().any(|i| !entry.seen_items.contains(&i.id));
+            if !prompt_changed && !unseen_thread && !unseen_item {
+                entry.seen_threads.retain(|t| threads.contains(t));
+                entry.quiet += 1;
+                continue;
+            }
+            entry.skipped = 0;
+            entry.quiet = 0;
+            entry.output_hash = hash;
+            entry.seen_threads = threads;
+            entry.seen_items = items.into_iter().map(|i| i.id).collect();
+            errors.extend(
+                inbox::write_in(
+                    project,
+                    &inbox_lane,
+                    "routine",
+                    &r.name,
+                    "due",
+                    &format!("routine `{}` is due", r.name),
+                    &r.prompt,
+                )
+                .err(),
+            );
         }
-        // A quiet run: nothing that needs a person has changed since the
-        // item this routine last fired on, so the coordinator would only
-        // re-derive what it already knows and wait for the user again.
-        // Counted, nothing delivered; any new needs-you fact re-arms it.
-        //
-        // Both threads (`seen_threads`) and items (`seen_items`) are compared
-        // incrementally against the set seen at the last fire: archiving an
-        // item (t-0029) or resolving / resuming a thread (t-0139) is how the
-        // coordinator answers a sweep and must not itself schedule another.
-        // On a quiet run, `seen_threads` is intersected with the current set so
-        // a thread that leaves `needs_you` and later re-enters it is news again.
-        let hash = prompt_hash(r);
-        let threads = prompt_threads_with(project, cached_threads);
-        let items = prompt_items(project);
-        let prompt_changed = hash != entry.output_hash;
-        let unseen_thread = threads.iter().any(|t| !entry.seen_threads.contains(t));
-        let unseen_item = items.iter().any(|i| !entry.seen_items.contains(&i.id));
-        if !prompt_changed && !unseen_thread && !unseen_item {
-            entry.seen_threads.retain(|t| threads.contains(t));
-            entry.quiet += 1;
-            continue;
-        }
-        entry.skipped = 0;
-        entry.quiet = 0;
-        entry.output_hash = hash;
-        entry.seen_threads = threads;
-        entry.seen_items = items.into_iter().map(|i| i.id).collect();
-        errors.extend(inbox::write(project, "routine", &r.name, "due", &format!("routine `{}` is due", r.name), &r.prompt).err());
     }
     errors
 }
@@ -5428,6 +5517,97 @@ mod tests {
         assert_eq!(state.error_seen.keys().cloned().collect::<Vec<_>>(), vec!["t-0001"]);
         assert_eq!(state.nopr_steady.keys().cloned().collect::<Vec<_>>(), vec!["t-0001"]);
         assert!(state.nopr_resolved.contains("t-0001") && state.nopr_resolved.contains("t-0002"));
+    }
+
+    #[test]
+    fn routines_for_lanes_routes_specific_lane_and_all_open() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+        let mut reg = crate::lanes::Registry::load(&project).unwrap();
+        reg.create("books", "收藏");
+        reg.save(&project).unwrap();
+
+        // Write two routines: one pinned to `books` (`c-2`), one for `all-open`.
+        std::fs::create_dir_all(project.dir().join("routines")).unwrap();
+        std::fs::write(
+            project.dir().join("routines/books-only.md"),
+            "+++\nschedule = \"every 1m\"\nlane = \"books\"\n+++\nCheck books.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.dir().join("routines/every-lane.md"),
+            "+++\nschedule = \"every 1m\"\nlane = \"all-open\"\n+++\nSweep lane.\n",
+        )
+        .unwrap();
+
+        let mut state = State::default();
+        let t0: jiff::Zoned = "2026-12-01T10:00:00+00:00[UTC]".parse().unwrap();
+        let t1: jiff::Zoned = "2026-12-01T10:02:00+00:00[UTC]".parse().unwrap();
+        let online = BTreeSet::from(["c-2".to_string()]);
+
+        // First sight only primes `last_run`.
+        assert!(routines_for_lanes(&project, &mut state, &online, None, &t0).is_empty());
+        assert!(inbox::unhandled(&project).is_empty());
+
+        // Second tick (due): only c-2 is online, so `books-only` and `every-lane:c-2` fire in c-2;
+        // `every-lane:c-1` records `no_coordinator = 1` and writes nothing in c-1.
+        assert!(routines_for_lanes(&project, &mut state, &online, None, &t1).is_empty());
+        assert!(inbox::unhandled_in(&project, "c-1").is_empty());
+        let c2_subjects: BTreeSet<String> = inbox::unhandled_in(&project, "c-2")
+            .into_iter()
+            .filter(|i| i.kind == "routine")
+            .map(|i| i.subject)
+            .collect();
+        assert_eq!(c2_subjects, BTreeSet::from(["books-only".to_string(), "every-lane".to_string()]));
+        assert_eq!(state.routines.get("every-lane:c-1").map(|s| s.no_coordinator), Some(1));
+        assert_eq!(state.routines.get("every-lane:c-2").map(|s| s.no_coordinator), Some(0));
+    }
+
+    #[test]
+    fn fire_pr_routines_delivers_receipt_to_threads_own_lane() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+        let mut reg = crate::lanes::Registry::load(&project).unwrap();
+        reg.create("fix", "Fix");
+        reg.save(&project).unwrap();
+
+        std::fs::create_dir_all(project.dir().join("routines")).unwrap();
+        std::fs::write(
+            project.dir().join("routines/pr-watch.md"),
+            "+++\non = \"pr\"\nevents = [\"review\"]\n+++\nHandle review.\n",
+        )
+        .unwrap();
+
+        let thread = thread::allocate(&project, |t| {
+            t.title = "Fix bug".into();
+            t.status = Status::Open;
+            t.lane = "c-2".into();
+        })
+        .unwrap();
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let runner = FakeRunner::new();
+        let ctx = Ctx {
+            env: &env,
+            root,
+            config_dir: home.path().join("cfg"),
+            runner: &runner,
+            detached_ticker: false,
+        };
+        let summary = pr::Summary {
+            state: "OPEN".into(),
+            review_decision: "CHANGES_REQUESTED".into(),
+            ..pr::Summary::default()
+        };
+        let _ = fire_pr_routines(&ctx, &project, &thread, "https://github.com/org/repo/pull/1", &["review"], &summary);
+        // Receipt must be routed to c-2 (the thread's lane), not c-1 (default).
+        assert!(inbox::unhandled_in(&project, "c-1").is_empty());
+        let c2 = inbox::unhandled_in(&project, "c-2");
+        assert!(c2.iter().any(|i| i.kind == "routine" && i.subject == "pr-watch" && i.lane == "c-2"), "{c2:?}");
+        assert!(c2.iter().all(|i| i.lane == "c-2"), "{c2:?}");
     }
 }
 

@@ -34,17 +34,7 @@ pub const RESTART_NOTE: &str = "agents launched from now on use it; running agen
 /// Claude Code's flag makes Codex refuse to start, so there is no shared list.
 /// Pi has no permission prompts, so it needs none.
 pub fn yolo_flags(kind: &str) -> Option<&'static [&'static str]> {
-    Some(match kind {
-        "claude" | "agy" => &["--dangerously-skip-permissions"],
-        "codex" => &["--dangerously-bypass-approvals-and-sandbox"],
-        "gemini" | "qwen" => &["--yolo"],
-        "cursor" => &["--force"],
-        "opencode" => &["--auto"],
-        "copilot" => &["--allow-all-tools"],
-        "amp" => &["--dangerously-allow-all"],
-        "pi" => &[],
-        _ => return None,
-    })
+    crate::harness::spec(kind).and_then(|s| s.yolo_flags)
 }
 
 /// Who answers a trust screen in a thread's pane (`trust_screens`).

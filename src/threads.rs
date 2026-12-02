@@ -126,6 +126,7 @@ fn clear_thread_tokens(herdr: &Core, thread: &Thread) {
     crate::labels::clear_pane(herdr, &thread.pane_id);
 }
 
+#[derive(Default)]
 pub struct StartArgs {
     pub title: String,
     pub repo: Option<String>,
@@ -140,6 +141,12 @@ pub struct StartArgs {
     pub kind: Option<Kind>,
     pub base: Option<String>,
     pub task: String,
+    /// Upstream thread ids that must resolve without error before this thread
+    /// launches (`--after`).
+    pub after: Vec<String>,
+    /// Override lightweight conflict guards (such as starting a second active
+    /// `Kind::Checkout` thread on the same repository).
+    pub force: bool,
 }
 
 /// The profile a thread starts with.
@@ -245,6 +252,10 @@ pub fn start(ctx: &Ctx, slug: &str, args: StartArgs) -> Result<Thread> {
 
     let profile = thread_profile(ctx, &project, args.profile.as_deref())?;
     let kind = placement(args.kind, !repo.is_empty())?;
+    if kind == Kind::Checkout && !args.force {
+        check_checkout_conflict(&project, &repo)?;
+    }
+    let after = thread::validate_after(&project, "", &args.after)?;
     // The ref the worktree starts from: `--base`, else the repository's own
     // `base`, else the project's `base` (`hp set <project> base <ref>`). Checked
     // here, before the record or the worktree exist: a project that names a ref
@@ -265,11 +276,28 @@ pub fn start(ctx: &Ctx, slug: &str, args: StartArgs) -> Result<Thread> {
         profile.apply(t);
         t.base = base;
         t.lane = lane;
+        t.after = after.clone();
     })?;
     let id = record.id.clone();
     {
         let _lock = project.lock()?;
         project::write_atomic(&thread::task_path(&project, &id), args.task.as_bytes())?;
+    }
+
+    // If any `--after` upstream is not yet resolved, stage the brief and leave
+    // the thread queued without opening a terminal; the ticker places and
+    // launches it once all upstream threads resolve cleanly.
+    if !after.is_empty() && thread::upstream_status(&project, &after) != thread::UpstreamStatus::Ready {
+        let brief = thread::brief_for(&project, &record, &args.task, false)?;
+        {
+            let _lock = project.lock()?;
+            project::write_atomic(&thread::queued_brief_path(&project, &id), brief.as_bytes())?;
+        }
+        return thread::update(&project, &id, |t| {
+            t.status = Status::Open;
+            t.prompt_pending = true;
+            t.last_group = Group::Idle.token().to_string();
+        });
     }
 
     match place_and_brief(ctx, &project, &view, &id, false) {
@@ -284,6 +312,42 @@ pub fn start(ctx: &Ctx, slug: &str, args: StartArgs) -> Result<Thread> {
             Err(error.context(format!("thread {id} failed to start; `thread restart {slug} {id}` retries")))
         }
     }
+}
+
+/// Refuses starting a second active `Kind::Checkout` thread on the same
+/// repository unless `--force` is passed.
+pub(crate) fn check_checkout_conflict(project: &Project, repo: &str) -> Result<()> {
+    if repo.is_empty() {
+        return Ok(());
+    }
+    let canonical = std::fs::canonicalize(repo)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| repo.to_string());
+    if let Some(existing) = thread::list(project).into_iter().find(|t| {
+        matches!(t.status, Status::Open | Status::Starting)
+            && t.kind == Kind::Checkout
+            && (t.repo == repo
+                || t.repo == canonical
+                || std::fs::canonicalize(&t.repo)
+                    .map(|p| p.to_string_lossy().into_owned() == canonical)
+                    .unwrap_or(false))
+    }) {
+        bail!(
+            "repository {repo} already has an active checkout thread {} (\"{}\"); pass --force to start another",
+            existing.id,
+            existing.title
+        );
+    }
+    Ok(())
+}
+
+/// Places a queued `--after` thread once all upstream dependencies are resolved:
+/// creates its worktree/tab, writes `brief.md` with `# Upstream reports`, and
+/// hands it to the ticker's agent launch step.
+pub fn place_queued(ctx: &Ctx, project: &Project, view: &SessionView, id: &str) -> Result<Thread> {
+    let placed = place_and_brief(ctx, project, view, id, false)?;
+    let _ = std::fs::remove_file(thread::queued_brief_path(project, id));
+    Ok(placed)
 }
 
 /// Steps 2 to 5 of starting a thread, also used by `thread restart` case (a).
@@ -998,9 +1062,10 @@ pub fn resolve(ctx: &Ctx, slug: &str, id: &str, args: &ResolveArgs) -> Result<()
     if archived > 0 {
         println!("  - {}", archive_note(id, archived));
     }
+    let thread_lane = crate::inbox::lane_of_thread(&project, id);
     let event_id = crate::inbox::write_in(
         &project,
-        &crate::inbox::lane_of_thread(&project, id),
+        &thread_lane,
         "thread-state",
         id,
         "resolved",
@@ -1011,7 +1076,7 @@ pub fn resolve(ctx: &Ctx, slug: &str, id: &str, args: &ResolveArgs) -> Result<()
         ),
         "",
     )?;
-    if called_from_coordinator(ctx, &project) {
+    if called_from_owning_coordinator(ctx, &project, &thread_lane) {
         crate::inbox::done(&project, &[event_id], false)?;
     }
     report_stray(&project, id, &resolved, cleaned.stray)
@@ -1048,15 +1113,17 @@ pub fn report_stray(project: &Project, id: &str, record: &Thread, stray: Option<
     )
 }
 
-/// A coordinator already knows the result of a resolve it initiated, so keep
-/// its audit event without putting a redundant item back in its own inbox.
-///
-/// "It is this coordinator" means the reader's core terminal (`HC_TERMINAL_ID`)
-/// runs an agent in the project's session whose pane is a coordinator's — the
-/// recorded one, or any lane's. Herdr 1 compared its own pane/tab/workspace
-/// variables against the record; herdr-core never sets those, so the answer was
-/// always "no" and every resolve left one extra item behind.
+#[cfg(test)]
 fn called_from_coordinator(ctx: &Ctx, project: &Project) -> bool {
+    called_from_owning_coordinator(ctx, project, "")
+}
+
+/// A coordinator already knows the result of a resolve it initiated, so keep
+/// its audit event without putting a redundant item back in its own inbox —
+/// **only when the caller belongs to the thread's own lane**. Resolving another
+/// lane's thread leaves the `resolved` item in the owning lane's inbox so that
+/// lane's coordinator is not left in the dark.
+fn called_from_owning_coordinator(ctx: &Ctx, project: &Project, thread_lane: &str) -> bool {
     let Some(terminal) = ctx.env.this_terminal() else {
         return false;
     };
@@ -1074,8 +1141,19 @@ fn called_from_coordinator(ctx: &Ctx, project: &Project) -> bool {
     let Some(agent) = agent else {
         return false;
     };
-    agent.pane_id == record.pane_id
-        || crate::lanes::Registry::for_project(project).lanes.iter().any(|lane| !lane.pane_id.is_empty() && lane.pane_id == agent.pane_id)
+    if !crate::lanes::split_in_use(project) {
+        return agent.pane_id == record.pane_id
+            || crate::lanes::Registry::for_project(project).lanes.iter().any(|lane| !lane.pane_id.is_empty() && lane.pane_id == agent.pane_id);
+    }
+    let registry = crate::lanes::Registry::for_project(project);
+    let home = crate::lanes::project_home(project);
+    let caller_lane = crate::lanes::resolve(&registry, &agent, &home, &project.slug).lane_id().map(str::to_string);
+    let expected = if thread_lane.is_empty() {
+        crate::lanes::default_lane_id(project)
+    } else {
+        thread_lane.to_string()
+    };
+    caller_lane.as_deref() == Some(expected.as_str())
 }
 
 pub struct Clean {
@@ -1456,6 +1534,9 @@ fn row(t: &Thread, root: &Path, view: Option<&SessionView>, now: jiff::Timestamp
         };
         return Row { thread: t.clone(), group: Group::Resolved, note };
     }
+    if let Some(note) = t.queued_note() {
+        return Row { thread: t.clone(), group: Group::Idle, note };
+    }
     let Some(view) = view else {
         // Records are still printed; panes are not treated as gone.
         return Row { thread: t.clone(), group: recorded, note: "session unreachable".into() };
@@ -1817,7 +1898,7 @@ mod tests {
         assert!(panes.iter().any(|p| p.pane_id == second.pane_id), "the other thread's tab is untouched");
         // And the ticker's own sweep agrees: a Space an open thread is in is never empty.
         let herdr = Core::new("hc", "", &world.core);
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(!empty.iter().any(|s| s.id == first.workspace_id), "{empty:?}");
     }
 
@@ -1889,14 +1970,14 @@ mod tests {
         let ctx = world.ctx(&env);
         let herdr = Core::new("hc", "", &world.core);
 
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(!empty.iter().any(|s| s.id == fresh.workspace_id), "the pane says which thread it is: {empty:?}");
 
         // Take that self-claim away and the Space is what it looked like before
         // the fix: nothing left in it. This half is what makes the one above a
         // test of the rule rather than of "never close anything".
         herdr.set_labels(&fresh.pane_id, &[(crate::core::L_TAB_LABEL.to_string(), String::new())]).unwrap();
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(empty.iter().any(|s| s.id == fresh.workspace_id), "nothing names it any more: {empty:?}");
     }
 
@@ -1919,20 +2000,20 @@ mod tests {
         let ctx = world.ctx(&env);
         let herdr = Core::new("hc", "", &world.core);
 
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(!empty.iter().any(|s| s.id == "wnew"), "the tab says what it is: {empty:?}");
 
         // New lane-style coordinator tab labels protect the Space the same way.
         for label in ["c-1", "c-2", "c-3 · fixbug"] {
             herdr.set_labels(&pane.name, &[(crate::core::L_TAB_LABEL.to_string(), label.to_string())]).unwrap();
-            let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+            let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
             assert!(!empty.iter().any(|s| s.id == "wnew"), "tab label `{label}` must protect the home Space: {empty:?}");
         }
 
         // Take that self-claim away and the Space is what it looked like before
         // the fix: a leftover home Space with a shell in it.
         herdr.set_labels(&pane.name, &[(crate::core::L_TAB_LABEL.to_string(), String::new())]).unwrap();
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(empty.iter().any(|s| s.id == "wnew"), "nothing names it any more: {empty:?}");
     }
 
@@ -1954,7 +2035,7 @@ mod tests {
         // the new Space is nobody's by record.
         assert_ne!(world.project.coordinator().unwrap().workspace_id, "wnew");
 
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(!empty.iter().any(|s| s.id == "wnew"), "the pane names a lane nobody closed yet: {empty:?}");
 
         // A registry whose only lane is closed: the pane claims a retired line.
@@ -1966,7 +2047,7 @@ mod tests {
         .save(&world.project)
         .unwrap();
         herdr.set_labels(&pane.name, &[(crate::lanes::TOKEN.to_string(), "c-1".to_string())]).unwrap();
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(empty.iter().any(|s| s.id == "wnew"), "a closed lane protects nothing: {empty:?}");
     }
 
@@ -2846,5 +2927,93 @@ mod coordinator_caller_tests {
         let get_calls = core.calls.borrow().iter().filter(|c| c.starts_with("hc --json get")).count();
         assert_eq!(ls_calls, 1, "both projects share one hc ls: {:?}", core.calls.borrow());
         assert_eq!(get_calls, 2, "each terminal is fetched once, not per project: {:?}", core.calls.borrow());
+    }
+
+    #[test]
+    fn queued_thread_row_shows_queued_after_note() {
+        let root = tempfile::tempdir().unwrap();
+        let now: jiff::Timestamp = "2026-12-01T12:00:00Z".parse().unwrap();
+        let queued = Thread {
+            id: "t-0002".into(),
+            title: "Downstream".into(),
+            status: Status::Open,
+            prompt_pending: true,
+            after: vec!["t-0001".into()],
+            ..Thread::default()
+        };
+        let r = row(&queued, root.path(), None, now);
+        assert_eq!(r.group, Group::Idle);
+        assert_eq!(r.note, "queued after t-0001");
+    }
+
+    #[test]
+    fn checkout_conflict_guard_rejects_second_active_checkout_on_same_repo() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let repo_str = std::fs::canonicalize(repo.path()).unwrap().to_string_lossy().into_owned();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let active = thread::allocate(&project, |t| {
+            t.title = "Active checkout".into();
+            t.kind = Kind::Checkout;
+            t.status = Status::Open;
+            t.repo = repo_str.clone();
+        })
+        .unwrap();
+        let err = check_checkout_conflict(&project, &repo_str).unwrap_err();
+        assert!(err.to_string().contains(&active.id), "{err}");
+        assert!(err.to_string().contains("--force"), "{err}");
+
+        // Once resolved, a new checkout thread on the same repo is allowed.
+        thread::update(&project, &active.id, |t| t.status = Status::Resolved).unwrap();
+        assert!(check_checkout_conflict(&project, &repo_str).is_ok());
+    }
+
+    #[test]
+    fn called_from_owning_coordinator_checks_lane_match() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        project
+            .update_coordinator(|c| {
+                c.pane_id = "w1:p1".into();
+                c.cwd = dir.clone();
+                c.agent_name = "hpc-demo-1".into();
+            })
+            .unwrap();
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+        let mut reg = crate::lanes::Registry::load(&project).unwrap();
+        let c2 = reg.create("fix", "Fix");
+        c2.pane_id = "w1:p2".into();
+        reg.save(&project).unwrap();
+
+        let runner = crate::runner::fake::FakeRunner::new();
+        runner.on(
+            "--json ls",
+            crate::runner::fake::ok(&format!(
+                r#"{{"terminals":[
+                    {{"name":"w1:p1","address":"t1","cwd":"{dir}","state":"live"}},
+                    {{"name":"w1:p2","address":"t2","cwd":"{dir}","state":"live"}}
+                ]}}"#
+            )),
+        );
+        runner.on(
+            "--json get w1:p1",
+            crate::runner::fake::ok(&format!(
+                r#"{{"address":"t1","name":"w1:p1","labels":{{"hp_agent":"hpc-demo-1","hp_kind":"pi","hp_project":"demo","hp_lane":"c-1"}},"cwd":"{dir}","state":"live"}}"#
+            )),
+        );
+        runner.on(
+            "--json get w1:p2",
+            crate::runner::fake::ok(&format!(
+                r#"{{"address":"t2","name":"w1:p2","labels":{{"hp_agent":"hpc-demo-2","hp_kind":"pi","hp_project":"demo","hp_lane":"c-2"}},"cwd":"{dir}","state":"live"}}"#
+            )),
+        );
+        // Caller is in lane c-1 (`t1`): owns c-1 (and empty default), does NOT own c-2.
+        let env_c1 = crate::paths::Env::for_test(home.path(), &[("HC_TERMINAL_ID", "t1")]);
+        let ctx_c1 = Ctx { env: &env_c1, root: root.clone(), config_dir: home.path().join("cfg"), runner: &runner, detached_ticker: false };
+        assert!(called_from_owning_coordinator(&ctx_c1, &project, "c-1"));
+        assert!(called_from_owning_coordinator(&ctx_c1, &project, ""));
+        assert!(!called_from_owning_coordinator(&ctx_c1, &project, "c-2"));
     }
 }

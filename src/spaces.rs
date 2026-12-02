@@ -23,8 +23,7 @@ pub struct Space {
 /// Spaces safe to close: orphan home Spaces (plain Spaces still carrying the
 /// project's home label that no open thread and no coordinator uses) and the
 /// project's thread Space once nothing is left in it. None of them may hold an
-/// agent, and every pane must be an idle shell. A focused Space or pane is kept
-/// unless `include_focused`.
+/// agent, and every pane must be an idle shell.
 ///
 /// A Space is "in use" when a live thread's **pane** is in it, and a pane says
 /// that two ways: a record names it (`pane_id`, `tab_id`), or the pane names
@@ -37,15 +36,15 @@ pub struct Space {
 ///
 /// Takes no lock: [`close_empty`] takes it around this call and the close, and
 /// `hp sweep` reads without one.
-pub fn empty(ctx: &Ctx, project: &Project, herdr: &Core, include_focused: bool) -> Vec<Space> {
+pub fn empty(ctx: &Ctx, project: &Project, herdr: &Core) -> Vec<Space> {
     let mut threads = ThreadCache::new();
-    empty_with(ctx, project, herdr, include_focused, &mut threads)
+    empty_with(ctx, project, herdr, &mut threads)
 }
 
 /// [`empty`] reusing a per-round [`ThreadCache`] so a ticker round does not
 /// re-scan and re-parse every project's thread records for every project whose
 /// `twins` check is true.
-pub fn empty_with(ctx: &Ctx, project: &Project, herdr: &Core, include_focused: bool, threads: &mut ThreadCache) -> Vec<Space> {
+pub fn empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mut ThreadCache) -> Vec<Space> {
     // A twin, or a thread Space, can only exist where a thread was placed
     // outside the home: without one, the cheap early return spares every
     // project's tick three lists it cannot need.
@@ -118,7 +117,6 @@ pub fn empty_with(ctx: &Ctx, project: &Project, herdr: &Core, include_focused: b
                 || own.iter().any(|p| live_thread_pane(p))
                 || own.iter().any(|p| coordinator_pane(project, lanes.as_ref(), p))
                 || agents.iter().any(|a| a.workspace_id == w.workspace_id)
-                || (!include_focused && (w.focused || own.iter().any(|p| p.focused)))
                 || !own.iter().all(|p| herdr.pane_idle_shell(&p.pane_id))
             {
                 continue;
@@ -138,7 +136,6 @@ pub fn empty_with(ctx: &Ctx, project: &Project, herdr: &Core, include_focused: b
             && own_panes.len() == space.pane_count
             && !own_panes.iter().any(|p| live_thread_pane(p))
             && !agents.iter().any(|a| a.workspace_id == id)
-            && (include_focused || (!space.focused && !own_panes.iter().any(|p| p.focused)))
             && own_panes.iter().all(|p| herdr.pane_idle_shell(&p.pane_id))
         {
             found.push(Space { id: id.clone(), label: space.label.clone() });
@@ -190,7 +187,7 @@ pub struct CloseOutcome {
 }
 
 /// Closes `project`'s empty Spaces, one inbox item each. A Space kept because
-/// something is busy or focused is retried on a later tick, silently.
+/// something is busy is retried on a later tick, silently.
 ///
 /// The listings, the judgement and the closes are one step, under the project
 /// lock: a `thread start` holds the same lock from its Space lookup to the
@@ -214,7 +211,7 @@ pub fn close_empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mu
                 return CloseOutcome { closed: 0, errors };
             }
         };
-        for space in empty_with(ctx, project, herdr, false, threads) {
+        for space in empty_with(ctx, project, herdr, threads) {
             match close(herdr, &space) {
                 Ok(()) => {
                     forget(project, &space.id);
@@ -239,9 +236,9 @@ pub fn close_empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mu
 /// confirmation, so its listing can be minutes old by the time one is removed;
 /// this is the same judgement the tick makes, made again at the close. Says
 /// whether it closed it. No inbox item: `sweep` prints its own line.
-pub fn close_one(ctx: &Ctx, project: &Project, herdr: &Core, id: &str, include_focused: bool) -> anyhow::Result<bool> {
+pub fn close_one(ctx: &Ctx, project: &Project, herdr: &Core, id: &str) -> anyhow::Result<bool> {
     let _lock = project.lock()?;
-    let Some(space) = empty(ctx, project, herdr, include_focused).into_iter().find(|space| space.id == id) else {
+    let Some(space) = empty(ctx, project, herdr).into_iter().find(|space| space.id == id) else {
         return Ok(false);
     };
     close(herdr, &space).map_err(|error| anyhow::anyhow!("{error}"))?;
