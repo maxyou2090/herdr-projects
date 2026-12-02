@@ -1863,17 +1863,107 @@ fn prompt_lane(ctx: &Ctx, project: &Project, record: &Coordinator, agents: &[Age
     }
 }
 
-pub fn context(ctx: &Ctx, slug: &str, peek: bool) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextSection {
+    Inbox,
+    Threads,
+    Tasks,
+    Memory,
+    Routines,
+}
+
+impl ContextSection {
+    pub fn parse_list(values: &[String]) -> Result<Vec<ContextSection>> {
+        let mut out = Vec::new();
+        for raw in values {
+            for part in raw.split(',') {
+                let name = part.trim().to_ascii_lowercase();
+                if name.is_empty() {
+                    continue;
+                }
+                let section = match name.as_str() {
+                    "inbox" => ContextSection::Inbox,
+                    "threads" => ContextSection::Threads,
+                    "tasks" => ContextSection::Tasks,
+                    "memory" => ContextSection::Memory,
+                    "routines" => ContextSection::Routines,
+                    other => bail!("unknown section `{other}`; expected one of: inbox, threads, tasks, memory, routines"),
+                };
+                if !out.contains(&section) {
+                    out.push(section);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ContextOptions {
+    pub peek: bool,
+    pub full: bool,
+    /// Empty means all sections.
+    pub sections: Vec<ContextSection>,
+}
+
+impl ContextOptions {
+    fn includes(&self, section: ContextSection) -> bool {
+        self.sections.is_empty() || self.sections.contains(&section)
+    }
+}
+
+struct DigestOutput {
+    text: String,
+    shown_inbox: Vec<String>,
+    scope: Option<crate::lanes::Scope>,
+    memory_hash: Option<(String, String)>,
+}
+
+const MEMORY_HASH_FILE: &str = "context-memory-hash.json";
+
+fn memory_hash_key(this_pane: &str, lane: &str) -> String {
+    match (!lane.is_empty(), !this_pane.is_empty()) {
+        (true, true) => format!("{lane}:{this_pane}"),
+        (false, true) => format!("pane:{this_pane}"),
+        (true, false) => format!("lane:{lane}"),
+        (false, false) => "default".to_string(),
+    }
+}
+
+fn saved_memory_hash(project: &Project, key: &str) -> Option<String> {
+    let map: BTreeMap<String, String> = project::read_json(&project.state_dir().join(MEMORY_HASH_FILE))?;
+    map.get(key).cloned()
+}
+
+fn record_memory_hash(project: &Project, key: &str, hash: &str) -> Result<()> {
+    let _lock = project.lock()?;
+    let path = project.state_dir().join(MEMORY_HASH_FILE);
+    let mut map: BTreeMap<String, String> = project::read_json(&path).unwrap_or_default();
+    if map.get(key).map(String::as_str) == Some(hash) {
+        return Ok(());
+    }
+    map.insert(key.to_string(), hash.to_string());
+    project::write_json(&path, &map)
+}
+
+pub fn context(ctx: &Ctx, slug: &str, options: &ContextOptions) -> Result<()> {
     let project = Project::load(&ctx.root, slug)?;
     let prefix = current_prefix(&ctx.root)?;
-    let (text, shown, scope) = digest_for(ctx, &project, &prefix)?;
-    print!("{text}");
-    if !peek {
-        // Seen state is per lane (§4.3): a lane's context must not mark another
-        // lane's items read. A project without a registry writes the old file.
-        match scope {
-            Some(scope) => inbox::mark_seen_in(&project, &scope.lane, &shown)?,
-            None => inbox::mark_seen(&project, &shown)?,
+    let digest = digest_for_with_options(ctx, &project, &prefix, options)?;
+    print!("{}", digest.text);
+    if !options.peek {
+        if options.includes(ContextSection::Inbox) {
+            // Seen state is per lane (§4.3): a lane's context must not mark another
+            // lane's items read. A project without a registry writes the old file.
+            match digest.scope {
+                Some(scope) => inbox::mark_seen_in(&project, &scope.lane, &digest.shown_inbox)?,
+                None => inbox::mark_seen(&project, &digest.shown_inbox)?,
+            }
+        }
+        if !options.full
+            && let Some((key, hash)) = digest.memory_hash
+        {
+            record_memory_hash(&project, &key, &hash)?;
         }
     }
     Ok(())
@@ -1881,7 +1971,13 @@ pub fn context(ctx: &Ctx, slug: &str, peek: bool) -> Result<()> {
 
 /// The digest, plus the lane scope it was rendered for (if any) so `context`
 /// can mark exactly that lane's items seen.
+#[cfg(test)]
 fn digest_for(ctx: &Ctx, project: &Project, prefix: &str) -> Result<(String, Vec<String>, Option<crate::lanes::Scope>)> {
+    let digest = digest_for_with_options(ctx, project, prefix, &ContextOptions::default())?;
+    Ok((digest.text, digest.shown_inbox, digest.scope))
+}
+
+fn digest_for_with_options(ctx: &Ctx, project: &Project, prefix: &str, options: &ContextOptions) -> Result<DigestOutput> {
     let mut out = String::new();
     let slug = &project.slug;
     let _ = writeln!(out, "Commands: {prefix}");
@@ -1966,63 +2062,90 @@ fn digest_for(ctx: &Ctx, project: &Project, prefix: &str) -> Result<(String, Vec
     // What needs a person comes first: the items, then the threads that wait
     // on one. Background follows, so a long memory index can never push a
     // waiting item out of the top of the digest.
-    let _ = writeln!(out, "\n{}", inbox_heading(project, lane, items.len()));
-    for item in &items {
-        let _ = writeln!(out, "- {} [{}] {}: {}", item.id, item.kind, item.subject, item.summary);
-        if item.kind == "routine" && !item.body.is_empty() {
-            let _ = writeln!(out, "{}", item.body);
+    let shown_inbox = if options.includes(ContextSection::Inbox) {
+        let _ = writeln!(out, "\n{}", inbox_heading(project, lane, items.len()));
+        for item in &items {
+            let _ = writeln!(out, "- {} [{}] {}: {}", item.id, item.kind, item.subject, item.summary);
+            if item.kind == "routine" && !item.body.is_empty() {
+                let _ = writeln!(out, "{}", item.body);
+            }
         }
-    }
-
-    let rows = crate::threads::rows_with_view(project, view.as_ref());
-    let mut open: Vec<_> = rows
-        .iter()
-        .filter(|r| r.group != crate::thread::Group::Resolved)
-        // §8: a lane's digest lists only its own threads. Without a registry
-        // `scope` is None and nothing is filtered — the old digest byte for
-        // byte.
-        .filter(|r| scope.as_ref().is_none_or(|scope| scope.admits(&r.thread.lane)))
-        .collect();
-    // The rows a person must act on first, then the ones still working: the
-    // display order the sidebar and the overview already use (`Group::rank`),
-    // stable inside a group so one group's record order never changes.
-    open.sort_by_key(|row| row.group.rank());
-    let _ = writeln!(out, "\n## Open threads ({})", open.len());
-    for row in open {
-        let t = &row.thread;
-        let place = if t.repo.is_empty() { "no repo".to_string() } else { t.repo.clone() };
-        let _ = writeln!(out, "- {} [{}] ({}) {} — {} — {}", t.id, row.group.label(), row.note, t.title, place, if t.profile.is_empty() { &t.agent } else { &t.profile });
-        for line in crate::thread::all_next(project, &t.id) {
-            let _ = writeln!(out, "  next: {line}");
-        }
-    }
-
-    let _ = writeln!(out, "\n## Tasks (TASKS.md)");
-    let task_text = crate::tasks::read(&project.dir());
-    let tasks = match &scope {
-        // §8: shared lists plus only this lane's lists. A project without a
-        // registry has `scope == None` and keeps the old whole-file digest.
-        Some(scope) => crate::tasks::compact_for(&task_text, &identity_view.registry, &scope.lane),
-        None => crate::tasks::compact(&task_text),
+        items.into_iter().map(|i| i.id).collect()
+    } else {
+        Vec::new()
     };
-    let _ = writeln!(out, "{}", if tasks.trim().is_empty() { "(none)" } else { tasks.trim() });
 
-    let _ = writeln!(out, "\n## Memory index (MEMORY.md)");
-    let memory = std::fs::read_to_string(project.dir().join("MEMORY.md")).unwrap_or_default();
-    let _ = writeln!(out, "{}", memory.trim());
+    if options.includes(ContextSection::Threads) {
+        let rows = crate::threads::rows_with_view(project, view.as_ref());
+        let mut open: Vec<_> = rows
+            .iter()
+            .filter(|r| r.group != crate::thread::Group::Resolved)
+            // §8: a lane's digest lists only its own threads. Without a registry
+            // `scope` is None and nothing is filtered — the old digest byte for
+            // byte.
+            .filter(|r| scope.as_ref().is_none_or(|scope| scope.admits(&r.thread.lane)))
+            .collect();
+        // The rows a person must act on first, then the ones still working: the
+        // display order the sidebar and the overview already use (`Group::rank`),
+        // stable inside a group so one group's record order never changes.
+        open.sort_by_key(|row| row.group.rank());
+        let _ = writeln!(out, "\n## Open threads ({})", open.len());
+        for row in open {
+            let t = &row.thread;
+            let place = if t.repo.is_empty() { "no repo".to_string() } else { t.repo.clone() };
+            let _ = writeln!(out, "- {} [{}] ({}) {} — {} — {}", t.id, row.group.label(), row.note, t.title, place, if t.profile.is_empty() { &t.agent } else { &t.profile });
+            for line in crate::thread::all_next(project, &t.id) {
+                let _ = writeln!(out, "  next: {line}");
+            }
+        }
+    }
 
-    let (routines, broken) = crate::routine::load_all(project);
-    let _ = writeln!(out, "\n## Routines ({})", routines.len());
-    for r in &routines {
-        // A routine never runs a command any more; a leftover line is said so.
-        let kind = if r.command.is_empty() { "prompt only" } else { "prompt only; its `command` is ignored (command routines were removed)" };
-        let _ = writeln!(out, "- {} ({}, {}) {kind}", r.name, r.schedule_text, if r.enabled { "enabled" } else { "disabled" });
+    if options.includes(ContextSection::Tasks) {
+        let _ = writeln!(out, "\n## Tasks (TASKS.md)");
+        let task_text = crate::tasks::read(&project.dir());
+        let tasks = match (&scope, options.full) {
+            // §8: shared lists plus only this lane's lists. A project without a
+            // registry has `scope == None` and keeps the old whole-file digest.
+            (Some(scope), false) => crate::tasks::compact_for(&task_text, &identity_view.registry, &scope.lane),
+            (Some(scope), true) => crate::tasks::compact_all_for(&task_text, &identity_view.registry, &scope.lane),
+            (None, false) => crate::tasks::compact(&task_text),
+            (None, true) => crate::tasks::compact_all(&task_text),
+        };
+        let _ = writeln!(out, "{}", if tasks.trim().is_empty() { "(none)" } else { tasks.trim() });
     }
-    for b in &broken {
-        let _ = writeln!(out, "- config-error: {}: {}", b.file, b.error);
+
+    let memory_hash = if options.includes(ContextSection::Memory) {
+        let _ = writeln!(out, "\n## Memory index (MEMORY.md)");
+        let memory = std::fs::read_to_string(project.dir().join("MEMORY.md")).unwrap_or_default();
+        let hash = crate::thread::sha256_hex(memory.as_bytes());
+        let key = memory_hash_key(&identity_view.this_pane, lane);
+        let unchanged = !options.full && saved_memory_hash(project, &key).as_deref() == Some(hash.as_str());
+        if unchanged {
+            let line_count = memory.lines().count();
+            let kb = memory.len() as f64 / 1024.0;
+            let _ = writeln!(out, "Memory index: unchanged — {line_count} lines, {kb:.1} KB (hp context --full to print)");
+        } else {
+            let _ = writeln!(out, "{}", memory.trim());
+        }
+        Some((key, hash))
+    } else {
+        None
+    };
+
+    if options.includes(ContextSection::Routines) {
+        let (routines, broken) = crate::routine::load_all(project);
+        let _ = writeln!(out, "\n## Routines ({})", routines.len());
+        for r in &routines {
+            // A routine never runs a command any more; a leftover line is said so.
+            let kind = if r.command.is_empty() { "prompt only" } else { "prompt only; its `command` is ignored (command routines were removed)" };
+            let _ = writeln!(out, "- {} ({}, {}) {kind}", r.name, r.schedule_text, if r.enabled { "enabled" } else { "disabled" });
+        }
+        for b in &broken {
+            let _ = writeln!(out, "- config-error: {}: {}", b.file, b.error);
+        }
     }
-    let shown = items.into_iter().map(|i| i.id).collect();
-    Ok((out, shown, scope))
+
+    Ok(DigestOutput { text: out, shown_inbox, scope, memory_hash })
 }
 
 /// The `This pane:` line: `working 12m41s on this turn · longest turn today
@@ -2115,6 +2238,93 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         let folder = lines.iter().position(|l| l.starts_with("Folder: ")).unwrap_or_else(|| panic!("{text}"));
         assert_eq!(lines[folder + 1], format!("Skill: {} — if the skill you read does not start with this version, re-read it with `hp skill` before acting", crate::VERSION), "{text}");
+    }
+
+    #[test]
+    fn context_sections_full_peek_and_memory_hash_dedup() {
+        let (root, project) = project();
+        let core = crate::fake_hc::FakeCore::new();
+        let ctx = open_ctx(root.path(), &project.root, &core);
+
+        std::fs::write(
+            project.dir().join("TASKS.md"),
+            "# Tasks\n\n## Done\n- [x] Old done task\n\n## Active\n- [ ] Open task\n- [x] Done in active\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.dir().join("MEMORY.md"),
+            "# Memory\n\n- [Fact](memory/fact.md): important detail\n",
+        )
+        .unwrap();
+
+        // --section filters output to only the requested sections.
+        let only_tasks = digest_for_with_options(
+            &ctx,
+            &project,
+            "/bin/hp --root /r",
+            &ContextOptions { peek: true, full: false, sections: vec![ContextSection::Tasks] },
+        )
+        .unwrap();
+        assert!(only_tasks.text.contains("## Tasks (TASKS.md)"), "{}", only_tasks.text);
+        assert!(only_tasks.text.contains("## Done (all done, 1)"), "{}", only_tasks.text);
+        assert!(only_tasks.text.contains("- [ ] Open task"), "{}", only_tasks.text);
+        assert!(only_tasks.text.contains("_1 done hidden_"), "{}", only_tasks.text);
+        assert!(!only_tasks.text.contains("Old done task"), "{}", only_tasks.text);
+        assert!(!only_tasks.text.contains("## Inbox"), "{}", only_tasks.text);
+        assert!(!only_tasks.text.contains("## Open threads"), "{}", only_tasks.text);
+        assert!(!only_tasks.text.contains("## Memory index"), "{}", only_tasks.text);
+        assert!(!only_tasks.text.contains("## Routines"), "{}", only_tasks.text);
+        assert!(only_tasks.memory_hash.is_none());
+
+        // --peek does not record memory hash.
+        context(&ctx, &project.slug, &ContextOptions { peek: true, full: false, sections: vec![] }).unwrap();
+        assert!(!project.state_dir().join(MEMORY_HASH_FILE).exists(), "--peek must not write memory hash");
+
+        // --full shows done tasks and full memory, and does not write memory hash.
+        let full_digest = digest_for_with_options(
+            &ctx,
+            &project,
+            "/bin/hp --root /r",
+            &ContextOptions { peek: false, full: true, sections: vec![] },
+        )
+        .unwrap();
+        assert!(full_digest.text.contains("- [x] Old done task"), "{}", full_digest.text);
+        assert!(full_digest.text.contains("important detail"), "{}", full_digest.text);
+        context(&ctx, &project.slug, &ContextOptions { peek: false, full: true, sections: vec![] }).unwrap();
+        assert!(!project.state_dir().join(MEMORY_HASH_FILE).exists(), "--full must not write memory hash");
+
+        // First normal context prints full memory and records its hash.
+        let first = digest_for_with_options(&ctx, &project, "/bin/hp --root /r", &ContextOptions::default()).unwrap();
+        assert!(first.text.contains("important detail"), "{}", first.text);
+        context(&ctx, &project.slug, &ContextOptions::default()).unwrap();
+        assert!(project.state_dir().join(MEMORY_HASH_FILE).is_file());
+
+        // Second digest sees unchanged memory hash and prints the one-line summary.
+        let second = digest_for_with_options(&ctx, &project, "/bin/hp --root /r", &ContextOptions::default()).unwrap();
+        assert!(second.text.contains("Memory index: unchanged — 3 lines,"), "{}", second.text);
+        assert!(second.text.contains("(hp context --full to print)"), "{}", second.text);
+        assert!(!second.text.contains("important detail"), "{}", second.text);
+
+        // --full still prints full memory even when hash matches.
+        let forced = digest_for_with_options(
+            &ctx,
+            &project,
+            "/bin/hp --root /r",
+            &ContextOptions { peek: false, full: true, sections: vec![] },
+        )
+        .unwrap();
+        assert!(forced.text.contains("important detail"), "{}", forced.text);
+        assert!(!forced.text.contains("Memory index: unchanged"), "{}", forced.text);
+
+        // Updating MEMORY.md invalidates the hash and prints full memory again.
+        std::fs::write(
+            project.dir().join("MEMORY.md"),
+            "# Memory\n\n- [Fact](memory/fact.md): updated detail\n",
+        )
+        .unwrap();
+        let updated = digest_for_with_options(&ctx, &project, "/bin/hp --root /r", &ContextOptions::default()).unwrap();
+        assert!(updated.text.contains("updated detail"), "{}", updated.text);
+        assert!(!updated.text.contains("Memory index: unchanged"), "{}", updated.text);
     }
 
     /// The coordinator's own turn, measured by the ticker and printed straight

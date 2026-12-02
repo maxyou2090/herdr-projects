@@ -108,6 +108,10 @@ fn is_task_line(line: &str) -> bool {
     line.trim_start().starts_with("- [") && line.trim_start().get(3..5).is_some_and(|s| s.ends_with(']'))
 }
 
+fn is_done_task_line(line: &str) -> bool {
+    is_task_line(line) && matches!(line.trim_start().as_bytes().get(3), Some(b'x' | b'X'))
+}
+
 fn indent(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
@@ -259,9 +263,120 @@ pub fn read(project_dir: &Path) -> String {
     std::fs::read_to_string(project_dir.join("TASKS.md")).unwrap_or_default()
 }
 
-/// TASKS.md for `hp context`: every description folded into one line, so a
-/// long body costs a few tokens; the coordinator reads the file for the rest.
+fn compact_note(task_line: &str, description: &[String]) -> Option<String> {
+    let filled: Vec<&String> = description.iter().filter(|l| !l.trim().is_empty()).collect();
+    let first = filled.first()?;
+    let mut preview: String = first.trim().chars().take(60).collect();
+    if first.trim().chars().count() > 60 {
+        preview.push('…');
+    }
+    let more = if filled.len() > 1 { format!(" (+{} more lines in TASKS.md)", filled.len() - 1) } else { String::new() };
+    Some(format!("{}  notes: {preview}{more}", " ".repeat(indent(task_line))))
+}
+
+/// TASKS.md for `hp context`: skips `[x]` completed tasks (collapsing all-done
+/// `## ` sections to a single `## <Heading> (all done, N)` line, and appending
+/// `_N done hidden_` to mixed sections) and folds each remaining task's
+/// description into one line.
 pub fn compact(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    // Preamble before the first `## ` heading.
+    let first_heading = lines.iter().position(|l| l.starts_with("## ")).unwrap_or(lines.len());
+    if first_heading > 0 {
+        let preamble = &lines[..first_heading];
+        let mut pre_out = Vec::new();
+        let mut done_tasks = 0usize;
+        let mut j = 0;
+        while j < preamble.len() {
+            if is_done_task_line(preamble[j]) {
+                done_tasks += 1;
+                j = body(preamble, j).1;
+                continue;
+            }
+            pre_out.push(preamble[j].to_string());
+            if is_task_line(preamble[j]) {
+                let (description, next) = body(preamble, j);
+                if let Some(note) = compact_note(preamble[j], &description) {
+                    pre_out.push(note);
+                }
+                j = next;
+            } else {
+                j += 1;
+            }
+        }
+        if done_tasks > 0 {
+            let had_trailing_blank = pre_out.last().is_some_and(|l| l.trim().is_empty());
+            while pre_out.last().is_some_and(|l| l.trim().is_empty()) {
+                pre_out.pop();
+            }
+            pre_out.push(format!("_{done_tasks} done hidden_"));
+            if had_trailing_blank && first_heading < lines.len() {
+                pre_out.push(String::new());
+            }
+        }
+        out.extend(pre_out);
+        i = first_heading;
+    }
+
+    // Each `## ` section.
+    while i < lines.len() {
+        let heading_line = lines[i];
+        let mut end = i + 1;
+        while end < lines.len() && !lines[end].starts_with("## ") {
+            end += 1;
+        }
+        let chunk = &lines[i + 1..end];
+        let mut body_out = Vec::new();
+        let mut open_tasks = 0usize;
+        let mut done_tasks = 0usize;
+        let mut j = 0;
+        while j < chunk.len() {
+            if is_done_task_line(chunk[j]) {
+                done_tasks += 1;
+                j = body(chunk, j).1;
+                continue;
+            }
+            body_out.push(chunk[j].to_string());
+            if is_task_line(chunk[j]) {
+                open_tasks += 1;
+                let (description, next) = body(chunk, j);
+                if let Some(note) = compact_note(chunk[j], &description) {
+                    body_out.push(note);
+                }
+                j = next;
+            } else {
+                j += 1;
+            }
+        }
+        if done_tasks > 0 && open_tasks == 0 {
+            let heading = heading_line.strip_prefix("## ").unwrap_or(heading_line).trim();
+            out.push(format!("## {heading} (all done, {done_tasks})"));
+        } else if done_tasks > 0 {
+            let had_trailing_blank = body_out.last().is_some_and(|l| l.trim().is_empty());
+            while body_out.last().is_some_and(|l| l.trim().is_empty()) {
+                body_out.pop();
+            }
+            out.push(heading_line.to_string());
+            out.extend(body_out);
+            out.push(format!("_{done_tasks} done hidden_"));
+            if had_trailing_blank && end < lines.len() {
+                out.push(String::new());
+            }
+        } else {
+            out.push(heading_line.to_string());
+            out.extend(body_out);
+        }
+        i = end;
+    }
+    out.join("\n")
+}
+
+/// Full TASKS.md view for `hp context --full`: keeps `[x]` completed tasks and
+/// all sections, folding each task's description into one line.
+pub fn compact_all(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -272,14 +387,8 @@ pub fn compact(text: &str) -> String {
             continue;
         }
         let (description, next) = body(&lines, i);
-        let filled: Vec<&String> = description.iter().filter(|l| !l.trim().is_empty()).collect();
-        if let Some(first) = filled.first() {
-            let mut preview: String = first.trim().chars().take(60).collect();
-            if first.trim().chars().count() > 60 {
-                preview.push('…');
-            }
-            let more = if filled.len() > 1 { format!(" (+{} more lines in TASKS.md)", filled.len() - 1) } else { String::new() };
-            out.push(format!("{}  notes: {preview}{more}", " ".repeat(indent(lines[i]))));
+        if let Some(note) = compact_note(lines[i], &description) {
+            out.push(note);
         }
         i = next;
     }
@@ -294,6 +403,11 @@ pub fn compact(text: &str) -> String {
 /// registry keeps `compact` byte for byte.
 pub fn compact_for(text: &str, registry: &Registry, lane: &str) -> String {
     compact(&filter_sections(text, registry, lane))
+}
+
+/// `compact_all` for one lane's `hp context --full`.
+pub fn compact_all_for(text: &str, registry: &Registry, lane: &str) -> String {
+    compact_all(&filter_sections(text, registry, lane))
 }
 
 fn filter_sections(text: &str, registry: &Registry, lane: &str) -> String {
@@ -1720,6 +1834,49 @@ mod tests {
         assert_eq!(compact("## B\n- [ ] One\n"), "## B\n- [ ] One");
         let long = compact(&format!("- [ ] T\n  {}\n", "x".repeat(80)));
         assert!(long.ends_with(&format!("notes: {}…", "x".repeat(60))), "{long}");
+    }
+
+    #[test]
+    fn compact_skips_done_tasks_and_collapses_all_done_sections() {
+        let md = "\
+# Tasks
+
+## Done Only
+- [x] Finished one
+  indented note for finished one
+- [X] Finished two
+
+## Mixed
+- [x] Already shipped
+  shipped note
+- [ ] Still open
+  open note
+- [x] Another done
+
+## Empty Skeleton
+
+## Open Only
+- [ ] Active task
+";
+        let slim = compact(md);
+        assert!(slim.contains("## Done Only (all done, 2)"), "{slim}");
+        assert!(!slim.contains("Finished one"), "{slim}");
+        assert!(!slim.contains("indented note for finished one"), "{slim}");
+        assert!(!slim.contains("Finished two"), "{slim}");
+        assert!(slim.contains("## Mixed\n- [ ] Still open\n  notes: open note\n_2 done hidden_"), "{slim}");
+        assert!(!slim.contains("Already shipped"), "{slim}");
+        assert!(!slim.contains("shipped note"), "{slim}");
+        assert!(slim.contains("## Empty Skeleton"), "{slim}");
+        assert!(!slim.contains("## Empty Skeleton (all done"), "{slim}");
+        assert!(slim.contains("## Open Only\n- [ ] Active task"), "{slim}");
+
+        // `compact_all` keeps every completed task and section intact.
+        let full = compact_all(md);
+        assert!(full.contains("- [x] Finished one"), "{full}");
+        assert!(full.contains("notes: indented note for finished one"), "{full}");
+        assert!(full.contains("- [x] Already shipped"), "{full}");
+        assert!(!full.contains("all done"), "{full}");
+        assert!(!full.contains("done hidden"), "{full}");
     }
 
     #[test]

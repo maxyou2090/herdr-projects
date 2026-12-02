@@ -88,6 +88,49 @@ fn lane_notes(project: &project::Project, agents: &[crate::core::Agent]) -> Vec<
     notes
 }
 
+const TASKS_COMPACT_WARN_BYTES: usize = 20 * 1024;
+const MEMORY_WARN_BYTES: usize = 16 * 1024;
+const MEMORY_FAIL_BYTES: usize = 45 * 1024;
+
+fn tasks_size_line(project: &project::Project) -> Option<(Option<bool>, String)> {
+    let text = crate::tasks::read(&project.dir());
+    let compact_bytes = crate::tasks::compact(&text).len();
+    if compact_bytes > TASKS_COMPACT_WARN_BYTES {
+        Some((
+            None,
+            format!(
+                "TASKS.md compact digest is {:.1} KB (over 20 KB); consider archiving completed or stale tasks",
+                compact_bytes as f64 / 1024.0
+            ),
+        ))
+    } else {
+        None
+    }
+}
+
+fn memory_size_line(project: &project::Project) -> Option<(Option<bool>, String)> {
+    let bytes = std::fs::metadata(project.dir().join("MEMORY.md")).map(|m| m.len() as usize).unwrap_or(0);
+    if bytes > MEMORY_FAIL_BYTES {
+        Some((
+            Some(false),
+            format!(
+                "MEMORY.md is {:.1} KB (over 45 KB limit); trim or archive entries so thread briefs can inline memory/*.md",
+                bytes as f64 / 1024.0
+            ),
+        ))
+    } else if bytes > MEMORY_WARN_BYTES {
+        Some((
+            None,
+            format!(
+                "MEMORY.md is {:.1} KB (over 16 KB); consider trimming summaries to keep context lean",
+                bytes as f64 / 1024.0
+            ),
+        ))
+    } else {
+        None
+    }
+}
+
 /// `tasks <slug>`: the blank lines that `hp task add`, `move` and `delete`
 /// leave behind, since they only ever move whole task blocks. Read only and a
 /// hint, never a failure: the file still parses, and only `hp task tidy` may
@@ -427,6 +470,12 @@ fn report(
         }
         let (mark, detail) = tasks_line(&project);
         check(&mut out, mark, &format!("tasks {slug}"), detail);
+        if let Some((mark, detail)) = tasks_size_line(&project) {
+            check(&mut out, mark, &format!("tasks size {slug}"), detail);
+        }
+        if let Some((mark, detail)) = memory_size_line(&project) {
+            check(&mut out, mark, &format!("memory {slug}"), detail);
+        }
         // The routine journal is append-only and never rotated: a hint, never a
         // failure, once it is long enough that a person may want to clean it.
         if let Some(lines) = crate::routine::journal_lines(&project).filter(|lines| *lines > 2000) {
@@ -1342,5 +1391,58 @@ mod tests {
             })
             .unwrap();
         assert!(stale_sessions_line(&project, &config, None, false).is_none());
+    }
+
+    #[test]
+    fn doctor_warns_on_large_tasks_and_memory_files() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let cfg = home.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let project = project::create(&root, "demo", vec![]).unwrap();
+
+        // Small files produce no size warnings.
+        assert!(tasks_size_line(&project).is_none());
+        assert!(memory_size_line(&project).is_none());
+
+        // Raw TASKS.md > 20 KB but all [x] done compacts well under 20 KB -> no warning.
+        let mut all_done = String::from("# Tasks\n\n## Archive\n");
+        for i in 0..400 {
+            all_done.push_str(&format!("- [x] Completed task {i:04} with a reasonably long description line\n"));
+        }
+        assert!(all_done.len() > TASKS_COMPACT_WARN_BYTES);
+        std::fs::write(project.dir().join("TASKS.md"), &all_done).unwrap();
+        assert!(tasks_size_line(&project).is_none(), "collapsed done tasks must not trigger size warn");
+
+        // Open tasks > 20 KB after compact -> [warn].
+        let mut big_open = String::from("# Tasks\n\n## Backlog\n");
+        for i in 0..400 {
+            big_open.push_str(&format!("- [ ] Open task {i:04} with a reasonably long description line here\n"));
+        }
+        std::fs::write(project.dir().join("TASKS.md"), &big_open).unwrap();
+        let (mark, detail) = tasks_size_line(&project).expect("large compact TASKS.md must warn");
+        assert_eq!(mark, None);
+        assert!(detail.contains("over 20 KB"), "{detail}");
+
+        // MEMORY.md > 16 KB -> [warn] (not FAIL).
+        std::fs::write(project.dir().join("MEMORY.md"), "m".repeat(MEMORY_WARN_BYTES + 100)).unwrap();
+        let (mark, detail) = memory_size_line(&project).expect("MEMORY.md > 16 KB must warn");
+        assert_eq!(mark, None);
+        assert!(detail.contains("over 16 KB"), "{detail}");
+
+        // MEMORY.md > 45 KB -> [FAIL].
+        std::fs::write(project.dir().join("MEMORY.md"), "m".repeat(MEMORY_FAIL_BYTES + 100)).unwrap();
+        let (mark, detail) = memory_size_line(&project).expect("MEMORY.md > 45 KB must fail");
+        assert_eq!(mark, Some(false));
+        assert!(detail.contains("over 45 KB"), "{detail}");
+
+        // Verify report() surfaces both lines and marks healthy=false on >45 KB MEMORY.md.
+        let env = Env::for_test(home.path(), &[]);
+        let runner = FakeRunner::new();
+        let session = SessionFlags { session: None };
+        let (text, healthy) = report(&env, &root, &cfg, &session, &runner, false);
+        assert!(text.contains("[warn] tasks size demo:"), "{text}");
+        assert!(text.contains("[FAIL] memory demo:"), "{text}");
+        assert!(!healthy);
     }
 }

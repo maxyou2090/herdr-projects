@@ -237,12 +237,19 @@ fn task_commands_write_tasks_md_and_work_without_a_lane_registry() {
     let tasks = std::fs::read_to_string(root.join("demo/TASKS.md")).unwrap();
     assert!(tasks.contains("## Later\n- [x] Write docs (me)\n  A note\n"), "{tasks}");
 
-    // No registry was created, and `context` prints the whole shared file.
+    // No registry was created: default `context` collapses the all-done section,
+    // while `--full` prints the completed task and its notes.
     assert!(!root.join("demo/.state/lanes.json").exists());
     let out = hp(home.path(), &["--root", root_arg, "context", "demo", "--peek"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let context = String::from_utf8(out.stdout).unwrap();
-    assert!(context.contains("## Later\n- [x] Write docs (me)\n  notes: A note"), "{context}");
+    assert!(context.contains("## Later (all done, 1)"), "{context}");
+    assert!(!context.contains("Write docs"), "{context}");
+
+    let out = hp(home.path(), &["--root", root_arg, "context", "demo", "--peek", "--full"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let full_context = String::from_utf8(out.stdout).unwrap();
+    assert!(full_context.contains("## Later\n- [x] Write docs (me)\n  notes: A note"), "{full_context}");
 }
 
 /// A `PROJECT.md` written by an older `hp` still carries `goal = "..."`.

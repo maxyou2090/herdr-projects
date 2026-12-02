@@ -19,6 +19,11 @@ pub const NOT_READY_SECS: i64 = 60;
 /// the reader (`read`, in pi) cuts at 51_200 bytes: 30_000 bytes of memory plus
 /// the other sections keeps every brief under that, so one read gets it all.
 pub const MEMORY_CAP_BYTES: usize = 30_000;
+/// Maximum byte budget for the `MEMORY.md` index inlined into a thread brief,
+/// leaving at least 20 KB+ of `MEMORY_CAP_BYTES` for `memory/*.md` bodies.
+pub const MEMORY_INDEX_CAP_BYTES: usize = 8_000;
+/// Maximum byte length for a single `MEMORY.md` index line inlined into a brief.
+const MEMORY_INDEX_LINE_CAP_BYTES: usize = 200;
 pub const LIBRARY_CAP_KB: u64 = 50 * 1024;
 pub const MAX_LAUNCH_ATTEMPTS: u32 = 3;
 
@@ -429,6 +434,8 @@ pub struct BriefInput<'a> {
     pub uploads_path: &'a str,
     pub instructions: &'a str,
     pub memory_index: &'a str,
+    /// Path to `MEMORY.md` (shown when the index is truncated).
+    pub memory_md_path: &'a str,
     /// (file name, contents), in the order they should be inlined.
     pub memory_files: &'a [(String, String)],
     pub task: &'a str,
@@ -474,16 +481,102 @@ fn size_note(bytes: usize) -> String {
     format!("\n> 本文件 {bytes} 字节；`read` 上限 51200 字节 / 2000 行，被截断时用 offset 继续读\n")
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn first_sentence(summary: &str) -> &str {
+    let mut best: Option<usize> = None;
+    for (pat, include_pat) in [("。", true), ("；", false), (". ", true), ("; ", false)] {
+        if let Some(pos) = summary.find(pat) {
+            let end = if include_pat { pos + pat.trim_end().len() } else { pos };
+            if end > 0 && best.is_none_or(|b| end < b) {
+                best = Some(end);
+            }
+        }
+    }
+    best.map(|end| summary[..end].trim_end()).unwrap_or_else(|| summary.trim_end())
+}
+
+fn trim_memory_index_line(line: &str, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line.to_string();
+    }
+    let ellipsis = "…";
+    let cap_with_ellipsis = max_bytes.saturating_sub(ellipsis.len());
+    if let Some(colon_pos) = line.find("): ") {
+        let prefix = &line[..colon_pos + 3];
+        let summary = &line[colon_pos + 3..];
+        if prefix.len() < cap_with_ellipsis {
+            let sentence = first_sentence(summary);
+            let candidate = format!("{prefix}{sentence}");
+            if candidate.len() <= max_bytes {
+                return candidate;
+            }
+            let avail = cap_with_ellipsis - prefix.len();
+            let cut = truncate_utf8(sentence, avail).trim_end();
+            return format!("{prefix}{cut}{ellipsis}");
+        }
+    }
+    let cut = truncate_utf8(line, cap_with_ellipsis).trim_end();
+    format!("{cut}{ellipsis}")
+}
+
+fn trim_memory_index(index: &str, memory_md_path: &str) -> String {
+    let trimmed = index.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let path = if memory_md_path.is_empty() { "MEMORY.md" } else { memory_md_path };
+    let lines: Vec<String> = trimmed
+        .lines()
+        .map(|line| trim_memory_index_line(line, MEMORY_INDEX_LINE_CAP_BYTES))
+        .collect();
+    let total_lines = lines.len();
+    let mut out = String::new();
+    let mut kept = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let extra = if out.is_empty() { line.len() } else { 1 + line.len() };
+        let remaining_after = total_lines - (idx + 1);
+        let reserve = if remaining_after > 0 {
+            format!("\n\n... ({remaining_after} more line(s) omitted; read `{path}` for the full index)").len()
+        } else {
+            0
+        };
+        if !out.is_empty() && out.len() + extra + reserve > MEMORY_INDEX_CAP_BYTES {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+        kept += 1;
+    }
+    if kept < total_lines {
+        let omitted = total_lines - kept;
+        out.push_str(&format!("\n\n... ({omitted} more line(s) omitted; read `{path}` for the full index)"));
+    }
+    out
+}
+
 /// The brief: header, then the task, then the thread skill and the project
-/// instructions, then memory, the progress note and the paths. The task comes
-/// before memory on purpose: memory is unbounded in practice, and anything
-/// pushed past a reader's limit is exactly the part a thread must not miss.
+/// instructions, then memory, the progress note and the pull-request note.
+/// The task comes before memory on purpose: memory is unbounded in practice,
+/// and anything pushed past a reader's limit is exactly the part a thread must
+/// not miss.
 pub fn compose_brief(input: &BriefInput) -> String {
     let header = brief_header(input);
     let mut body = String::from("\n");
     if input.restart {
         body.push_str(
-            "**A previous attempt at this task exists on this branch.** Read its report at the report path below first, look at what is already on the branch, and continue from there.\n\n",
+            "**A previous attempt at this task exists on this branch.** Read its report at the report path above first, look at what is already on the branch, and continue from there.\n\n",
         );
     }
     body.push_str("# Task\n\n");
@@ -493,10 +586,11 @@ pub fn compose_brief(input: &BriefInput) -> String {
     body.push_str("\n\n# Project instructions\n\n");
     body.push_str(input.instructions.trim());
     body.push_str("\n\n# Project memory\n\n");
-    body.push_str(input.memory_index.trim());
+    let trimmed_index = trim_memory_index(input.memory_index, input.memory_md_path);
+    body.push_str(&trimmed_index);
     body.push('\n');
 
-    let mut used = input.memory_index.len();
+    let mut used = trimmed_index.len();
     let mut left_out = Vec::new();
     for (name, text) in input.memory_files {
         let size = text.len();
@@ -526,10 +620,6 @@ pub fn compose_brief(input: &BriefInput) -> String {
     // where a thread cut from another ref belongs. Only a worktree thread (one
     // with a repository) has a base at all.
     body.push_str(&pull_request_note(input));
-    body.push_str(&format!(
-        "\n# Paths\n\n- Report: `{}`\n- Library folder for files meant for the user: `{}`\n- Uploads from the user: `{}`\n",
-        input.report_path, input.library_path, input.uploads_path
-    ));
 
     // The note counts its own digits, so settle it before writing it down.
     let mut bytes = header.len() + body.len();
@@ -569,7 +659,9 @@ pub fn brief_for(project: &Project, thread: &Thread, task: &str, restart: bool) 
     let project_name = project::display_name(&settings.name, &project.slug);
     let uploads = project.dir().join("uploads").to_string_lossy().into_owned();
     let prefix = crate::coordinator::current_prefix(&project.root).unwrap_or_default();
-    let memory_index = std::fs::read_to_string(project.dir().join("MEMORY.md")).unwrap_or_default();
+    let memory_md = project.dir().join("MEMORY.md");
+    let memory_md_path = memory_md.to_string_lossy().into_owned();
+    let memory_index = std::fs::read_to_string(&memory_md).unwrap_or_default();
     let mut names: Vec<String> = std::fs::read_dir(project.dir().join("memory"))
         .map(|entries| {
             entries
@@ -596,6 +688,7 @@ pub fn brief_for(project: &Project, thread: &Thread, task: &str, restart: bool) 
         uploads_path: &uploads,
         instructions: &instructions,
         memory_index: &memory_index,
+        memory_md_path: &memory_md_path,
         memory_files: &memory_files,
         task,
         restart,
@@ -1346,6 +1439,7 @@ mod tests {
             uploads_path: "/root/demo/uploads",
             instructions: "Always run the tests.",
             memory_index: "# Memory\n- a\n- b\n- c",
+            memory_md_path: "/root/demo/MEMORY.md",
             memory_files: &files,
             task: "Do the thing.",
             restart: true,
@@ -1374,10 +1468,14 @@ mod tests {
         assert!(pos("Always run the tests.") < pos("# Memory"));
         assert!(pos("# Memory") < pos("alpha fact"));
         assert!(pos("alpha fact") < pos("# Progress"));
-        // The pull request section sits between the progress note and the paths.
-        assert!(pos("\n# Pull request\n") < pos("# Paths"));
+        // The pull request section sits at the end after the progress note,
+        // and `# Paths` is not duplicated (paths live once in `# Project`).
         assert!(pos("# Progress") < pos("\n# Pull request\n"));
         assert!(pos("alpha fact") < pos("\n# Pull request\n"));
+        assert!(!brief.contains("\n# Paths\n"), "paths must not be duplicated at the bottom: {brief}");
+        assert_eq!(brief.matches("/wt/.herdr-project/demo-t-0001/report.md").count(), 1, "{brief}");
+        assert_eq!(brief.matches("/wt/.herdr-project/demo-t-0001/library").count(), 1, "{brief}");
+        assert_eq!(brief.matches("/root/demo/uploads").count(), 1, "{brief}");
         assert!(pos("# Task") < pos("# Project memory"));
         assert!(brief.contains("gamma fact"));
         assert!(brief.contains("Not inlined because project memory is over 30000 bytes: memory/b.md."));
@@ -1404,6 +1502,7 @@ mod tests {
             uploads_path: "/root/demo/uploads",
             instructions: "",
             memory_index,
+            memory_md_path: "/root/demo/MEMORY.md",
             memory_files,
             task: "Do the thing.",
             restart: false,
@@ -1439,7 +1538,7 @@ mod tests {
         let section = pull_request_section(&brief);
         assert!(section.starts_with("\n# Pull request\n"), "{section}");
         assert!(brief.find("# Progress").unwrap() < brief.find("\n# Pull request\n").unwrap());
-        assert!(brief.find("\n# Pull request\n").unwrap() < brief.find("# Paths").unwrap());
+        assert!(!brief.contains("\n# Paths\n"), "{brief}");
         assert!(section.lines().filter(|line| !line.trim().is_empty()).count() <= 3, "the section is {section:?}");
         assert!(brief.len() < 51_200, "brief is {} bytes", brief.len());
         assert!(brief.contains(&format!("> 本文件 {} 字节；`read` 上限 51200 字节 / 2000 行", brief.len())), "{brief}");
@@ -1448,8 +1547,7 @@ mod tests {
     /// The `# Pull request` section itself, not the skill's mention of it.
     fn pull_request_section(brief: &str) -> &str {
         let start = brief.find("\n# Pull request\n").expect("no pull-request section");
-        let end = brief[start..].find("# Paths").map(|i| start + i).expect("no paths after it");
-        &brief[start..end]
+        &brief[start..]
     }
 
     #[test]
@@ -1517,7 +1615,42 @@ mod tests {
         assert!(brief.len() < 51_200, "brief is {} bytes", brief.len());
         assert!(!brief.contains(&"w".repeat(1000)), "the 40 KB body was inlined");
         assert!(brief.contains("Not inlined because project memory is over 30000 bytes: memory/big.md, memory/wide.md."), "{brief}");
-        assert!(brief.ends_with(&format!("- Uploads from the user: `{}`\n", project.dir().join("uploads").to_string_lossy())));
+        assert!(!brief.contains("\n# Paths\n"), "paths must not be duplicated at the bottom");
+        assert!(brief.contains(&format!("- Uploads, files from the user: `{}`\n", project.dir().join("uploads").to_string_lossy())));
+    }
+
+    #[test]
+    fn memory_index_is_trimmed_per_line_and_capped_to_leave_room_for_memory_bodies() {
+        // Long Chinese line: keeps title link + first sentence, UTF-8 safe.
+        let long_cn = format!(
+            "- [中文标题](memory/cn.md): 第一句摘要在这里结束。第二句非常非常长{}。",
+            "补充说明".repeat(40)
+        );
+        let trimmed = trim_memory_index_line(&long_cn, MEMORY_INDEX_LINE_CAP_BYTES);
+        assert_eq!(trimmed, "- [中文标题](memory/cn.md): 第一句摘要在这里结束。");
+        assert!(trimmed.len() <= MEMORY_INDEX_LINE_CAP_BYTES);
+
+        // Single huge Chinese sentence without punctuation: UTF-8 safe truncation with ellipsis.
+        let huge_sentence = format!("- [标题](memory/a.md): {}", "汉".repeat(120));
+        let trimmed_huge = trim_memory_index_line(&huge_sentence, MEMORY_INDEX_LINE_CAP_BYTES);
+        assert!(trimmed_huge.len() <= MEMORY_INDEX_LINE_CAP_BYTES, "len={}", trimmed_huge.len());
+        assert!(trimmed_huge.ends_with('…'), "{trimmed_huge}");
+
+        // A 55 KB+ MEMORY.md with 180 entries gets trimmed per line AND capped
+        // to <= MEMORY_INDEX_CAP_BYTES, leaving 20 KB+ so memory/*.md bodies still inline.
+        let mut big_index = String::from("# Memory\n\n");
+        for i in 0..180 {
+            big_index.push_str(&format!(
+                "- [Entry {i:03}](memory/e-{i:03}.md): First sentence for entry {i:03}. {}\n",
+                "extra detail ".repeat(35)
+            ));
+        }
+        assert!(big_index.len() > 50_000, "fixture must be >50KB, got {}", big_index.len());
+        let body_20k = ("keep.md".to_string(), "k".repeat(20_000));
+        let brief = brief_with_memory(&big_index, std::slice::from_ref(&body_20k));
+        assert!(brief.contains("more line(s) omitted; read `/root/demo/MEMORY.md` for the full index"), "{brief}");
+        assert!(brief.contains(&body_20k.1), "20 KB memory body must still be inlined when MEMORY.md is 55 KB");
+        assert!(brief.len() < 51_200, "brief should stay under 51200 bytes, got {}", brief.len());
     }
 
     #[test]
