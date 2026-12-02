@@ -697,6 +697,59 @@ pub fn delete(project: &Project, title: &str, lane: Option<&str>) -> Result<Stri
     })
 }
 
+/// Rewrites `## <old-label>/<list>` (and `## <old-name>/<list>` when the CLI
+/// name also changed) in `TASKS.md` after a lane rename so the lane's task
+/// lists stay bound to the lane instead of silently degrading into shared
+/// lists. Caller holds `project.lock()`. Returns the number of rewritten
+/// headings.
+pub fn rename_lane_headings_locked(
+    project: &Project,
+    old_label: &str,
+    old_name: &str,
+    new_label: &str,
+    new_name: &str,
+) -> Result<usize> {
+    let path = project.dir().join("TASKS.md");
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let original = read_file(&path)?;
+    let mut document = Document::parse(&original);
+    let mut rewritten = 0usize;
+    for line in &mut document.lines {
+        let Some(heading) = line.text.strip_prefix("## ") else {
+            continue;
+        };
+        let cleaned = strip_trailing_comment(heading);
+        let Some((prefix, _rest)) = cleaned.split_once('/') else {
+            continue;
+        };
+        let prefix_trimmed = prefix.trim();
+        let replacement = if !old_label.is_empty() && old_label != new_label && prefix_trimmed == old_label {
+            Some(new_label)
+        } else if !old_name.is_empty() && old_name != new_name && prefix_trimmed == old_name {
+            Some(new_name)
+        } else {
+            None
+        };
+        if let Some(new_prefix) = replacement {
+            let slash_pos = heading.find('/').expect("cleaned had slash");
+            let rest_with_comment = &heading[slash_pos..];
+            line.text = format!("## {new_prefix}{rest_with_comment}");
+            rewritten += 1;
+        }
+    }
+    if rewritten == 0 {
+        return Ok(0);
+    }
+    let mut updated = document.render();
+    preserve_last_newline(&original, &mut updated);
+    if updated != original {
+        crate::project::write_atomic(&path, updated.as_bytes())?;
+    }
+    Ok(rewritten)
+}
+
 /// One place `hp task tidy` changes: blank lines beside a heading, or — with
 /// `--prune-empty` — a `## ` heading with nothing but blank lines under it.
 /// `hp doctor` prints these same findings from the same function (with
@@ -2525,6 +2578,23 @@ mod tests {
         // notes, comments and headings are all already tidy.
         let places: Vec<String> = untidiness(DIRTY, true).iter().map(Finding::summary).collect();
         assert_eq!(places, ["empty section \"## 抢修/Doing\""]);
+    }
+
+    #[test]
+    fn rename_lane_headings_rewrites_old_label_and_preserves_other_sections() {
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::project::create(root.path(), "demo", vec![]).unwrap();
+        let initial = "# Tasks\n\n## Backlog\n- [ ] Shared\n\n## 抢修/Backlog <!-- keep -->\n- [ ] Hotfix A\n\n## 抢修/Doing\n- [ ] Hotfix B\n\n## 收藏/Backlog\n- [ ] Other lane\n";
+        write_tasks(&project, initial);
+
+        let rewritten = rename_lane_headings_locked(&project, "抢修", "fix", "应急", "fix").unwrap();
+        assert_eq!(rewritten, 2);
+        let after = read_tasks(&project);
+        assert!(after.contains("## 应急/Backlog <!-- keep -->\n"), "{after}");
+        assert!(after.contains("## 应急/Doing\n"), "{after}");
+        assert!(after.contains("## Backlog\n- [ ] Shared\n"), "{after}");
+        assert!(after.contains("## 收藏/Backlog\n- [ ] Other lane\n"), "{after}");
+        assert!(!after.contains("## 抢修/"), "{after}");
     }
 
 }

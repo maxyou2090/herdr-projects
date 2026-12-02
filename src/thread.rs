@@ -165,6 +165,10 @@ pub struct Thread {
     /// `adopt::adopt` write it once, at creation, from the initiating
     /// coordinator's lane; no other path ever rewrites it.
     pub lane: String,
+    /// Upstream thread ids this thread waits on before launching (`--after`).
+    /// Empty on ordinary threads; skipped when empty for backwards compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
 }
 
 impl Thread {
@@ -174,6 +178,17 @@ impl Thread {
 
     pub fn library_path(&self) -> String {
         format!("{}/library", self.thread_dir)
+    }
+
+    /// True when this thread is waiting on upstream `--after` dependencies and
+    /// has not yet had a terminal/pane placed.
+    pub fn is_queued(&self) -> bool {
+        self.status == Status::Open && !self.after.is_empty() && self.pane_id.is_empty()
+    }
+
+    /// Display note for `hp thread list` and `hp context` while queued.
+    pub fn queued_note(&self) -> Option<String> {
+        self.is_queued().then(|| format!("queued after {}", self.after.join(", ")))
     }
 }
 
@@ -199,6 +214,164 @@ pub fn task_path(project: &Project, id: &str) -> PathBuf {
 
 pub fn home_report_path(project: &Project, id: &str) -> PathBuf {
     threads_dir(project).join(format!("{id}.md"))
+}
+
+/// Staged brief path for a queued `--after` thread before its terminal/worktree
+/// is placed.
+pub fn queued_brief_path(project: &Project, id: &str) -> PathBuf {
+    threads_dir(project).join(format!("{id}.brief.md"))
+}
+
+/// Outcome of checking a thread's `--after` dependencies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpstreamStatus {
+    /// Every upstream thread is `Resolved` with no error.
+    Ready,
+    /// At least one upstream thread is still running/starting/queued, and none
+    /// have failed or stalled.
+    Waiting,
+    /// One or more upstream threads failed, stalled, errored, or are missing.
+    Blocked(Vec<String>),
+}
+
+/// Validates `--after` thread ids: every referenced thread must exist, and the
+/// resulting dependency graph must remain acyclic. Returns deduplicated ids in
+/// their original order.
+pub fn validate_after(project: &Project, self_id: &str, after: &[String]) -> Result<Vec<String>> {
+    let mut deduped = Vec::new();
+    for raw in after {
+        let id = raw.trim();
+        validate_id(id)?;
+        if !self_id.is_empty() && id == self_id {
+            bail!("thread `{self_id}` cannot depend on itself via --after");
+        }
+        let _ = load(project, id)?;
+        if !deduped.iter().any(|existing: &String| existing == id) {
+            deduped.push(id.to_string());
+        }
+    }
+    if deduped.is_empty() {
+        return Ok(deduped);
+    }
+    let mut graph: std::collections::BTreeMap<String, Vec<String>> = list(project)
+        .into_iter()
+        .map(|t| (t.id, t.after))
+        .collect();
+    if !self_id.is_empty() {
+        graph.insert(self_id.to_string(), deduped.clone());
+    }
+    fn visit(
+        node: &str,
+        graph: &std::collections::BTreeMap<String, Vec<String>>,
+        visiting: &mut std::collections::BTreeSet<String>,
+        visited: &mut std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        if !visiting.insert(node.to_string()) {
+            bail!("--after dependency cycle detected involving `{node}`");
+        }
+        if let Some(deps) = graph.get(node) {
+            for dep in deps {
+                if !visited.contains(dep) {
+                    visit(dep, graph, visiting, visited)?;
+                }
+            }
+        }
+        visiting.remove(node);
+        visited.insert(node.to_string());
+        Ok(())
+    }
+    let mut visiting = std::collections::BTreeSet::new();
+    let mut visited = std::collections::BTreeSet::new();
+    if !self_id.is_empty() {
+        visit(self_id, &graph, &mut visiting, &mut visited)?;
+    } else {
+        for dep in &deduped {
+            if !visited.contains(dep) {
+                visit(dep, &graph, &mut visiting, &mut visited)?;
+            }
+        }
+    }
+    Ok(deduped)
+}
+
+/// Checks whether a thread's `--after` dependencies are all resolved without
+/// error, still in progress, or blocked by a failed/stuck upstream.
+pub fn upstream_status(project: &Project, after: &[String]) -> UpstreamStatus {
+    if after.is_empty() {
+        return UpstreamStatus::Ready;
+    }
+    let mut blocked = Vec::new();
+    let mut waiting = false;
+    for dep_id in after {
+        match load(project, dep_id) {
+            Err(_) => blocked.push(format!("{dep_id} (missing)")),
+            Ok(dep) => {
+                if dep.status == Status::Resolved && dep.error.is_empty() {
+                    continue;
+                }
+                if dep.status == Status::Failed || !dep.error.is_empty() || dep.brief_stuck || dep.last_state == "error" {
+                    let why = if !dep.error.is_empty() {
+                        format!("failed: {}", dep.error)
+                    } else if dep.brief_stuck {
+                        "brief stuck".to_string()
+                    } else if dep.status == Status::Failed {
+                        "failed".to_string()
+                    } else {
+                        "error".to_string()
+                    };
+                    blocked.push(format!("{dep_id} ({why})"));
+                } else {
+                    waiting = true;
+                }
+            }
+        }
+    }
+    if !blocked.is_empty() {
+        UpstreamStatus::Blocked(blocked)
+    } else if waiting {
+        UpstreamStatus::Waiting
+    } else {
+        UpstreamStatus::Ready
+    }
+}
+
+/// Renders the `# Upstream reports` section listing each upstream thread's
+/// home report path (`threads/<id>.md`).
+pub fn upstream_reports_section(project: &Project, after: &[String]) -> String {
+    if after.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n# Upstream reports\n\n");
+    for dep_id in after {
+        let rel = format!("threads/{dep_id}.md");
+        let abs = home_report_path(project, dep_id);
+        let title = load(project, dep_id)
+            .ok()
+            .map(|t| t.title)
+            .filter(|t| !t.is_empty());
+        match title {
+            Some(title) => out.push_str(&format!("- {dep_id} (\"{title}\"): `{}` (`{rel}`)\n", abs.display())),
+            None => out.push_str(&format!("- {dep_id}: `{}` (`{rel}`)\n", abs.display())),
+        }
+    }
+    out
+}
+
+/// Appends `# Upstream reports` to an existing `brief.md` if it is not already
+/// present.
+pub fn append_upstream_reports(brief_path: &Path, project: &Project, after: &[String]) -> Result<()> {
+    if after.is_empty() || !brief_path.is_file() {
+        return Ok(());
+    }
+    let mut text = std::fs::read_to_string(brief_path)?;
+    if text.lines().any(|line| line.trim() == "# Upstream reports") {
+        return Ok(());
+    }
+    if !text.ends_with('\n') && !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(&upstream_reports_section(project, after));
+    write_atomic(brief_path, text.as_bytes())
 }
 
 pub fn load(project: &Project, id: &str) -> Result<Thread> {
@@ -453,6 +626,9 @@ pub struct BriefInput<'a> {
     pub library_path: &'a str,
     /// `<binary> --root <root>` for `report`; empty when no binary is known.
     pub report_prefix: &'a str,
+    /// Optional `# Upstream reports` section for `--after` threads whose
+    /// dependencies have resolved.
+    pub upstream_reports: &'a str,
 }
 
 /// The header block every brief opens with: what the worker acts on, never
@@ -620,6 +796,9 @@ pub fn compose_brief(input: &BriefInput) -> String {
     // where a thread cut from another ref belongs. Only a worktree thread (one
     // with a repository) has a base at all.
     body.push_str(&pull_request_note(input));
+    if !input.upstream_reports.is_empty() {
+        body.push_str(input.upstream_reports);
+    }
 
     // The note counts its own digits, so settle it before writing it down.
     let mut bytes = header.len() + body.len();
@@ -681,6 +860,11 @@ pub fn brief_for(project: &Project, thread: &Thread, task: &str, restart: bool) 
             regular.then(|| std::fs::read_to_string(&path).ok()).flatten().map(|text| (name, text))
         })
         .collect();
+    let upstream_reports = if !thread.after.is_empty() && upstream_status(project, &thread.after) == UpstreamStatus::Ready {
+        upstream_reports_section(project, &thread.after)
+    } else {
+        String::new()
+    };
     Ok(compose_brief(&BriefInput {
         project_name: &project_name,
         slug: &project.slug,
@@ -698,6 +882,7 @@ pub fn brief_for(project: &Project, thread: &Thread, task: &str, restart: bool) 
         report_path: &thread.report_path(),
         library_path: &thread.library_path(),
         report_prefix: &prefix,
+        upstream_reports: &upstream_reports,
     }))
 }
 
@@ -825,6 +1010,10 @@ pub fn group(thread: &Thread, live: &Live, now: jiff::Timestamp) -> Group {
         } else {
             Group::WaitingOnYou
         };
+    }
+    // 2b: queued waiting on `--after` upstream dependencies (no pane placed yet).
+    if thread.is_queued() {
+        return Group::Idle;
     }
     // 3: a failed start, a dead pane, or a launch stuck on a dialog.
     let stuck_launch = thread.prompt_pending
@@ -1449,6 +1638,7 @@ mod tests {
             report_path: "/wt/.herdr-project/demo-t-0001/report.md",
             library_path: "/wt/.herdr-project/demo-t-0001/library",
             report_prefix: "/bin/hp --root /r",
+            upstream_reports: "",
         };
         let brief = compose_brief(&input);
         let pos = |needle: &str| brief.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
@@ -1512,6 +1702,7 @@ mod tests {
             report_path: "/wt/.herdr-project/demo-t-0001/report.md",
             library_path: "/wt/.herdr-project/demo-t-0001/library",
             report_prefix: "",
+            upstream_reports: "",
         })
     }
 
@@ -1814,6 +2005,90 @@ mod tests {
             ..open_pr_acked
         };
         assert_eq!(group(&unread_report, &live_error, now), Group::ReadyForReview);
+    }
+
+    #[test]
+    fn after_field_is_backwards_compatible_and_validates_cycles() {
+        // Legacy TOML without `after` deserializes cleanly; empty `after` is omitted.
+        let legacy: Thread = toml::from_str("id = \"t-0001\"\ntitle = \"Old\"\nstatus = \"open\"\n").unwrap();
+        assert!(legacy.after.is_empty());
+        let serialized = toml::to_string(&legacy).unwrap();
+        assert!(!serialized.contains("after"), "{serialized}");
+
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let t1 = allocate(&project, |t| {
+            t.title = "First".into();
+            t.status = Status::Open;
+        })
+        .unwrap();
+        let t2 = allocate(&project, |t| {
+            t.title = "Second".into();
+            t.status = Status::Open;
+            t.after = vec![t1.id.clone()];
+        })
+        .unwrap();
+
+        // Missing dependency rejected.
+        assert!(validate_after(&project, "", &["t-9999".into()]).is_err());
+        // Self dependency rejected.
+        assert!(validate_after(&project, &t1.id, std::slice::from_ref(&t1.id)).is_err());
+        // Cycle (t1 -> t2 -> t1) rejected.
+        assert!(validate_after(&project, &t1.id, std::slice::from_ref(&t2.id)).is_err());
+        // Valid deduplicated list accepted.
+        let ok = validate_after(&project, "", &[t1.id.clone(), t2.id.clone(), t1.id.clone()]).unwrap();
+        assert_eq!(ok, vec![t1.id.clone(), t2.id.clone()]);
+    }
+
+    #[test]
+    fn upstream_status_queued_group_and_upstream_reports_append() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let t1 = allocate(&project, |t| {
+            t.title = "Upstream".into();
+            t.status = Status::Open;
+        })
+        .unwrap();
+        let queued = Thread {
+            id: "t-0002".into(),
+            title: "Downstream".into(),
+            status: Status::Open,
+            prompt_pending: true,
+            after: vec![t1.id.clone()],
+            ..Thread::default()
+        };
+        assert!(queued.is_queued());
+        assert_eq!(queued.queued_note().as_deref(), Some("queued after t-0001"));
+        let now: jiff::Timestamp = "2026-12-01T12:00:00Z".parse().unwrap();
+        assert_eq!(group(&queued, &Live::default(), now), Group::Idle);
+
+        // Open -> Waiting.
+        assert_eq!(upstream_status(&project, &queued.after), UpstreamStatus::Waiting);
+
+        // Failed -> Blocked.
+        update(&project, &t1.id, |t| {
+            t.status = Status::Failed;
+            t.error = "build failed".into();
+        })
+        .unwrap();
+        assert!(matches!(upstream_status(&project, &queued.after), UpstreamStatus::Blocked(_)));
+
+        // Resolved without error -> Ready.
+        update(&project, &t1.id, |t| {
+            t.status = Status::Resolved;
+            t.error.clear();
+        })
+        .unwrap();
+        assert_eq!(upstream_status(&project, &queued.after), UpstreamStatus::Ready);
+
+        // Appending `# Upstream reports` is idempotent and includes `threads/<id>.md`.
+        let brief_path = root.path().join("brief.md");
+        std::fs::write(&brief_path, "# Task\n\nDo work.\n").unwrap();
+        append_upstream_reports(&brief_path, &project, &queued.after).unwrap();
+        append_upstream_reports(&brief_path, &project, &queued.after).unwrap();
+        let text = std::fs::read_to_string(&brief_path).unwrap();
+        assert_eq!(text.matches("# Upstream reports").count(), 1, "{text}");
+        assert!(text.contains("threads/t-0001.md"), "{text}");
     }
 }
 

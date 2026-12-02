@@ -20,7 +20,7 @@ pub struct Item {
     /// a prompt"). The nudge line is built from subjects and events only, never
     /// from summaries, which may quote text from reports or GitHub.
     pub event: String,
-    /// Empty except for `routine` items.
+    /// Empty except for `routine` and `handoff` items.
     #[serde(skip)]
     pub body: String,
     /// The lane this item is addressed to: its **id** (`docs/lanes.md` §4.3).
@@ -28,6 +28,13 @@ pub struct Item {
     /// default lane's (§10). `inbox::write_in` is the writer for items whose
     /// thread has a lane; project-level events stay empty.
     pub lane: String,
+    /// Sender project slug for `handoff` items; empty for all other kinds.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub from_project: String,
+    /// Sender lane id for `handoff` items; empty when sent outside a lane or
+    /// for all other kinds.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub from_lane: String,
 }
 
 fn inbox_dir(project: &Project) -> PathBuf {
@@ -66,6 +73,54 @@ pub fn write(project: &Project, kind: &str, subject: &str, event: &str, summary:
 /// default lane, which is what every project-level event (`session`, `space`,
 /// `outage`, `routine`, `rename`, `config-error`) writes.
 pub fn write_in(project: &Project, lane: &str, kind: &str, subject: &str, event: &str, summary: &str, body: &str) -> Result<String> {
+    write_item(project, lane, kind, subject, event, summary, body, "", "")
+}
+
+/// Writes an asynchronous `handoff` inbox item to a target lane (empty means
+/// the default lane), carrying sender `from_project` / `from_lane` metadata.
+/// Offline-safe: persisted directly to disk and nudged by the ticker once the
+/// target coordinator is idle.
+pub fn write_handoff(
+    project: &Project,
+    lane: &str,
+    subject: &str,
+    from_project: &str,
+    from_lane: &str,
+    body: &str,
+) -> Result<String> {
+    let first_line = body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let preview: String = if first_line.chars().count() > 120 {
+        let mut s: String = first_line.chars().take(120).collect();
+        s.push('…');
+        s
+    } else {
+        first_line.to_string()
+    };
+    let origin = match (from_project.trim(), from_lane.trim()) {
+        ("", "") => String::new(),
+        (proj, "") => format!("from {proj}: "),
+        ("", flane) => format!("from {flane}: "),
+        (proj, flane) => format!("from {proj}/{flane}: "),
+    };
+    let summary = format!("{origin}{preview}");
+    write_item(project, lane, "handoff", subject, "handoff", &summary, body, from_project.trim(), from_lane.trim())
+}
+
+fn write_item(
+    project: &Project,
+    lane: &str,
+    kind: &str,
+    subject: &str,
+    event: &str,
+    summary: &str,
+    body: &str,
+    from_project: &str,
+    from_lane: &str,
+) -> Result<String> {
     let _lock = project.lock()?;
     let counter_path = project.state_dir().join("inbox-counter.json");
     let n: u64 = project::read_json::<u64>(&counter_path).unwrap_or(0) + 1;
@@ -82,6 +137,8 @@ pub fn write_in(project: &Project, lane: &str, kind: &str, subject: &str, event:
         event: event.to_string(),
         body: String::new(),
         lane: lane.to_string(),
+        from_project: from_project.to_string(),
+        from_lane: from_lane.to_string(),
     };
     let mut text = format!("+++\n{}+++\n", toml::to_string(&item)?);
     if !body.is_empty() {
@@ -449,5 +506,31 @@ mod tests {
         assert_eq!(done_in(&project, &[], true, None).unwrap(), 2);
         assert!(unhandled(&project).is_empty());
         assert!(inbox_dir(&project).join("done").join(format!("{c2_item}.md")).is_file());
+    }
+
+    #[test]
+    fn write_handoff_persists_sender_metadata_and_body_in_target_lane() {
+        let (_root, project) = two_lane_project();
+        let id = write_handoff(
+            &project,
+            "c-2",
+            "api-contract",
+            "upstream-proj",
+            "c-1",
+            "First line of handoff.\nSecond line with details.",
+        )
+        .unwrap();
+        assert!(id.contains("-handoff-api-contract-"), "{id}");
+        assert!(unhandled_in(&project, "c-1").is_empty());
+        let c2 = unhandled_in(&project, "c-2");
+        assert_eq!(c2.len(), 1);
+        let item = &c2[0];
+        assert_eq!(item.kind, "handoff");
+        assert_eq!(item.subject, "api-contract");
+        assert_eq!(item.lane, "c-2");
+        assert_eq!(item.from_project, "upstream-proj");
+        assert_eq!(item.from_lane, "c-1");
+        assert!(item.summary.contains("from upstream-proj/c-1: First line of handoff."), "{}", item.summary);
+        assert_eq!(item.body, "First line of handoff.\nSecond line with details.");
     }
 }

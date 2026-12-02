@@ -1508,23 +1508,47 @@ fn headless_routines(project: &Project) -> Vec<anyhow::Error> {
 /// to the default lane), so when `lanes.json` is in use only a live
 /// coordinator in the default lane counts; pre-lane projects keep
 /// `!coordinators.is_empty()` (t-0139).
+#[cfg(test)]
 fn has_routine_coordinator(project: &Project, coordinators: &[coordinator::LivePane]) -> bool {
-    if !crate::lanes::split_in_use(project) {
-        return !coordinators.is_empty();
-    }
-    let default_lane = crate::lanes::default_lane_id(project);
-    coordinators.iter().any(|c| c.lane == default_lane)
+    routine_coordinator_lanes(project, coordinators).contains(&crate::lanes::default_lane_id(project))
 }
 
-/// `coordinator`: the routine's target lane has a live coordinator this tick.
+/// The set of lane ids that have a live coordinator this tick, for lane-routed
+/// routines. Pre-lane projects return `{default_lane_id}` when any coordinator
+/// is live.
+fn routine_coordinator_lanes(project: &Project, coordinators: &[coordinator::LivePane]) -> std::collections::BTreeSet<String> {
+    let mut online = std::collections::BTreeSet::new();
+    if !crate::lanes::split_in_use(project) {
+        if !coordinators.is_empty() {
+            online.insert(crate::lanes::default_lane_id(project));
+        }
+        return online;
+    }
+    for c in coordinators {
+        if !c.lane.is_empty() {
+            online.insert(c.lane.clone());
+        }
+    }
+    online
+}
+
+/// `coordinator`: the default lane has a live coordinator this tick.
 fn routine_pass(project: &Project, state: &mut steps::State, coordinator: bool) -> Vec<anyhow::Error> {
+    let mut online = std::collections::BTreeSet::new();
+    if coordinator {
+        online.insert(crate::lanes::default_lane_id(project));
+    }
+    routine_pass_for_lanes(project, state, &online)
+}
+
+fn routine_pass_for_lanes(project: &Project, state: &mut steps::State, online_lanes: &std::collections::BTreeSet<String>) -> Vec<anyhow::Error> {
     let zoned = jiff::Zoned::now();
     match project.read_project_md() {
-        Ok(_) => steps::routines(project, state, coordinator, None, &zoned),
+        Ok(_) => steps::routines_for_lanes(project, state, online_lanes, None, &zoned),
         Err(error) => {
             let text = std::fs::read(project.project_md()).unwrap_or_default();
             let problem = Some((thread::sha256_hex(&text), format!("{error:#}")));
-            steps::routines(project, state, coordinator, problem, &zoned)
+            steps::routines_for_lanes(project, state, online_lanes, problem, &zoned)
         }
     }
 }
@@ -1539,9 +1563,8 @@ pub struct Seen {
     transitions: Vec<Transition>,
     /// Threads seen idle with a failed retry on their pane.
     stuck: Vec<crate::steps::Stuck>,
-    /// The routine's target lane (default lane when `lanes.json` is present,
-    /// else any coordinator) has a live coordinator: routines may fire.
-    coordinator: bool,
+    /// Lane ids with a live coordinator this tick, for lane-routed routines.
+    coordinator_lanes: std::collections::BTreeSet<String>,
     /// The session answered, the project has at least two recorded local
     /// panes, and every one of them is missing: herdr was restarted.
     session_lost: bool,
@@ -1691,6 +1714,9 @@ fn thread_pass(project: &Project, herdr: &Core, socket: &str, threads: &[thread:
     let now = jiff::Timestamp::now();
     let mut pass = Pass { transitions: Vec::new(), stuck: Vec::new(), recorded_panes: 0, missing_panes: 0, error: None };
     for t in threads {
+        if t.is_queued() {
+            continue;
+        }
         if t.status == thread::Status::Starting {
             if thread::seconds_since(&t.updated, now) >= thread::STARTING_TIMEOUT_SECS {
                 thread::update(project, &t.id, |t| {
@@ -1798,22 +1824,93 @@ fn thread_pass(project: &Project, herdr: &Core, socket: &str, threads: &[thread:
 /// `agent start` per tick (`may_start`), and never a start and a prompt for
 /// the same pane in one tick: prompts only go to agents that were already
 /// listed before any start.
-fn launch_pass(ctx: &Ctx, project: &Project, seen: &Seen, threads: &[thread::Thread], may_start: &mut bool, errors: &mut Vec<anyhow::Error>) {
+fn launch_pass(ctx: &Ctx, project: &Project, seen: &Seen, threads: &[thread::Thread], state: &mut steps::State, may_start: &mut bool, errors: &mut Vec<anyhow::Error>) {
     let now = jiff::Timestamp::now();
     let herdr = Core::new(ctx.env.hc_bin(), &seen.socket, ctx.runner);
     let (agents, panes) = (&seen.agents, &seen.panes);
+    state.queued_blocked.retain(|id, _| {
+        threads
+            .iter()
+            .any(|t| t.id == *id && t.status == thread::Status::Open && t.prompt_pending && !t.after.is_empty())
+    });
     for t in threads {
         if t.status != thread::Status::Open || !t.prompt_pending {
             continue;
         }
-        let live = thread::live_state(t, agents, panes, now);
-        if live.agent_state.is_some() || !live.pane_exists {
-            continue;
+        let mut just_placed: Option<thread::Thread> = None;
+        if !t.after.is_empty() {
+            match thread::upstream_status(project, &t.after) {
+                thread::UpstreamStatus::Waiting => {
+                    state.queued_blocked.remove(&t.id);
+                    continue;
+                }
+                thread::UpstreamStatus::Blocked(reasons) => {
+                    let sig = reasons.join("; ");
+                    if state.queued_blocked.get(&t.id).map(String::as_str) != Some(sig.as_str()) {
+                        let summary = format!(
+                            "{} is queued after upstream thread(s) that failed or stalled: {sig}",
+                            steps::thread_label(t)
+                        );
+                        if let Err(error) = inbox::write_in(
+                            project,
+                            &inbox::lane_of_thread(project, &t.id),
+                            "thread-state",
+                            &t.id,
+                            "upstream failed",
+                            &summary,
+                            "",
+                        ) {
+                            errors.push(error.context(format!("{}: upstream blocked item", t.id)));
+                        } else {
+                            state.queued_blocked.insert(t.id.clone(), sig);
+                        }
+                    }
+                    continue;
+                }
+                thread::UpstreamStatus::Ready => {
+                    state.queued_blocked.remove(&t.id);
+                    if t.pane_id.is_empty() {
+                        if !*may_start {
+                            continue;
+                        }
+                        let view = crate::threads::SessionView {
+                            herdr: Core::new(ctx.env.hc_bin(), &seen.socket, ctx.runner),
+                            socket: seen.socket.clone(),
+                            agents: seen.agents.clone(),
+                            panes: seen.panes.clone(),
+                        };
+                        match crate::threads::place_queued(ctx, project, &view, &t.id) {
+                            Ok(placed) => just_placed = Some(placed),
+                            Err(error) => {
+                                let message = format!("{error:#}");
+                                let _ = thread::update(project, &t.id, |t| {
+                                    t.status = thread::Status::Failed;
+                                    t.error = message.clone();
+                                });
+                                errors.push(error.context(format!("{}: place queued", t.id)));
+                                continue;
+                            }
+                        }
+                    } else if !t.thread_dir.is_empty() {
+                        let brief_path = Path::new(&t.thread_dir).join("brief.md");
+                        if let Err(error) = thread::append_upstream_reports(&brief_path, project, &t.after) {
+                            errors.push(error.context(format!("{}: upstream reports", t.id)));
+                        }
+                    }
+                }
+            }
+        }
+        let current = just_placed.as_ref().unwrap_or(t);
+        if just_placed.is_none() {
+            let live = thread::live_state(current, agents, panes, now);
+            if live.agent_state.is_some() || !live.pane_exists {
+                continue;
+            }
         }
         if !*may_start {
             continue;
         }
-        let t = match thread::claim_launch(project, &t.id) {
+        let t = match thread::claim_launch(project, &current.id) {
             Ok(Some(t)) => t,
             Ok(None) => continue,
             Err(error) => {
@@ -2106,7 +2203,7 @@ fn tick_cheap_body(ctx: &Ctx, project: &Project, sessions: &mut Sessions, state:
             panes,
             transitions: pass.transitions,
             stuck: pass.stuck,
-            coordinator: has_routine_coordinator(project, &coordinators),
+            coordinator_lanes: routine_coordinator_lanes(project, &coordinators),
             session_lost: recorded_panes >= 2 && missing_panes == recorded_panes,
             nudge_held,
             nudge_errors,
@@ -2166,12 +2263,12 @@ fn tick_slow(ctx: &Ctx, project: &Project, seen: &Seen, memory: &mut Memory, log
             }
         }
     }
-    timings.stage(slug, "launch");
-    launch_pass(ctx, project, seen, &local, &mut may_start, &mut errors);
-
     timings.stage(slug, "slow_state");
     let mut state = steps::load_state(project);
     let before = state.clone();
+
+    timings.stage(slug, "launch");
+    launch_pass(ctx, project, seen, &local, &mut state, &mut may_start, &mut errors);
 
     timings.stage(slug, "items");
     errors.extend(steps::write_thread_items(project, &mut state, transitions, seen.session_lost, &copy_notes).err());
@@ -2211,7 +2308,7 @@ fn tick_slow(ctx: &Ctx, project: &Project, seen: &Seen, memory: &mut Memory, log
     timings.stage(slug, "resolve");
     errors.extend(steps::resolve_merged(ctx, project, &mut state, now));
     timings.stage(slug, "routines");
-    errors.extend(routine_pass(project, &mut state, seen.coordinator));
+    errors.extend(routine_pass_for_lanes(project, &mut state, &seen.coordinator_lanes));
     if let Ok((settings, _)) = project.read_project_md() {
         // First the close a reader is likelier to be surprised by (a thread
         // that produced nothing, resolved after `auto_resolve_nopr`), then the
@@ -2860,7 +2957,8 @@ mod tests {
         let seen = Seen { socket: f.project.coordinator().unwrap().socket, agents: Vec::new(), panes: vec![pane], ..Seen::default() };
         let mut may_start = true;
         let mut errors = Vec::new();
-        launch_pass(&ctx, &f.project, &seen, &[stale_snapshot], &mut may_start, &mut errors);
+        let mut state = steps::State::default();
+        launch_pass(&ctx, &f.project, &seen, &[stale_snapshot], &mut state, &mut may_start, &mut errors);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(runner.count("agent start"), 0);
         let current = thread::load(&f.project, &pending.id).unwrap();
@@ -3686,5 +3784,76 @@ mod tests {
         // ...AND tick_slow still ran and pruned closed thread `t-9999` from State::prs!
         let after = steps::load_state(&project);
         assert!(!after.prs.contains_key("t-9999"), "tick_slow must still run and prune closed threads");
+    }
+
+    #[test]
+    fn launch_pass_waits_notifies_on_upstream_failure_and_launches_with_upstream_reports_when_resolved() {
+        let f = fixture();
+        let upstream = thread::allocate(&f.project, |t| {
+            t.title = "Step 1".into();
+            t.status = thread::Status::Open;
+            t.kind = thread::Kind::Local;
+        })
+        .unwrap();
+        let downstream = thread::allocate(&f.project, |t| {
+            t.title = "Step 2".into();
+            t.status = thread::Status::Open;
+            t.kind = thread::Kind::Local;
+            t.prompt_pending = true;
+            t.agent = "claude".into();
+            t.after = vec![upstream.id.clone()];
+        })
+        .unwrap();
+        std::fs::write(thread::task_path(&f.project, &downstream.id), "Run step 2.\n").unwrap();
+
+        let runner = FakeRunner::new();
+        runner.on("--json ls", ok(r#"{"terminals":[]}"#));
+        runner.on("--json run", ok(r#"{"address":"t9","name":"hp-demo-t-0002"}"#));
+        runner.on("--json get", ok(r#"{"address":"t9","name":"hp-demo-t-0002","cwd":"","state":"live","reported":true,"status":{"state":"idle"},"labels":{}}"#));
+        runner.on("--json label", ok("{}"));
+        runner.on("--json send", ok(r#"{"started":true}"#));
+        runner.on("herdr-app", fail(1, "not running"));
+        let ctx = Ctx { env: &f.env, root: f.root.clone(), config_dir: f.root.join("cfg"), runner: &runner, detached_ticker: false };
+        let seen = Seen { socket: f.project.coordinator().unwrap().socket, ..Seen::default() };
+        let mut state = steps::State::default();
+
+        // 1. Upstream is still Open -> downstream stays queued, nothing placed or launched.
+        let mut may_start = true;
+        let mut errors = Vec::new();
+        launch_pass(&ctx, &f.project, &seen, std::slice::from_ref(&downstream), &mut state, &mut may_start, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(thread::load(&f.project, &downstream.id).unwrap().is_queued());
+        assert!(inbox::unhandled(&f.project).is_empty());
+
+        // 2. Upstream fails -> ticker writes one `thread-state` inbox item (deduped on repeat tick).
+        thread::update(&f.project, &upstream.id, |t| {
+            t.status = thread::Status::Failed;
+            t.error = "tests failed".into();
+        })
+        .unwrap();
+        launch_pass(&ctx, &f.project, &seen, std::slice::from_ref(&downstream), &mut state, &mut may_start, &mut errors);
+        launch_pass(&ctx, &f.project, &seen, std::slice::from_ref(&downstream), &mut state, &mut may_start, &mut errors);
+        let items = inbox::unhandled(&f.project);
+        assert_eq!(items.len(), 1, "blocked notification must be deduplicated: {items:?}");
+        assert_eq!(items[0].kind, "thread-state");
+        assert_eq!(items[0].subject, downstream.id);
+        assert_eq!(items[0].event, "upstream failed");
+
+        // 3. Upstream resolves cleanly -> ticker places downstream, writes brief.md with `# Upstream reports`, and launches!
+        thread::update(&f.project, &upstream.id, |t| {
+            t.status = thread::Status::Resolved;
+            t.error.clear();
+        })
+        .unwrap();
+        let mut may_start = true;
+        let mut errors = Vec::new();
+        launch_pass(&ctx, &f.project, &seen, std::slice::from_ref(&downstream), &mut state, &mut may_start, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let placed = thread::load(&f.project, &downstream.id).unwrap();
+        assert!(!placed.pane_id.is_empty(), "queued thread must now be placed");
+        assert_eq!(placed.launch_attempts, 1, "agent launch must have been claimed");
+        let brief = std::fs::read_to_string(Path::new(&placed.thread_dir).join("brief.md")).unwrap();
+        assert!(brief.contains("# Upstream reports"), "{brief}");
+        assert!(brief.contains(&format!("threads/{}.md", upstream.id)), "{brief}");
     }
 }

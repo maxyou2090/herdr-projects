@@ -143,24 +143,38 @@ pub fn findings_with(project: &Project, socket: &str, now: jiff::Timestamp, agen
 /// because it only looked at threads. It is also the one place a long turn is
 /// a finding, which is about the coordinator and never about a thread.
 fn coordinator_findings(project: &Project, agents: &[Agent], hc: &Core, now: jiff::Timestamp) -> Vec<Finding> {
-    let Some(record) = project.coordinator() else {
-        return Vec::new();
-    };
+    if !crate::lanes::split_in_use(project) {
+        let Some(record) = project.coordinator() else {
+            return Vec::new();
+        };
+        let lane = crate::lanes::default_lane_id(project);
+        return coordinator_finding_for_lane(project, &record, lane, agents, hc, now);
+    }
+    let registry = crate::lanes::Registry::for_project(project);
+    let mut out = Vec::new();
+    for lane in registry.open_lanes() {
+        let record = registry.coordinator_for(project, lane);
+        out.extend(coordinator_finding_for_lane(project, &record, lane.id.clone(), agents, hc, now));
+    }
+    out
+}
+
+fn coordinator_finding_for_lane(
+    project: &Project,
+    record: &crate::project::Coordinator,
+    lane: String,
+    agents: &[Agent],
+    hc: &Core,
+    now: jiff::Timestamp,
+) -> Vec<Finding> {
     // No pane recorded is not a lost terminal. A project whose `lanes.json` has
     // a default lane and no `coordinator.json` answers with that lane's view,
     // and a lane with no coordinator instance keeps `pane_id` empty on purpose
     // (`docs/lanes.md` §10, `hp lane list` calls it "has no live coordinator").
-    // little-world, ovis and web-tpl printed `the record still names pane , but
-    // the session no longer knows its terminal` — an empty pane name and a
-    // "lost" verdict for a coordinator that was never started (2026-11-19,
-    // t-0055 §8c). `coordinator::repair` and `doctor` already skip exactly these
-    // records (`!record.pane_id.is_empty()`), so the audit asks the same
-    // question rather than phrasing the same answer differently.
     if record.pane_id.is_empty() {
         return Vec::new();
     }
-    let lane = crate::lanes::default_lane_id(project);
-    match crate::coordinator::fate(hc, project, &record, agents, &lane) {
+    match crate::coordinator::fate(hc, project, record, agents, &lane) {
         crate::coordinator::Fate::Lost { detail } => vec![Finding {
             kind: COORDINATOR_TERMINAL_FINISHED,
             thread: String::new(),
@@ -621,5 +635,56 @@ mod tests {
         assert_eq!(duration_text(WORKING_STALE_SECS), "1h 30m");
         assert_eq!(duration_text(3 * 86400), "3d");
         assert_eq!(duration_text(3 * 86400 + 4 * 3600 + 59 * 60), "3d 4h");
+    }
+
+    #[test]
+    fn coordinator_findings_audits_all_open_lanes_not_only_default() {
+        let world = World::new();
+        let project = world.project("demo");
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        // Default lane c-1 has a healthy running pane; second open lane c-2 points at a missing terminal.
+        world.fake.terminal("t1", &dir, &[("hp_agent", "hpc-demo-1"), ("hp_kind", "pi"), ("hp_project", "demo"), ("hp_lane", "c-1")]);
+        world.fake.set_status("t1", "idle");
+
+        let registry = Registry {
+            lanes: vec![
+                Lane {
+                    id: "c-1".into(),
+                    name: "default".into(),
+                    label: "Demo".into(),
+                    status: crate::lanes::Status::Open,
+                    pane_id: "t1".into(),
+                    agent_name: "hpc-demo-1".into(),
+                    ..Lane::default()
+                },
+                Lane {
+                    id: "c-2".into(),
+                    name: "fix".into(),
+                    label: "Fix".into(),
+                    status: crate::lanes::Status::Open,
+                    pane_id: "t2".into(),
+                    agent_name: "hpc-demo-2".into(),
+                    ..Lane::default()
+                },
+                Lane {
+                    id: "c-3".into(),
+                    name: "retired".into(),
+                    label: "Retired".into(),
+                    status: crate::lanes::Status::Closed,
+                    pane_id: "t3".into(),
+                    ..Lane::default()
+                },
+            ],
+            default: "c-1".into(),
+            next: 4,
+        };
+        registry.save(&project).unwrap();
+
+        let herdr = world.herdr();
+        let found = findings(&project, &herdr);
+        let lost: Vec<&Finding> = found.iter().filter(|f| f.kind == COORDINATOR_TERMINAL_FINISHED).collect();
+        assert_eq!(lost.len(), 1, "expected only open lane c-2 to be reported: {found:#?}");
+        assert_eq!(lost[0].lane, "c-2");
+        assert_eq!(lost[0].subject(), "coordinator-c-2");
     }
 }
