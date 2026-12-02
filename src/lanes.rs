@@ -160,14 +160,20 @@ pub fn open_spaces(project: &Project) -> Vec<String> {
     let live = crate::coordinator::live(project);
     let mut out: Vec<String> = Vec::new();
     for lane in registry.open_lanes() {
-        let space = live
-            .iter()
-            .find(|pane| pane.lane == lane.id)
-            .map(|pane| pane.workspace_id.clone())
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| registry.coordinator_for(project, lane).workspace_id);
-        if !space.is_empty() && !out.contains(&space) {
-            out.push(space);
+        let mut found = false;
+        for pane in live.iter().filter(|pane| pane.lane == lane.id || (!lane.pane_id.is_empty() && pane.pane_id == lane.pane_id)) {
+            if !pane.workspace_id.is_empty() {
+                found = true;
+                if !out.contains(&pane.workspace_id) {
+                    out.push(pane.workspace_id.clone());
+                }
+            }
+        }
+        if !found {
+            let space = registry.coordinator_for(project, lane).workspace_id;
+            if !space.is_empty() && !out.contains(&space) {
+                out.push(space);
+            }
         }
     }
     out

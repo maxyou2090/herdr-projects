@@ -266,8 +266,12 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
     if rewritten > 0 {
         step(&mut out, format!("point {rewritten} resolved thread record(s) at the new folder"));
     }
+    let has_coordinator = crate::lanes::read_coordinator(&project).is_some();
+    let has_lanes = crate::lanes::exists(&project);
     let record = project.coordinator();
-    if record.is_some() {
+    if has_lanes {
+        step(&mut out, "point the coordinator and lane records at the new folder".into());
+    } else if has_coordinator {
         step(&mut out, "point the coordinator record at the new folder".into());
     }
     let mut record = record.unwrap_or_default();
@@ -349,7 +353,8 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
         })
         .with_context(|| finish.clone())?;
     }
-    if project.coordinator().is_some() {
+    let open_spaces = crate::coordinator::coordinator_space_ids(&project);
+    if has_coordinator {
         project
             .update_coordinator(|c| {
                 c.cwd = canonical_new.to_string_lossy().into_owned();
@@ -361,6 +366,41 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
             .with_context(|| finish.clone())?;
         if let Err(error) = carry_conversation(ctx, &record.agent, &record.agent_session, &canonical_old, &canonical_new) {
             out.left.push(format!("the coordinator's conversation stays under the old folder ({error:#}); `open` starts a new one if the resume fails"));
+        }
+    }
+    if has_lanes
+        && let Some(updated_registry) = crate::lanes::Registry::update(&project, |registry| {
+            let default_id = registry.default_lane().map(|l| l.id.clone()).unwrap_or_default();
+            for lane in &mut registry.lanes {
+                lane.pane_id.clear();
+                lane.agent_name.clear();
+                if lane.id == default_id && lane.agent_session.is_empty() && !record.agent_session.is_empty() {
+                    lane.agent_session = record.agent_session.clone();
+                }
+                if old_label != new_label && lane.label == old_label {
+                    lane.label = new_label.clone();
+                }
+            }
+        })
+        .with_context(|| finish.clone())?
+    {
+        for lane in &updated_registry.lanes {
+            if lane.agent_session.is_empty() || (has_coordinator && lane.agent_session == record.agent_session) {
+                continue;
+            }
+            let kind = if !lane.agent_session_kind.is_empty() {
+                lane.agent_session_kind.as_str()
+            } else if crate::agents::is_kind(&lane.profile) {
+                lane.profile.as_str()
+            } else {
+                record.agent.as_str()
+            };
+            if let Err(error) = carry_conversation(ctx, kind, &lane.agent_session, &canonical_old, &canonical_new) {
+                out.left.push(format!(
+                    "lane {}'s conversation stays under the old folder ({error:#}); `open` starts a new one if the resume fails",
+                    lane.id
+                ));
+            }
         }
     }
     let _ = std::fs::remove_file(project.state_dir().join("coordinators.json"));
@@ -375,16 +415,18 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
     if let Some(view) = &view {
         crate::spaces::sync_threads_label(&project, &view.herdr);
     }
-    if old_label != new_label && !record.workspace_id.is_empty() {
+    if old_label != new_label && !open_spaces.is_empty() {
         let herdr = crate::core::Core::new(ctx.env.hc_bin(), &record.socket, ctx.runner);
         if !record.socket.is_empty() && crate::core::session_alive(&ctx.env.hc_bin(), &record.socket, ctx.runner) {
             // A Space closed with the coordinator's pane is not an error: `open`
             // makes a new one, and the ticker's `sync_home_label` names it.
-            if herdr.workspace_label(&record.workspace_id).is_ok() {
-                // The app's own name too: a Space the window draws is renamed by
-                // the app (`Core::name_space`), not by hp's label alone.
-                for note in herdr.name_space(&record.workspace_id, &new_label) {
-                    out.left.push(format!("{note}; `open {to}` names it again"));
+            for space_id in &open_spaces {
+                if herdr.workspace_label(space_id).is_ok() {
+                    // The app's own name too: a Space the window draws is renamed by
+                    // the app (`Core::name_space`), not by hp's label alone.
+                    for note in herdr.name_space(space_id, &new_label) {
+                        out.left.push(format!("{note}; `open {to}` names it again"));
+                    }
                 }
             }
         }
@@ -682,5 +724,102 @@ mod tests {
             "sends notify once the prompt box is empty: {:?}",
             core.calls.borrow()
         );
+    }
+
+    #[test]
+    fn rename_updates_lanes_json_and_preserves_multi_lane_state() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let claude_dir = home.path().join("claude-cfg");
+        let project = crate::project::create(&root, "Rexa", vec![]).unwrap();
+        let old_dir = project.canonical_dir();
+        let old_dir_str = old_dir.to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+        core.terminal("hpc-rexa", &old_dir_str, &[("hp_ws", "whome"), ("hp_ws_label", "Rexa")]);
+        project
+            .update_coordinator(|c| {
+                c.socket = "fake-session".into();
+                c.workspace_id = "whome".into();
+                c.pane_id = "p-1".into();
+                c.agent_name = "hpc-rexa-1".into();
+                c.cwd = old_dir_str.clone();
+                c.agent = "agy".into();
+                c.agent_session = "11111111-1111-4111-8111-111111111111".into();
+            })
+            .unwrap();
+        let registry = crate::lanes::Registry {
+            lanes: vec![
+                crate::lanes::Lane {
+                    id: "c-1".into(),
+                    name: "default".into(),
+                    label: "Rexa".into(),
+                    profile: "agy".into(),
+                    status: crate::lanes::Status::Open,
+                    pane_id: "p-1".into(),
+                    agent_name: "hpc-rexa-1".into(),
+                    agent_session: "11111111-1111-4111-8111-111111111111".into(),
+                    agent_session_kind: "agy".into(),
+                    closed: String::new(),
+                    last_active: "2026-12-03T00:00:00Z".into(),
+                },
+                crate::lanes::Lane {
+                    id: "c-2".into(),
+                    name: "fix".into(),
+                    label: "fix".into(),
+                    profile: "claude".into(),
+                    status: crate::lanes::Status::Open,
+                    pane_id: "p-2".into(),
+                    agent_name: "hpc-rexa-2".into(),
+                    agent_session: "claude-sess-2".into(),
+                    agent_session_kind: "claude".into(),
+                    closed: String::new(),
+                    last_active: "2026-12-03T00:01:00Z".into(),
+                },
+                crate::lanes::Lane {
+                    id: "c-3".into(),
+                    name: "old".into(),
+                    label: "old".into(),
+                    profile: String::new(),
+                    status: crate::lanes::Status::Closed,
+                    pane_id: "p-3".into(),
+                    agent_name: "hpc-rexa-3".into(),
+                    agent_session: String::new(),
+                    agent_session_kind: String::new(),
+                    closed: "2026-12-02T00:00:00Z".into(),
+                    last_active: "2026-12-02T00:00:00Z".into(),
+                },
+            ],
+            default: "c-1".into(),
+            next: 4,
+        };
+        registry.save(&project).unwrap();
+
+        let claude_str = claude_dir.to_string_lossy().into_owned();
+        let env = crate::paths::Env::for_test(home.path(), &[("CLAUDE_CONFIG_DIR", claude_str.as_str())]);
+        let ctx = Ctx { env: &env, root: root.clone(), config_dir: home.path().join("cfg"), runner: &core, detached_ticker: false };
+        let old_claude_conv = claude_projects(&ctx, &old_dir).join("claude-sess-2.jsonl");
+        std::fs::create_dir_all(old_claude_conv.parent().unwrap()).unwrap();
+        std::fs::write(&old_claude_conv, "{}\n").unwrap();
+
+        let outcome = run(&ctx, &Args { from: "rexa", to: "rex-two", name: Some("Rex Two"), dry_run: false, by_ticker: false }).unwrap();
+        assert!(!outcome.scheduled);
+
+        let renamed = crate::project::Project::load(&root, "rex-two").unwrap();
+        let updated = crate::lanes::Registry::load(&renamed).expect("lanes.json preserved");
+        assert_eq!(updated.default, "c-1");
+        assert_eq!(updated.next, 4);
+        assert_eq!(updated.lanes.len(), 3);
+        for lane in &updated.lanes {
+            assert!(lane.pane_id.is_empty(), "lane {} pane_id must be cleared", lane.id);
+            assert!(lane.agent_name.is_empty(), "lane {} agent_name must be cleared", lane.id);
+        }
+        assert_eq!(updated.get("c-1").unwrap().label, "Rex Two", "default lane label follows new display name");
+        assert_eq!(updated.get("c-1").unwrap().agent_session, "11111111-1111-4111-8111-111111111111");
+        assert_eq!(updated.get("c-2").unwrap().label, "fix", "custom lane label stays intact");
+        assert_eq!(updated.get("c-2").unwrap().agent_session, "claude-sess-2");
+        assert_eq!(updated.get("c-3").unwrap().status, crate::lanes::Status::Closed);
+
+        let new_claude_conv = claude_projects(&ctx, &renamed.canonical_dir()).join("claude-sess-2.jsonl");
+        assert!(new_claude_conv.is_file(), "non-default Claude lane conversation must be carried over");
     }
 }

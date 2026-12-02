@@ -985,12 +985,11 @@ pub fn load_state(project: &Project) -> State {
 /// Only the ticker writes this file, so its own read-modify-write is safe; the
 /// write still happens under the project lock, like every `.state/` write.
 ///
-/// A project with `lanes.json` gets the four fields as maps (§4.4). A project
-/// without one gets the old scalar shape, so its `ticker.json` is unchanged
-/// byte for byte outside the fields it already had — the zero-change promise
-/// for the nine real projects. A new field of the state has to be added here
-/// too, or it is silently dropped for exactly those projects (the audit did not
-/// run on them until it was).
+/// A project with `lanes.json` gets the six per-lane fields as maps (§4.4). A
+/// project without one keeps the pre-lanes scalar shape for those six fields
+/// (and omits `lane_items`), while still serializing every other field of
+/// [`State`] automatically — new fields never need to be mirrored a second
+/// time.
 pub fn save_state(project: &Project, state: &State) -> Result<()> {
     let _lock = project.lock()?;
     let path = project.state_dir().join("ticker.json");
@@ -998,73 +997,22 @@ pub fn save_state(project: &Project, state: &State) -> Result<()> {
         return project::write_json(&path, state);
     }
     let default_lane = crate::lanes::default_lane_id(project);
-    let value = |slots: &BTreeMap<String, String>| slots.get(&default_lane).cloned().unwrap_or_default();
-    #[derive(Serialize)]
-    struct LegacyState<'a> {
-        last_pr_check: &'a str,
-        prs: &'a BTreeMap<String, pr::Summary>,
-        pr_ignored: &'a BTreeMap<String, String>,
-        pr_line_noted: &'a BTreeMap<String, String>,
-        routines: &'a routine::States,
-        config_errors: &'a BTreeSet<String>,
-        nudged: String,
-        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-        nudge_retry: &'a BTreeMap<String, NudgeRetry>,
-        renudged_at: String,
-        idle_noted: &'a BTreeMap<String, String>,
-        working_report: &'a BTreeMap<String, String>,
-        box_pane: String,
-        box_empty_since: String,
-        session_item_written: bool,
-        error_seen: &'a BTreeMap<String, String>,
-        merged_seen: &'a BTreeMap<String, String>,
-        nopr_steady: &'a BTreeMap<String, Steady>,
-        nopr_resolved: &'a BTreeSet<String>,
-        tick_at: &'a str,
-        held_reason: String,
-        held_since: String,
-        audited: &'a BTreeMap<String, String>,
-        last_audit: &'a str,
-        coordinator_lost: &'a BTreeMap<String, String>,
-        coordinator_turns: &'a BTreeMap<String, Turn>,
-        interrupted_turns: &'a BTreeMap<String, u64>,
-        screens: &'a BTreeMap<String, Screen>,
-        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-        queued_blocked: &'a BTreeMap<String, String>,
+    let mut value = serde_json::to_value(state)?;
+    if let Some(map) = value.as_object_mut() {
+        for (key, slots) in [
+            ("nudged", &state.nudged),
+            ("renudged_at", &state.renudged_at),
+            ("box_pane", &state.box_pane),
+            ("box_empty_since", &state.box_empty_since),
+            ("held_reason", &state.held_reason),
+            ("held_since", &state.held_since),
+        ] {
+            let scalar = slots.get(&default_lane).cloned().unwrap_or_default();
+            map.insert(key.to_string(), serde_json::Value::String(scalar));
+        }
+        map.remove("lane_items");
     }
-    project::write_json(
-        &path,
-        &LegacyState {
-            last_pr_check: &state.last_pr_check,
-            prs: &state.prs,
-            pr_ignored: &state.pr_ignored,
-            pr_line_noted: &state.pr_line_noted,
-            routines: &state.routines,
-            config_errors: &state.config_errors,
-            nudged: value(&state.nudged),
-            nudge_retry: &state.nudge_retry,
-            renudged_at: value(&state.renudged_at),
-            idle_noted: &state.idle_noted,
-            working_report: &state.working_report,
-            box_pane: value(&state.box_pane),
-            box_empty_since: value(&state.box_empty_since),
-            session_item_written: state.session_item_written,
-            error_seen: &state.error_seen,
-            merged_seen: &state.merged_seen,
-            nopr_steady: &state.nopr_steady,
-            nopr_resolved: &state.nopr_resolved,
-            tick_at: &state.tick_at,
-            held_reason: value(&state.held_reason),
-            held_since: value(&state.held_since),
-            audited: &state.audited,
-            last_audit: &state.last_audit,
-            coordinator_lost: &state.coordinator_lost,
-            coordinator_turns: &state.coordinator_turns,
-            interrupted_turns: &state.interrupted_turns,
-            screens: &state.screens,
-            queued_blocked: &state.queued_blocked,
-        },
-    )
+    project::write_json(&path, &value)
 }
 
 /// Continuous-failure tracking for `gh`: one item when it has failed for the
@@ -5608,6 +5556,48 @@ mod tests {
         let c2 = inbox::unhandled_in(&project, "c-2");
         assert!(c2.iter().any(|i| i.kind == "routine" && i.subject == "pr-watch" && i.lane == "c-2"), "{c2:?}");
         assert!(c2.iter().all(|i| i.lane == "c-2"), "{c2:?}");
+    }
+
+    #[test]
+    fn save_state_without_lanes_flattens_six_fields_and_preserves_all_others() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        assert!(!crate::lanes::split_in_use(&project));
+
+        let mut state = State::default();
+        state.last_pr_check = "2026-12-03T00:00:00Z".into();
+        state.nudged.insert("c-1".into(), "hash-1".into());
+        state.renudged_at.insert("c-1".into(), "2026-12-03T00:01:00Z".into());
+        state.box_pane.insert("c-1".into(), "p-1".into());
+        state.box_empty_since.insert("c-1".into(), "2026-12-03T00:02:00Z".into());
+        state.held_reason.insert("c-1".into(), "waiting".into());
+        state.held_since.insert("c-1".into(), "2026-12-03T00:03:00Z".into());
+        state.lane_items.insert("c-1".into(), 2);
+        state.queued_blocked.insert("t-0001".into(), "dep failed".into());
+        state.interrupted_turns.insert("p-1".into(), 7);
+        state.ambiguous_items.insert("p-2".into(), "two lanes".into());
+        state.tick_at = "2026-12-03T00:04:00Z".into();
+
+        save_state(&project, &state).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(project.state_dir().join("ticker.json")).unwrap()).unwrap();
+        let obj = raw.as_object().unwrap();
+        for key in ["nudged", "renudged_at", "box_pane", "box_empty_since", "held_reason", "held_since"] {
+            assert!(obj.get(key).is_some_and(|v| v.is_string()), "{key} must be scalar without lanes.json: {raw}");
+        }
+        assert!(!obj.contains_key("lane_items"), "lane_items is omitted without lanes.json: {raw}");
+
+        let back = load_state(&project);
+        assert_eq!(back.last_pr_check, "2026-12-03T00:00:00Z");
+        assert_eq!(back.nudged.get("c-1").map(String::as_str), Some("hash-1"));
+        assert_eq!(back.renudged_at.get("c-1").map(String::as_str), Some("2026-12-03T00:01:00Z"));
+        assert_eq!(back.box_pane.get("c-1").map(String::as_str), Some("p-1"));
+        assert_eq!(back.box_empty_since.get("c-1").map(String::as_str), Some("2026-12-03T00:02:00Z"));
+        assert_eq!(back.held_reason.get("c-1").map(String::as_str), Some("waiting"));
+        assert_eq!(back.held_since.get("c-1").map(String::as_str), Some("2026-12-03T00:03:00Z"));
+        assert_eq!(back.queued_blocked.get("t-0001").map(String::as_str), Some("dep failed"));
+        assert_eq!(back.interrupted_turns.get("p-1"), Some(&7));
+        assert_eq!(back.ambiguous_items.get("p-2").map(String::as_str), Some("two lanes"));
+        assert_eq!(back.tick_at, "2026-12-03T00:04:00Z");
     }
 }
 
