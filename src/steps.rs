@@ -917,9 +917,16 @@ pub fn window_text() -> String {
     }
 }
 
-/// Accepts both the pre-lanes scalar shape and the per-lane map of §4.4. A
-/// scalar is the default lane's value; the key is [`crate::lanes::FALLBACK_ID`]
-/// because every scalar file predates lanes and therefore belongs to `c-1`.
+/// Internal sentinel key used by [`string_or_map`] when deserializing a
+/// pre-lanes scalar string, so [`load_state`] can migrate ONLY legacy scalars
+/// to the project's current default lane without ever moving or dropping an
+/// explicit `c-1` entry from a modern per-lane map.
+const LEGACY_SCALAR_KEY: &str = "\0legacy-scalar";
+
+/// Accepts both the pre-lanes scalar shape and the per-lane map of §4.4.
+/// A legacy scalar is tagged under [`LEGACY_SCALAR_KEY`] so [`load_state`]
+/// maps it to the current default lane, while modern maps keep their explicit
+/// lane keys untouched.
 fn string_or_map<'de, D>(deserializer: D) -> std::result::Result<BTreeMap<String, String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -935,7 +942,7 @@ where
             if value.is_empty() {
                 BTreeMap::new()
             } else {
-                BTreeMap::from([(crate::lanes::FALLBACK_ID.to_string(), value)])
+                BTreeMap::from([(LEGACY_SCALAR_KEY.to_string(), value)])
             }
         }
         Shape::Map(map) => map,
@@ -945,16 +952,12 @@ where
 pub fn load_state(project: &Project) -> State {
     let mut state: State = project::read_json(&project.state_dir().join("ticker.json")).unwrap_or_default();
     let default_lane = crate::lanes::default_lane_id(project);
-    // A scalar is always `c-1`'s, but a project whose default lane has since
-    // been elected elsewhere must still find it in the default slot.
-    if default_lane != crate::lanes::FALLBACK_ID {
-        for slots in [&mut state.nudged, &mut state.renudged_at, &mut state.box_pane, &mut state.box_empty_since, &mut state.held_reason, &mut state.held_since] {
-            if let Some(value) = slots.remove(crate::lanes::FALLBACK_ID) {
-                slots.entry(default_lane.clone()).or_insert(value);
-            }
-        }
-        if let Some(value) = state.nudge_retry.remove(crate::lanes::FALLBACK_ID) {
-            state.nudge_retry.entry(default_lane.clone()).or_insert(value);
+    // Only values confirmed to have come from pre-lanes scalar JSON are mapped
+    // to the current default lane. Explicit `c-1` entries in modern maps are
+    // preserved intact even after another lane is elected default.
+    for slots in [&mut state.nudged, &mut state.renudged_at, &mut state.box_pane, &mut state.box_empty_since, &mut state.held_reason, &mut state.held_since] {
+        if let Some(value) = slots.remove(LEGACY_SCALAR_KEY) {
+            slots.entry(default_lane.clone()).or_insert(value);
         }
     }
     state.default_lane = default_lane;
@@ -1075,6 +1078,16 @@ impl Outage {
     }
 }
 
+/// In-memory tracking of a project's nudge-held log state so transient holds
+/// are debounced and `no longer held` is only logged when a hold was logged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldLog {
+    pub text: String,
+    pub since: jiff::Timestamp,
+    pub last_logged: Option<jiff::Timestamp>,
+    pub logged_text: Option<String>,
+}
+
 /// What the ticker process remembers between ticks (not persisted).
 pub struct Memory {
     pub started: jiff::Timestamp,
@@ -1083,10 +1096,8 @@ pub struct Memory {
     pub gh_login: Option<String>,
     pub outage_secs: i64,
     pub tick: u64,
-    /// The sidebar grouping tokens last sent.
-    /// project slug -> the nudge-hold reason last logged, so a hold is
-    /// written once per reason, not once per tick.
-    pub nudge_held: std::collections::HashMap<String, String>,
+    /// project slug -> nudge-held log debounce state.
+    pub nudge_held: std::collections::HashMap<String, HeldLog>,
 }
 
 impl Memory {
@@ -1435,9 +1446,18 @@ pub(crate) const NO_COORDINATOR: &str = "items wait but no coordinator is idle l
 pub(crate) const NO_COORDINATOR_GONE: &str = "items wait because the coordinator's terminal is gone; restart it with `open` in the project";
 pub(crate) const BOX_NOT_QUIET: &str = "items wait for the coordinator's input box to look empty";
 pub(crate) const NUDGE_NOT_STARTED: &str = "a nudge was sent but the coordinator did not start; waiting before retrying";
-const WAITING_FOR_READ: &str = "items were announced and wait for the coordinator to read them";
-const NOT_AGED: &str = "shown items sit unhandled but none is old enough for a reminder";
-const REMINDED: &str = "a reminder went out recently; the next waits for its spacing";
+pub(crate) const WAITING_FOR_READ: &str = "items were announced and wait for the coordinator to read them";
+pub(crate) const NOT_AGED: &str = "shown items sit unhandled but none is old enough for a reminder";
+pub(crate) const REMINDED: &str = "a reminder went out recently; the next waits for its spacing";
+
+/// Whether a nudge-held reason is transient (normal waiting states that flip
+/// frequently) vs persistent (`NO_COORDINATOR_GONE`, `NUDGE_NOT_STARTED`, etc.).
+pub fn is_transient_held(reason: &str) -> bool {
+    matches!(
+        reason,
+        BOX_NOT_QUIET | NO_COORDINATOR | WAITING_FOR_READ | NOT_AGED | REMINDED
+    )
+}
 
 /// Step 6, once per lane. A given set of unseen items is announced once, to
 /// that lane's coordinator only (§12 commit 3: each lane has its own seen set,
@@ -1619,6 +1639,18 @@ impl State {
         let key = self.key(lane).to_string();
         self.held_reason.remove(&key);
         self.held_since.remove(&key);
+    }
+
+    /// Drops per-thread tracking entries for threads that are no longer open.
+    /// Permanent memory sets such as `nopr_resolved` are deliberately retained.
+    pub fn prune_closed_threads(&mut self, open_ids: &BTreeSet<String>) {
+        self.prs.retain(|id, _| open_ids.contains(id));
+        self.pr_ignored.retain(|id, _| open_ids.contains(id));
+        self.pr_line_noted.retain(|id, _| open_ids.contains(id));
+        self.working_report.retain(|id, _| open_ids.contains(id));
+        self.idle_noted.retain(|id, _| open_ids.contains(id));
+        self.error_seen.retain(|id, _| open_ids.contains(id));
+        self.nopr_steady.retain(|id, _| open_ids.contains(id));
     }
 }
 
@@ -4943,6 +4975,90 @@ mod tests {
             nudge(&project, &mut state, &settings, &herdr, crate::lanes::FALLBACK_ID, Some(&pane_err), at("2026-10-08T14:13:00Z")).unwrap(),
             NudgeOutcome::Held(WAITING_FOR_READ)
         );
+    }
+
+    #[test]
+    fn load_state_migrates_legacy_scalars_without_losing_explicit_c1_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+        let mut reg = crate::lanes::Registry::load(&project).unwrap();
+        reg.create("second", "第二线");
+        // Elect c-2 as the default lane.
+        reg.default = "c-2".into();
+        for lane in &mut reg.lanes {
+            if lane.id == "c-1" {
+                lane.last_active = "2026-10-01T00:00:00Z".into();
+            } else if lane.id == "c-2" {
+                lane.last_active = "2026-10-08T00:00:00Z".into();
+            }
+        }
+        reg.save(&project).unwrap();
+        assert_eq!(crate::lanes::default_lane_id(&project), "c-2");
+
+        // Case 1: legacy pre-lanes scalar JSON migrates to the new default lane `c-2`.
+        let legacy_json = serde_json::json!({
+            "nudged": "legacy-hash",
+            "renudged_at": "2026-10-08T12:00:00Z",
+            "box_pane": "p-legacy",
+            "box_empty_since": "2026-10-08T12:01:00Z",
+            "held_reason": NO_COORDINATOR,
+            "held_since": "2026-10-08T12:02:00Z"
+        });
+        project::write_json(&project.state_dir().join("ticker.json"), &legacy_json).unwrap();
+        let loaded = load_state(&project);
+        assert_eq!(loaded.nudged.get("c-2").map(String::as_str), Some("legacy-hash"));
+        assert!(!loaded.nudged.contains_key("c-1"));
+        assert_eq!(loaded.held_reason.get("c-2").map(String::as_str), Some(NO_COORDINATOR));
+
+        // Case 2: modern map JSON with explicit `c-1` entries keeps `c-1` intact
+        // and never moves or drops it even when `c-2` is the default lane.
+        let modern_json = serde_json::json!({
+            "nudged": { "c-1": "h1", "c-2": "h2" },
+            "renudged_at": { "c-1": "2026-10-08T11:00:00Z" },
+            "box_pane": { "c-1": "p1" },
+            "box_empty_since": { "c-1": "2026-10-08T11:05:00Z" },
+            "held_reason": { "c-1": BOX_NOT_QUIET },
+            "held_since": { "c-1": "2026-10-08T11:06:00Z" },
+            "nudge_retry": { "c-1": { "hash": "h1", "at": "2026-10-08T11:00:00Z", "attempts": 2, "started": false } }
+        });
+        project::write_json(&project.state_dir().join("ticker.json"), &modern_json).unwrap();
+        let loaded = load_state(&project);
+        assert_eq!(loaded.nudged.get("c-1").map(String::as_str), Some("h1"));
+        assert_eq!(loaded.nudged.get("c-2").map(String::as_str), Some("h2"));
+        assert_eq!(loaded.renudged_at.get("c-1").map(String::as_str), Some("2026-10-08T11:00:00Z"));
+        assert!(!loaded.renudged_at.contains_key("c-2"));
+        assert_eq!(loaded.box_pane.get("c-1").map(String::as_str), Some("p1"));
+        assert_eq!(loaded.held_reason.get("c-1").map(String::as_str), Some(BOX_NOT_QUIET));
+        assert_eq!(loaded.nudge_retry.get("c-1").map(|r| r.attempts), Some(2));
+        assert!(!loaded.nudge_retry.contains_key("c-2"));
+    }
+
+    #[test]
+    fn prune_closed_threads_shrinks_seven_maps_and_keeps_nopr_resolved() {
+        let mut state = State::default();
+        for id in ["t-0001", "t-0002"] {
+            state.prs.insert(id.into(), pr::Summary::default());
+            state.pr_ignored.insert(id.into(), "https://example.com/pr/1".into());
+            state.pr_line_noted.insert(id.into(), "hash".into());
+            state.working_report.insert(id.into(), "hash".into());
+            state.idle_noted.insert(id.into(), "2026-10-08T12:00:00Z".into());
+            state.error_seen.insert(id.into(), "err".into());
+            state.nopr_steady.insert(id.into(), Steady { hash: "h".into(), since: "2026-10-08T12:00:00Z".into() });
+            state.nopr_resolved.insert(id.into());
+        }
+
+        let open = BTreeSet::from(["t-0001".to_string()]);
+        state.prune_closed_threads(&open);
+
+        assert_eq!(state.prs.keys().cloned().collect::<Vec<_>>(), vec!["t-0001"]);
+        assert_eq!(state.pr_ignored.keys().cloned().collect::<Vec<_>>(), vec!["t-0001"]);
+        assert_eq!(state.pr_line_noted.keys().cloned().collect::<Vec<_>>(), vec!["t-0001"]);
+        assert_eq!(state.working_report.keys().cloned().collect::<Vec<_>>(), vec!["t-0001"]);
+        assert_eq!(state.idle_noted.keys().cloned().collect::<Vec<_>>(), vec!["t-0001"]);
+        assert_eq!(state.error_seen.keys().cloned().collect::<Vec<_>>(), vec!["t-0001"]);
+        assert_eq!(state.nopr_steady.keys().cloned().collect::<Vec<_>>(), vec!["t-0001"]);
+        assert!(state.nopr_resolved.contains("t-0001") && state.nopr_resolved.contains("t-0002"));
     }
 }
 

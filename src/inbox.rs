@@ -240,9 +240,19 @@ fn validate_id(id: &str) -> Result<()> {
 }
 
 /// Moves items to `inbox/done/`. Returns how many moved.
-pub fn done(project: &Project, ids: &[String], all: bool) -> Result<usize> {
+///
+/// When `all` is true:
+/// - `lane = Some(id)` archives only that lane's unhandled items (via [`unhandled_in`]).
+/// - `lane = None` archives every unhandled item across all lanes.
+pub fn done_in(project: &Project, ids: &[String], all: bool, lane: Option<&str>) -> Result<usize> {
     let ids: Vec<String> = if all {
-        unhandled(project).into_iter().map(|i| i.id).collect()
+        match lane {
+            Some(lane) => unhandled_in(project, lane),
+            None => unhandled(project),
+        }
+        .into_iter()
+        .map(|i| i.id)
+        .collect()
     } else {
         ids.to_vec()
     };
@@ -262,6 +272,11 @@ pub fn done(project: &Project, ids: &[String], all: bool) -> Result<usize> {
         moved += 1;
     }
     Ok(moved)
+}
+
+/// Moves items to `inbox/done/` (across all lanes when `all` is true). Returns how many moved.
+pub fn done(project: &Project, ids: &[String], all: bool) -> Result<usize> {
+    done_in(project, ids, all, None)
 }
 
 #[cfg(test)]
@@ -407,5 +422,32 @@ mod tests {
         for bad in ["../PROJECT", "a/b", "", ".hidden", "x..y"] {
             assert!(done(&project, &[bad.to_string()], false).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn done_in_isolates_by_lane_and_none_archives_all_lanes() {
+        let (_root, project) = two_lane_project();
+        let c1_explicit = write_in(&project, "c-1", "thread-state", "t-0001", "idle", "c1", "").unwrap();
+        let c1_default = write(&project, "routine", "sweep", "due", "default", "").unwrap();
+        let c2_item = write_in(&project, "c-2", "thread-state", "t-0002", "idle", "c2", "").unwrap();
+
+        // Archiving c-2 only must leave c-1 and default-lane items untouched.
+        assert_eq!(done_in(&project, &[], true, Some("c-2")).unwrap(), 1);
+        assert!(unhandled_in(&project, "c-2").is_empty());
+        let remaining_c1: BTreeSet<String> = unhandled_in(&project, "c-1").into_iter().map(|i| i.id).collect();
+        assert_eq!(remaining_c1, BTreeSet::from([c1_explicit.clone(), c1_default.clone()]));
+
+        // Add another c-2 item, then archive c-1 only: c-2 stays untouched.
+        let c2_item_2 = write_in(&project, "c-2", "thread-state", "t-0003", "idle", "c2-2", "").unwrap();
+        assert_eq!(done_in(&project, &[], true, Some("c-1")).unwrap(), 2);
+        assert!(unhandled_in(&project, "c-1").is_empty());
+        let remaining_c2: Vec<String> = unhandled_in(&project, "c-2").into_iter().map(|i| i.id).collect();
+        assert_eq!(remaining_c2, vec![c2_item_2]);
+
+        // Add one in c-1 again, then archive across all lanes (lane = None).
+        let _ = write_in(&project, "c-1", "thread-state", "t-0004", "idle", "c1-2", "").unwrap();
+        assert_eq!(done_in(&project, &[], true, None).unwrap(), 2);
+        assert!(unhandled(&project).is_empty());
+        assert!(inbox_dir(&project).join("done").join(format!("{c2_item}.md")).is_file());
     }
 }

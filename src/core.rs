@@ -1504,22 +1504,52 @@ impl<'a> Core<'a> {
     /// A terminal name core accepts: 1-32 of a-z 0-9 - _ .
     fn next_name(&self, label: &str) -> Result<String, CoreError> {
         let used: Vec<String> = self.terminals()?.iter().map(|t| t.pane_id()).collect();
-        let mut name = truncate_name(&format!("hp-{}-{}", slug(label), suffix()));
-        while used.contains(&name) {
-            name = truncate_name(&format!("hp-{}-{}", slug(label), suffix()));
-        }
-        Ok(name)
+        next_name_with(label, &used, |attempt| suffix_with_salt(attempt as u64))
     }
+}
+
+/// Maximum slug length inside `hp-{slug}-{6hex}` so the total name never
+/// exceeds core's 32-character limit and the 6-hex random suffix is never cut.
+const MAX_NAME_SLUG_LEN: usize = 32 - 3 - 1 - 6;
+/// Upper bound on collision retries when allocating a terminal name.
+const MAX_NAME_ATTEMPTS: usize = 128;
+
+fn bounded_slug(label: &str) -> String {
+    let full = slug(label);
+    let truncated: String = full.chars().take(MAX_NAME_SLUG_LEN).collect();
+    let trimmed = truncated.trim_end_matches('-');
+    if trimmed.is_empty() { "space".into() } else { trimmed.to_string() }
+}
+
+fn next_name_with<F>(label: &str, used: &[String], mut make_suffix: F) -> Result<String, CoreError>
+where
+    F: FnMut(usize) -> String,
+{
+    let short = bounded_slug(label);
+    for attempt in 0..MAX_NAME_ATTEMPTS {
+        let name = format!("hp-{short}-{}", make_suffix(attempt));
+        if !used.iter().any(|u| u == &name) {
+            return Ok(name);
+        }
+    }
+    Err(CoreError {
+        code: "failed".into(),
+        message: format!("could not allocate a unique terminal name for `{label}` after {MAX_NAME_ATTEMPTS} attempts"),
+    })
 }
 
 /// Six hex digits that make an id unique within a machine's lifetime: the
 /// nanosecond clock with this process's pid mixed in.
 fn suffix() -> String {
+    suffix_with_salt(0)
+}
+
+fn suffix_with_salt(salt: u64) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos() as u64 ^ d.as_secs())
         .unwrap_or_default();
-    let mixed = nanos ^ ((std::process::id() as u64) << 20);
+    let mixed = nanos ^ ((std::process::id() as u64) << 20) ^ salt.wrapping_mul(0x9e37_79b9);
     format!("{:06x}", mixed & 0xff_ffff)
 }
 
@@ -1576,10 +1606,6 @@ fn slug(text: &str) -> String {
     }
     let out = out.trim_matches('-').to_string();
     if out.is_empty() { "space".into() } else { out }
-}
-
-fn truncate_name(name: &str) -> String {
-    name.chars().take(32).collect::<String>().trim_end_matches('-').to_string()
 }
 
 /// core's key names: enter, esc, tab, up, ctrl+c.
@@ -2035,5 +2061,28 @@ mod tests {
 
         runner.on("send p3", crate::runner::fake::ok(r#"{}"#));
         assert!(herdr.agent_prompt_started("p3", "hi").unwrap());
+    }
+
+    #[test]
+    fn next_name_truncates_long_slug_before_suffix_and_bounds_retries() {
+        let long_label = "a-very-long-project-name-exceeding-twenty-nine-characters-中文";
+        let first = next_name_with(long_label, &[], |_| "abcdef".to_string()).unwrap();
+        assert!(first.len() <= 32, "name `{first}` exceeded 32 chars");
+        assert!(first.starts_with("hp-"), "{first}");
+        assert!(first.ends_with("-abcdef"), "random 6-hex suffix must not be cut: {first}");
+
+        // Existing collision resolves on the next attempt because the suffix is preserved.
+        let second = next_name_with(long_label, std::slice::from_ref(&first), |attempt| {
+            if attempt == 0 { "abcdef".into() } else { "123456".into() }
+        })
+        .unwrap();
+        assert_ne!(second, first);
+        assert!(second.len() <= 32, "{second}");
+        assert!(second.ends_with("-123456"), "{second}");
+
+        // Exhausting all attempts returns an error instead of looping forever.
+        let err = next_name_with(long_label, std::slice::from_ref(&first), |_| "abcdef".to_string()).unwrap_err();
+        assert_eq!(err.code, "failed");
+        assert!(err.message.contains("after"), "{err}");
     }
 }
