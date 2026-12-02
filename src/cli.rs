@@ -564,11 +564,13 @@ struct Listed {
 /// JSON. Read only — it never marks items seen and writes no state.
 fn list(ctx: &Ctx, json: bool) -> Result<()> {
     let mut listed: Vec<Listed> = Vec::new();
+    let mut sessions = threads::SessionCache::new();
     for slug in project::list_slugs(&ctx.root) {
         let project = Project::load(&ctx.root, &slug)?;
         let mut counts: std::collections::BTreeMap<u8, (&'static str, &'static str, usize)> = std::collections::BTreeMap::new();
         let mut threads = 0;
-        for row in threads::rows(ctx, &project) {
+        let view = sessions.for_project(ctx, &project);
+        for row in threads::rows_with_view(&project, view) {
             let entry = counts.entry(row.group.rank()).or_insert((row.group.token(), row.group.label(), 0));
             entry.2 += 1;
             threads += 1;

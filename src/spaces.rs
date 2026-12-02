@@ -7,9 +7,10 @@
 //! itself once its last thread and shell are gone. Both are closed here, once
 //! nothing runs in them and nobody looks at them.
 
-use crate::core::{Core, L_TAB_LABEL, Pane};
+use crate::core::{Core, L_TAB_LABEL, Pane, Workspace};
 use crate::paths::Ctx;
 use crate::project::{self, Project};
+use crate::steps::ThreadCache;
 use crate::thread::{self, Status};
 
 /// An empty Space that nothing uses any more.
@@ -36,12 +37,19 @@ pub struct Space {
 /// Takes no lock: [`close_empty`] takes it around this call and the close, and
 /// `hp sweep` reads without one.
 pub fn empty(ctx: &Ctx, project: &Project, herdr: &Core) -> Vec<Space> {
+    let mut threads = ThreadCache::new();
+    empty_with(ctx, project, herdr, &mut threads)
+}
+
+/// [`empty`] reusing a per-round [`ThreadCache`] so a ticker round does not
+/// re-scan and re-parse every project's thread records for every project whose
+/// `twins` check is true.
+pub fn empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mut ThreadCache) -> Vec<Space> {
     // A twin, or a thread Space, can only exist where a thread was placed
     // outside the home: without one, the cheap early return spares every
     // project's tick three lists it cannot need.
     let home_id = project.coordinator().map(|c| c.workspace_id).unwrap_or_default();
-    let recorded = thread::list(project);
-    let twins = recorded.iter().any(|t| !t.workspace_id.is_empty() && t.workspace_id != home_id);
+    let twins = threads.get(project).iter().any(|t| !t.workspace_id.is_empty() && t.workspace_id != home_id);
     if !twins {
         return Vec::new();
     }
@@ -65,15 +73,15 @@ pub fn empty(ctx: &Ctx, project: &Project, herdr: &Core) -> Vec<Space> {
         let Ok(other) = Project::load(&ctx.root, &slug) else {
             continue;
         };
-        for t in thread::list(&other).into_iter().filter(|t| t.status != Status::Resolved) {
+        for t in threads.get(&other).iter().filter(|t| t.status != Status::Resolved) {
             if !t.workspace_id.is_empty() {
-                in_use.push(t.workspace_id);
+                in_use.push(t.workspace_id.clone());
             }
             if !t.pane_id.is_empty() {
-                open_panes.push(t.pane_id);
+                open_panes.push(t.pane_id.clone());
             }
             if !t.tab_id.is_empty() {
-                open_tabs.push(t.tab_id);
+                open_tabs.push(t.tab_id.clone());
             }
             open_tab_labels.push(crate::labels::thread_tab_label(&t.id));
         }
@@ -171,6 +179,13 @@ fn forget(project: &Project, id: &str) {
     }
 }
 
+/// Outcome of [`close_empty_with`]: how many Spaces were closed and any errors.
+#[derive(Debug, Default)]
+pub struct CloseOutcome {
+    pub closed: usize,
+    pub errors: Vec<anyhow::Error>,
+}
+
 /// Closes `project`'s empty Spaces, one inbox item each. A Space kept because
 /// something is busy is retried on a later tick, silently.
 ///
@@ -181,6 +196,11 @@ fn forget(project: &Project, id: &str) {
 /// `docs/thread-space.md` §5). The lock is the cost of that: three `hc` listings
 /// (about 0.6s here) are held while a placement waits.
 pub fn close_empty(ctx: &Ctx, project: &Project, herdr: &Core) -> Vec<anyhow::Error> {
+    let mut threads = ThreadCache::new();
+    close_empty_with(ctx, project, herdr, &mut threads).errors
+}
+
+pub fn close_empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mut ThreadCache) -> CloseOutcome {
     let mut errors = Vec::new();
     let mut closed: Vec<Space> = Vec::new();
     {
@@ -188,13 +208,14 @@ pub fn close_empty(ctx: &Ctx, project: &Project, herdr: &Core) -> Vec<anyhow::Er
             Ok(lock) => lock,
             Err(error) => {
                 errors.push(error);
-                return errors;
+                return CloseOutcome { closed: 0, errors };
             }
         };
-        for space in empty(ctx, project, herdr) {
+        for space in empty_with(ctx, project, herdr, threads) {
             match close(herdr, &space) {
                 Ok(()) => {
                     forget(project, &space.id);
+                    threads.invalidate(&project.slug);
                     closed.push(space);
                 }
                 Err(error) if error.code == "workspace_group_close_required" => {}
@@ -202,11 +223,12 @@ pub fn close_empty(ctx: &Ctx, project: &Project, herdr: &Core) -> Vec<anyhow::Er
             }
         }
     }
+    let closed_count = closed.len();
     // The items go out after the lock is released: `inbox::write` takes it too.
     for space in closed {
         errors.extend(crate::inbox::write(project, "space", &space.id, "closed empty Space", &format!("closed empty Space {} ({})", space.label, space.id), "").err());
     }
-    errors
+    CloseOutcome { closed: closed_count, errors }
 }
 
 /// Closes the Space at `id` when it is still empty **now**, under the project
@@ -239,16 +261,30 @@ pub fn close_one(ctx: &Ctx, project: &Project, herdr: &Core, id: &str) -> anyhow
 /// alone is not this project's, and there is deliberately no second, laxer look
 /// after this one — that second look is how ten projects' ticks took turns
 /// renaming one Space (2026-11-20).
-pub fn sync_threads_label(project: &Project, herdr: &Core) {
-    let label = crate::labels::threads_space_label(&project.display_name());
+/// Syncs both the home Space's label and the thread Space's label using one
+/// `workspace_list()` call.
+pub fn sync_labels(project: &Project, herdr: &Core) {
     let Ok(workspaces) = herdr.workspace_list() else {
         return;
     };
-    let homes = crate::coordinator::coordinator_space_ids(project);
-    let Some(id) = crate::threads::threads_space(project, &workspaces, &[], &[], None).filter(|id| !homes.contains(id)) else {
+    sync_home_label_in(project, herdr, &workspaces);
+    sync_threads_label_in(project, herdr, &workspaces);
+}
+
+pub fn sync_threads_label(project: &Project, herdr: &Core) {
+    let Ok(workspaces) = herdr.workspace_list() else {
         return;
     };
-    if herdr.workspace_label(&id).unwrap_or_default() != label {
+    sync_threads_label_in(project, herdr, &workspaces);
+}
+
+fn sync_threads_label_in(project: &Project, herdr: &Core, workspaces: &[Workspace]) {
+    let label = crate::labels::threads_space_label(&project.display_name());
+    let homes = crate::coordinator::coordinator_space_ids(project);
+    let Some(id) = crate::threads::threads_space(project, workspaces, &[], &[], None).filter(|id| !homes.contains(id)) else {
+        return;
+    };
+    if workspaces.iter().find(|w| w.workspace_id == id).is_some_and(|w| w.label != label) {
         let _ = herdr.name_space(&id, &label);
     }
 }
@@ -257,7 +293,15 @@ pub fn sync_threads_label(project: &Project, herdr: &Core) {
 /// a name changed outside `herdr-projects rename` would otherwise leave the
 /// old label in the sidebar until the next `open`. Silent, so a ticker tick
 /// never prints.
+#[cfg(test)]
 pub fn sync_home_label(project: &Project, herdr: &Core) {
+    let Ok(workspaces) = herdr.workspace_list() else {
+        return;
+    };
+    sync_home_label_in(project, herdr, &workspaces);
+}
+
+fn sync_home_label_in(project: &Project, herdr: &Core, workspaces: &[Workspace]) {
     let Some(record) = project.coordinator() else {
         return;
     };
@@ -268,7 +312,7 @@ pub fn sync_home_label(project: &Project, herdr: &Core) {
         return;
     };
     let label = project::home_label(&settings.name, &project.slug);
-    if herdr.workspace_label(&record.workspace_id).unwrap_or_default() != label {
+    if workspaces.iter().find(|w| w.workspace_id == record.workspace_id).is_some_and(|w| w.label != label) {
         let _ = herdr.name_space(&record.workspace_id, &label);
     }
 }
@@ -332,5 +376,28 @@ mod tests {
 
         let calls = app.calls.borrow().clone();
         assert!(!calls.iter().any(|c| c.contains("space.rename")), "nothing to rename: {calls:?}");
+    }
+
+    #[test]
+    fn sync_labels_reuses_one_workspace_list_for_home_and_threads() {
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::project::create(root.path(), "REXA", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = FakeCore::new();
+        core.terminal("hpc-rexa", &dir, &[("hp_ws", "sp-home"), (L_WS_LABEL, "REXA")]);
+        core.terminal("hp-rexa-t1", &dir, &[("hp_ws", "sp-threads"), (L_WS_LABEL, "REXA Threads")]);
+        project
+            .update_coordinator(|c| {
+                c.socket = "fake-session".into();
+                c.workspace_id = "sp-home".into();
+                c.cwd = dir.clone();
+            })
+            .unwrap();
+
+        let herdr = Core::new("hc", "", &core);
+        sync_labels(&project, &herdr);
+
+        let ls_calls = core.calls.borrow().iter().filter(|c| c.as_str() == "hc --json ls").count();
+        assert_eq!(ls_calls, 1, "sync_labels must share one workspace_list call: {:?}", core.calls.borrow());
     }
 }

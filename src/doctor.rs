@@ -521,18 +521,18 @@ fn report(
         }
     }
 
-    // Orphans, as `sweep --dry-run` would list them.
-    {
-        let ctx = Ctx { env, root: root.to_path_buf(), config_dir: config_dir.to_path_buf(), runner, detached_ticker: false };
-        for slug in &slugs {
-            let Ok(project) = project::Project::load(root, slug) else {
-                continue;
-            };
-            let orphans = crate::sweep::find(&ctx, &project);
-            if !orphans.is_empty() {
-                let list: Vec<String> = orphans.iter().map(|o| o.describe()).collect();
-                check(&mut out, None, &format!("sweep {slug}"), format!("{}; `sweep {slug}` removes them", list.join("; ")));
-            }
+    // Orphans, as `sweep --dry-run` would list them, sharing one SessionCache
+    // across `sweep::find_with_cache` and the per-project health checks below.
+    let ctx = Ctx { env, root: root.to_path_buf(), config_dir: config_dir.to_path_buf(), runner, detached_ticker: false };
+    let mut sessions = crate::threads::SessionCache::new();
+    for slug in &slugs {
+        let Ok(project) = project::Project::load(root, slug) else {
+            continue;
+        };
+        let orphans = crate::sweep::find_with_cache(&ctx, &project, &mut sessions);
+        if !orphans.is_empty() {
+            let list: Vec<String> = orphans.iter().map(|o| o.describe()).collect();
+            check(&mut out, None, &format!("sweep {slug}"), format!("{}; `sweep {slug}` removes them", list.join("; ")));
         }
     }
 
@@ -551,7 +551,7 @@ fn report(
         // With no usable record, the agents the ticker would discover: the
         // ones working in the project folder in this session.
         let (record, mut notes) = match project.coordinator() {
-            Some(record) if crate::core::session_alive(&bin, &record.socket, runner) => (Some(record), Vec::new()),
+            Some(record) if sessions.for_socket(&ctx, &record.socket).is_some() => (Some(record), Vec::new()),
             Some(record) => (None, vec![format!("recorded session `{}` no longer runs", record.socket)]),
             None => (None, Vec::new()),
         };
@@ -564,13 +564,15 @@ fn report(
                 continue;
             }
         };
-        let herdr = Core::new(&bin, &socket, runner);
-        match (herdr.pane_list(), herdr.agent_list()) {
-            (Ok(panes), Ok(agents)) => {
+        match sessions.for_socket(&ctx, &socket) {
+            Some(view) => {
+                let herdr = &view.herdr;
+                let panes = &view.panes;
+                let agents = &view.agents;
                 let dir = project.canonical_dir().to_string_lossy().into_owned();
-                let coordinators = coordinator_rows(&project, record.as_ref(), &agents, &dir);
+                let coordinators = coordinator_rows(&project, record.as_ref(), agents, &dir);
                 if let Some(record) = &record {
-                    let workspace = crate::coordinator::workspace_open(record, &panes);
+                    let workspace = crate::coordinator::workspace_open(record, panes);
                     notes.push(format!("socket {}; workspace {} {}", record.socket, record.workspace_id, if workspace { "open" } else { "closed" }));
                 }
                 if coordinators.is_empty() {
@@ -580,7 +582,7 @@ fn report(
                     // prompt it again" is the whole 2026-11-18 incident.
                     if let Some(record) = &record
                         && !record.pane_id.is_empty()
-                        && let fate = crate::coordinator::fate(&herdr, &project, record, &agents, &crate::lanes::default_lane_id(&project))
+                        && let fate = crate::coordinator::fate(herdr, &project, record, agents, &crate::lanes::default_lane_id(&project))
                         && !matches!(fate, crate::coordinator::Fate::Running)
                     {
                         let detail = match &fate {
@@ -615,17 +617,17 @@ fn report(
                     &label,
                     notes.join("; "),
                 );
-                for (status, note) in sync_coordinator_names(&herdr, &project, app_view.as_ref(), record.as_ref(), fix, runner) {
+                for (status, note) in sync_coordinator_names(herdr, &project, app_view.as_ref(), record.as_ref(), fix, runner) {
                     check(&mut out, status, &format!("names {slug}"), note);
                 }
                 // §5.4: a lane pane that is alive but unrecognizable is a
                 // warning, never a FAIL — the project still works, but the
                 // alternative is the silent stall this line exists to end.
-                for note in lane_notes(&project, &agents) {
+                for note in lane_notes(&project, agents) {
                     check(&mut out, None, &format!("lanes {slug}"), note);
                 }
             }
-            (Err(error), _) | (_, Err(error)) => check(&mut out, None, &label, format!("session at {socket} unreachable: {error}")),
+            None => check(&mut out, None, &label, format!("session at {socket} unreachable")),
         }
     }
 

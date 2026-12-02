@@ -96,6 +96,14 @@ const RE_NUDGE_KINDS: [&str; 4] = ["thread-state", "routine", AUDIT_KIND, "hando
 /// whose open threads name no pull request yet — the one stage that could still
 /// stretch a ticker round to its worst case. Widened 120 → 300 on 2026-11-23.
 pub const PR_INTERVAL_SECS: i64 = 300;
+/// Maximum deterministic per-project jitter added to [`PR_INTERVAL_SECS`] so
+/// projects do not all poll `gh` in the same ticker round.
+pub const PR_JITTER_SECS: i64 = 120;
+/// Minimum interval between routine `spaces::close_empty` scans when the
+/// project's open thread count has not changed and nothing was closed last time.
+pub const SPACE_CHECK_INTERVAL_SECS: i64 = 300;
+/// Minimum interval between `inbox::prune_done` sweeps per project (1 hour).
+pub const INBOX_PRUNE_INTERVAL_SECS: i64 = 3600;
 /// A merged thread whose agent is not busy, reports no progress and wrote no
 /// report since the merge is resolved after this long.
 pub const MERGE_GRACE_SECS: i64 = 600;
@@ -589,6 +597,12 @@ pub fn interrupt_long_turns(project: &Project, state: &mut State, settings: &Set
         let Some(secs) = turn_clock(state, &pane.pane_id, now).and_then(|clock| clock.working_secs) else {
             continue;
         };
+        // Do not read the screen every 15s for ordinary short turns: only start
+        // watching once the turn approaches `limit` within `REPEAT_WINDOW_SECS`,
+        // which still captures the full repeat window before `limit` is reached.
+        if secs < limit.saturating_sub(REPEAT_WINDOW_SECS) {
+            continue;
+        }
         // Read before the limit is applied: "unchanged for ten minutes" only
         // means something if the screen was watched from the start of the
         // turn, and a pane first seen past its limit would be judged on a
@@ -1095,6 +1109,102 @@ pub struct HeldLog {
     pub logged_text: Option<String>,
 }
 
+/// Per-round snapshot of each project's thread list, keyed by project slug.
+/// Built lazily on first read per project in a round and updated/invalidated on
+/// write paths so a round parses each project's `.toml` files once instead of
+/// ~12 times (and `spaces::empty` reuses the same snapshot across projects).
+#[derive(Debug, Default)]
+pub struct ThreadCache {
+    by_slug: BTreeMap<String, Vec<Thread>>,
+}
+
+impl ThreadCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&mut self, project: &Project) -> &[Thread] {
+        self.by_slug
+            .entry(project.slug.clone())
+            .or_insert_with(|| thread::list(project))
+            .as_slice()
+    }
+
+    pub fn clone_list(&mut self, project: &Project) -> Vec<Thread> {
+        self.get(project).to_vec()
+    }
+
+    pub fn open(&mut self, project: &Project) -> Vec<Thread> {
+        self.get(project)
+            .iter()
+            .filter(|t| matches!(t.status, Status::Open | Status::Starting))
+            .cloned()
+            .collect()
+    }
+
+    pub fn put_thread(&mut self, slug: &str, updated: Thread) {
+        let Some(list) = self.by_slug.get_mut(slug) else {
+            return;
+        };
+        match list.iter_mut().find(|t| t.id == updated.id) {
+            Some(slot) => *slot = updated,
+            None => {
+                list.push(updated);
+                list.sort_by(|a, b| a.id.cmp(&b.id));
+            }
+        }
+    }
+
+    pub fn invalidate(&mut self, slug: &str) {
+        self.by_slug.remove(slug);
+    }
+}
+
+/// Deterministic jitter offset in `0..PR_JITTER_SECS` derived from a project
+/// slug via FNV-1a, scattering 5-minute PR polls across ticker rounds.
+pub fn pr_jitter_secs(slug: &str) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in slug.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash % (PR_JITTER_SECS as u64)) as i64
+}
+
+/// Cached `stuck::retry_failure` screen check result for one thread pane at a
+/// specific `(state_change_seq, state)` pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StuckCheck {
+    pub seq: u64,
+    pub state: String,
+    pub line: Option<String>,
+}
+
+/// Per-project throttle state for `spaces::close_empty`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpaceCheck {
+    pub open_count: usize,
+    pub last_closed: bool,
+    pub checked_at: jiff::Timestamp,
+}
+
+/// Whether `spaces::close_empty` should run a full scan for a project on this
+/// tick: on first sight, whenever the open thread count changed, whenever the
+/// previous check closed a Space, or after [`SPACE_CHECK_INTERVAL_SECS`].
+pub fn should_check_empty_spaces(prev: Option<SpaceCheck>, open_count: usize, now: jiff::Timestamp) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    prev.open_count != open_count
+        || prev.last_closed
+        || now.as_second() - prev.checked_at.as_second() >= SPACE_CHECK_INTERVAL_SECS
+}
+
+/// Whether `inbox::prune_done` should run for a project on this tick.
+pub fn should_prune_inbox_done(last: Option<jiff::Timestamp>, now: jiff::Timestamp) -> bool {
+    last.is_none_or(|then| now.as_second() - then.as_second() >= INBOX_PRUNE_INTERVAL_SECS)
+}
+
 /// What the ticker process remembers between ticks (not persisted).
 pub struct Memory {
     pub started: jiff::Timestamp,
@@ -1105,6 +1215,16 @@ pub struct Memory {
     pub tick: u64,
     /// project slug -> nudge-held log debounce state.
     pub nudge_held: std::collections::HashMap<String, HeldLog>,
+    /// `(host, repo)` -> `(fetched_at, open own PR numbers)` cached for
+    /// [`PR_INTERVAL_SECS`] so `other_pr_open` does not bypass PR throttling.
+    pub open_own_prs: std::collections::HashMap<(String, String), (jiff::Timestamp, BTreeSet<u32>)>,
+    /// `"{slug}\0{thread_id}"` -> last `stuck::retry_failure` screen check so
+    /// idle panes are not re-read every 15s while `(state_change_seq, state)` is unchanged.
+    pub stuck_screen: std::collections::HashMap<String, StuckCheck>,
+    /// project slug -> last `spaces::close_empty` check state.
+    pub space_checks: std::collections::HashMap<String, SpaceCheck>,
+    /// project slug -> last `inbox::prune_done` timestamp.
+    pub last_inbox_prune: std::collections::HashMap<String, jiff::Timestamp>,
 }
 
 impl Memory {
@@ -1117,6 +1237,10 @@ impl Memory {
             outage_secs: ctx.env.var("HERDR_PROJECTS_OUTAGE_SECS").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_OUTAGE_SECS),
             tick: 0,
             nudge_held: Default::default(),
+            open_own_prs: Default::default(),
+            stuck_screen: Default::default(),
+            space_checks: Default::default(),
+            last_inbox_prune: Default::default(),
         }
     }
 
@@ -1148,10 +1272,23 @@ pub fn thread_label(t: &Thread) -> String {
 
 /// Step 1's inbox items, written after the copies so a Ready for review item
 /// always points at a home copy that exists.
+#[cfg(test)]
 pub fn write_thread_items(project: &Project, state: &mut State, transitions: &[Transition], session_lost: bool, copy_notes: &BTreeMap<String, Vec<String>>) -> Result<()> {
+    let mut threads = ThreadCache::new();
+    write_thread_items_with(project, state, transitions, session_lost, copy_notes, &mut threads)
+}
+
+pub fn write_thread_items_with(
+    project: &Project,
+    state: &mut State,
+    transitions: &[Transition],
+    session_lost: bool,
+    copy_notes: &BTreeMap<String, Vec<String>>,
+    threads: &mut ThreadCache,
+) -> Result<()> {
     if session_lost {
         if !state.session_item_written {
-            let open = thread::list(project).iter().filter(|t| t.status == Status::Open).count();
+            let open = threads.get(project).iter().filter(|t| t.status == Status::Open).count();
             inbox::write(project, "session", "session", "herdr session restarted", &format!("herdr session restarted; {open} threads need `thread restart`, and the coordinator needs `open`"), "")?;
             state.session_item_written = true;
         }
@@ -1163,7 +1300,7 @@ pub fn write_thread_items(project: &Project, state: &mut State, transitions: &[T
         if !matches!(change.to, Group::WaitingOnYou | Group::Landing | Group::Idle) {
             continue;
         }
-        let Ok(t) = thread::load(project, &change.id) else {
+        let Some(t) = threads.get(project).iter().find(|t| t.id == change.id).cloned().or_else(|| thread::load(project, &change.id).ok()) else {
             continue;
         };
         let mut summary = format!("{} is now {} ({})", thread_label(&t), change.to.label(), change.note);
@@ -1185,7 +1322,7 @@ pub fn write_thread_items(project: &Project, state: &mut State, transitions: &[T
 
     // Ready for review: once per report hash, so an agent that goes back and
     // forth between working and idle on an unchanged report produces nothing.
-    for t in thread::list(project) {
+    for t in threads.clone_list(project) {
         if t.status != Status::Open || t.report_hash.is_empty() || t.report_hash == t.last_review_item_hash {
             continue;
         }
@@ -1198,7 +1335,8 @@ pub fn write_thread_items(project: &Project, state: &mut State, transitions: &[T
         }
         inbox::write_in(project, &inbox::lane_of_thread(project, &t.id), "thread-state", &t.id, "new report", &summary, "")?;
         let hash = t.report_hash.clone();
-        thread::update(project, &t.id, |t| t.last_review_item_hash = hash)?;
+        let updated = thread::update(project, &t.id, |t| t.last_review_item_hash = hash)?;
+        threads.put_thread(&project.slug, updated);
     }
     Ok(())
 }
@@ -1305,11 +1443,16 @@ pub fn write_stuck_items(project: &Project, state: &mut State, stuck: &[Stuck]) 
 /// before a turn ends is the normal flow) and the idle must age
 /// [`IDLE_NOTE_AFTER_SECS`]. Waiting-on-you threads are skipped: their own
 /// transitions already report them.
+#[cfg(test)]
 pub fn write_idle_notes(project: &Project, state: &mut State, now: jiff::Timestamp) -> Result<()> {
     let threads = thread::list(project);
+    write_idle_notes_with(project, state, now, &threads)
+}
+
+pub fn write_idle_notes_with(project: &Project, state: &mut State, now: jiff::Timestamp, threads: &[Thread]) -> Result<()> {
     state.idle_noted.retain(|id, _| threads.iter().any(|t| &t.id == id));
     state.working_report.retain(|id, _| threads.iter().any(|t| &t.id == id));
-    for t in &threads {
+    for t in threads {
         if t.status != Status::Open || t.prompt_pending {
             continue;
         }
@@ -1863,12 +2006,18 @@ pub fn write_lane_duplicate_items(project: &Project, state: &mut State) -> Resul
 /// idle non-default coordinator tab stays silent without touching `lanes.json`,
 /// and clears any prior dedup entry for that lane so later work landing in it
 /// while its terminal is still gone alerts once.
+#[cfg(test)]
 pub fn write_coordinator_lost_items(project: &Project, state: &mut State, lost: &BTreeMap<String, String>) -> Result<()> {
+    let threads = thread::list(project);
+    write_coordinator_lost_items_with(project, state, lost, &threads)
+}
+
+pub fn write_coordinator_lost_items_with(project: &Project, state: &mut State, lost: &BTreeMap<String, String>, threads: &[Thread]) -> Result<()> {
     state.coordinator_lost.retain(|lane, _| lost.contains_key(lane));
     let split = crate::lanes::split_in_use(project);
     let default_lane = crate::lanes::default_lane_id(project);
     for (lane, detail) in lost {
-        if split && lane != &default_lane && !lane_has_work(project, lane) {
+        if split && lane != &default_lane && !lane_has_work(project, lane, threads) {
             state.coordinator_lost.remove(lane);
             continue;
         }
@@ -1885,9 +2034,9 @@ pub fn write_coordinator_lost_items(project: &Project, state: &mut State, lost: 
 /// Whether a non-default lane currently has work that would stall without its
 /// coordinator: at least one active (`Open` or `Starting`) thread belonging to
 /// it, or at least one unhandled inbox item addressed to it.
-fn lane_has_work(project: &Project, lane: &str) -> bool {
-    let has_active_thread = thread::list(project)
-        .into_iter()
+fn lane_has_work(project: &Project, lane: &str, threads: &[Thread]) -> bool {
+    let has_active_thread = threads
+        .iter()
         .any(|t| matches!(t.status, Status::Open | Status::Starting) && t.lane == lane);
     if has_active_thread {
         return true;
@@ -1966,14 +2115,28 @@ pub fn pr_routine_prompt(name: &str, body: &str, url: &str, events: &[&str], sum
     format!("[hp routine {name}] Your pull request {url} changed: {}.\n\n{}", facts.join("; "), body.trim())
 }
 
+#[cfg(test)]
 pub fn pull_requests(ctx: &Ctx, project: &Project, state: &mut State, memory: &mut Memory, now: jiff::Timestamp) -> Vec<anyhow::Error> {
+    let mut threads = ThreadCache::new();
+    pull_requests_with(ctx, project, state, memory, now, &mut threads)
+}
+
+pub fn pull_requests_with(
+    ctx: &Ctx,
+    project: &Project,
+    state: &mut State,
+    memory: &mut Memory,
+    now: jiff::Timestamp,
+    thread_cache: &mut ThreadCache,
+) -> Vec<anyhow::Error> {
     let mut errors = Vec::new();
-    if thread::seconds_since(&state.last_pr_check, now) < PR_INTERVAL_SECS && !state.last_pr_check.is_empty() {
+    let interval = PR_INTERVAL_SECS + pr_jitter_secs(&project.slug);
+    if thread::seconds_since(&state.last_pr_check, now) < interval && !state.last_pr_check.is_empty() {
         return errors;
     }
     state.last_pr_check = now.to_string();
 
-    let threads = thread::list(project);
+    let threads = thread_cache.clone_list(project);
     // Every branch this check would have asked `gh` about, per origin, asked in
     // one call each: a per-thread `gh pr list --head` is three seconds of
     // network, and one project can have several threads that name no pull
@@ -1982,7 +2145,7 @@ pub fn pull_requests(ctx: &Ctx, project: &Project, state: &mut State, memory: &m
     let mut lookups: std::collections::BTreeMap<String, Result<std::collections::BTreeMap<String, String>, String>> = Default::default();
     let mut looked = false;
 
-    for t in threads {
+    for t in &threads {
         if t.status != Status::Open {
             continue;
         }
@@ -1993,7 +2156,7 @@ pub fn pull_requests(ctx: &Ctx, project: &Project, state: &mut State, memory: &m
             Err(note) => {
                 if state.pr_line_noted.get(&t.id) != Some(&t.report_hash) {
                     state.pr_line_noted.insert(t.id.clone(), t.report_hash.clone());
-                    errors.extend(inbox::write_in(project, &inbox::lane_of_thread(project, &t.id), "pr", &t.id, "bad PR: line", &format!("{}: {note}", thread_label(&t)), "").err());
+                    errors.extend(inbox::write_in(project, &inbox::lane_of_thread(project, &t.id), "pr", &t.id, "bad PR: line", &format!("{}: {note}", thread_label(t)), "").err());
                 }
                 String::new()
             }
@@ -2006,7 +2169,7 @@ pub fn pull_requests(ctx: &Ctx, project: &Project, state: &mut State, memory: &m
         } else if t.kind == thread::Kind::Worktree {
             if !looked {
                 looked = true;
-                for (origin, branches) in open_branches(project) {
+                for (origin, branches) in open_branches(&threads) {
                     let answer = pr::find_by_branch_many(ctx.runner, &origin, &branches).map_err(|error| format!("{error:#}"));
                     lookups.insert(origin, answer);
                 }
@@ -2030,7 +2193,10 @@ pub fn pull_requests(ctx: &Ctx, project: &Project, state: &mut State, memory: &m
         };
         if url != t.pr {
             let new_url = url.clone();
-            errors.extend(thread::update(project, &t.id, |t| t.pr = new_url).err());
+            match thread::update(project, &t.id, |t| t.pr = new_url) {
+                Ok(updated) => thread_cache.put_thread(&project.slug, updated),
+                Err(error) => errors.push(error),
+            }
         }
         if url.is_empty() {
             continue;
@@ -2051,7 +2217,7 @@ pub fn pull_requests(ctx: &Ctx, project: &Project, state: &mut State, memory: &m
             Ok(pr::Checked::Ignored(reason)) => {
                 if state.pr_ignored.get(&t.id) != Some(&url) {
                     state.pr_ignored.insert(t.id.clone(), url.clone());
-                    errors.extend(inbox::write_in(project, &inbox::lane_of_thread(project, &t.id), "pr", &t.id, "PR ignored", &format!("{}: the pull request in its report is ignored: {reason}", thread_label(&t)), "").err());
+                    errors.extend(inbox::write_in(project, &inbox::lane_of_thread(project, &t.id), "pr", &t.id, "PR ignored", &format!("{}: the pull request in its report is ignored: {reason}", thread_label(t)), "").err());
                 }
             }
             Ok(pr::Checked::Summary(summary)) => {
@@ -2060,17 +2226,20 @@ pub fn pull_requests(ctx: &Ctx, project: &Project, state: &mut State, memory: &m
                     continue;
                 }
                 let (pr_state, pr_review) = (summary.state.clone(), summary.review_decision.clone());
-                errors.extend(thread::update(project, &t.id, |t| {
+                match thread::update(project, &t.id, |t| {
                     t.pr_state = pr_state;
                     t.pr_review = pr_review;
-                }).err());
+                }) {
+                    Ok(updated) => thread_cache.put_thread(&project.slug, updated),
+                    Err(error) => errors.push(error),
+                }
                 let change = pr::describe_change(old.as_ref(), &summary);
                 if memory.gh_login.is_none() {
                     memory.gh_login = pr::own_login(ctx.runner, &t.origin);
                 }
                 let events = pr_events(old.as_ref(), &summary, memory.gh_login.as_deref());
-                errors.extend(inbox::write_in(project, &inbox::lane_of_thread(project, &t.id), "pr", &t.id, pr_event(&events, &summary), &format!("{}: pull request {change}", thread_label(&t)), "").err());
-                errors.extend(fire_pr_routines(ctx, project, &t, &url, &events, &summary));
+                errors.extend(inbox::write_in(project, &inbox::lane_of_thread(project, &t.id), "pr", &t.id, pr_event(&events, &summary), &format!("{}: pull request {change}", thread_label(t)), "").err());
+                errors.extend(fire_pr_routines(ctx, project, t, &url, &events, &summary));
                 state.prs.insert(t.id.clone(), summary);
             }
         }
@@ -2087,10 +2256,10 @@ fn gh_worked(project: &Project, memory: &mut Memory, now: jiff::Timestamp, error
 /// The branches of a project's open worktree threads that name no pull request
 /// yet, per origin: what one batched `gh pr list` answers for
 /// (`pr::find_by_branch_many`).
-fn open_branches(project: &Project) -> std::collections::BTreeMap<String, Vec<String>> {
+fn open_branches(threads: &[Thread]) -> std::collections::BTreeMap<String, Vec<String>> {
     let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-    for t in thread::list(project) {
-        if t.status != Status::Open || t.kind != thread::Kind::Worktree || t.branch.is_empty() || t.origin.is_empty() {
+    for t in threads {
+        if t.status != Status::Open || t.kind != thread::Kind::Worktree || !t.pr.is_empty() || t.branch.is_empty() || t.origin.is_empty() {
             continue;
         }
         out.entry(t.origin.clone()).or_default().push(t.branch.clone());
@@ -2153,21 +2322,35 @@ fn fire_pr_routines(ctx: &Ctx, project: &Project, t: &Thread, url: &str, events:
 /// merged thread is resolved only when its agent is neither working nor
 /// waiting on the user, it is finished (`merged_thread_may_resolve`), and no
 /// other pull request its report names is still open.
+#[cfg(test)]
 pub fn resolve_merged(ctx: &Ctx, project: &Project, state: &mut State, now: jiff::Timestamp) -> Vec<anyhow::Error> {
+    let mut threads = ThreadCache::new();
+    resolve_merged_with(ctx, project, state, None, now, &mut threads)
+}
+
+pub fn resolve_merged_with(
+    ctx: &Ctx,
+    project: &Project,
+    state: &mut State,
+    mut memory: Option<&mut Memory>,
+    now: jiff::Timestamp,
+    thread_cache: &mut ThreadCache,
+) -> Vec<anyhow::Error> {
     let mut errors = Vec::new();
-    let threads = thread::list(project);
+    let threads = thread_cache.clone_list(project);
     state.merged_seen.retain(|id, _| threads.iter().any(|t| t.id == *id && t.status == Status::Open));
     for t in threads {
         if t.status != Status::Open || !t.pr_state.eq_ignore_ascii_case("merged") {
             continue;
         }
         let seen = state.merged_seen.entry(t.id.clone()).or_insert_with(|| now.to_string()).clone();
-        if !merged_thread_may_resolve(&t, &seen, now) || other_pr_open(ctx, project, &t) {
+        if !merged_thread_may_resolve(&t, &seen, now) || other_pr_open(ctx, project, &t, memory.as_deref_mut(), now) {
             continue;
         }
         let head = state.prs.get(&t.id).map(|s| s.head_oid.clone()).unwrap_or_default();
         match resolve_after_copy(ctx, project, &t, "merged", head) {
-            Ok(_) => {
+            Ok(resolved) => {
+                thread_cache.put_thread(&project.slug, resolved);
                 state.merged_seen.remove(&t.id);
             }
             Err(error) => errors.push(error),
@@ -2198,18 +2381,44 @@ fn merged_thread_may_resolve(t: &Thread, seen: &str, now: jiff::Timestamp) -> bo
 
 /// Whether a pull request the thread's report names, other than its tracked
 /// one, is open and was opened by the `gh` user. A `gh` failure counts as
-/// open: the next pass asks again.
-fn other_pr_open(ctx: &Ctx, project: &Project, t: &Thread) -> bool {
+/// open: the next pass asks again. Results are cached per `(host, repo)` in
+/// `memory` for [`PR_INTERVAL_SECS`] so `resolve_merged` does not call
+/// `gh pr list` every 15s.
+fn other_pr_open(ctx: &Ctx, project: &Project, t: &Thread, mut memory: Option<&mut Memory>, now: jiff::Timestamp) -> bool {
     let report = std::fs::read_to_string(thread::home_report_path(project, &t.id)).unwrap_or_default();
-    pr::report_refs(&report, &t.origin, &t.pr)
-        .iter()
-        .any(|(repo, named)| pr::open_own_numbers(ctx.runner, repo, &pr::host_of(&t.origin)).map_or(true, |open| !open.is_disjoint(named)))
+    let host = pr::host_of(&t.origin);
+    for (repo, named) in pr::report_refs(&report, &t.origin, &t.pr) {
+        let key = (host.clone(), repo.clone());
+        let open = if let Some(mem) = memory.as_deref_mut() {
+            let cached = mem
+                .open_own_prs
+                .get(&key)
+                .filter(|(fetched_at, _)| now.as_second() - fetched_at.as_second() < PR_INTERVAL_SECS)
+                .map(|(_, numbers)| numbers.clone());
+            match cached {
+                Some(numbers) => Ok(numbers),
+                None => match pr::open_own_numbers(ctx.runner, &repo, &host) {
+                    Ok(numbers) => {
+                        mem.open_own_prs.insert(key, (now, numbers.clone()));
+                        Ok(numbers)
+                    }
+                    Err(error) => Err(error),
+                },
+            }
+        } else {
+            pr::open_own_numbers(ctx.runner, &repo, &host)
+        };
+        if open.map_or(true, |open| !open.is_disjoint(&named)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Auto-resolve and resolve-on-merge: the final copy first; if it fails the
 /// thread is not resolved and the next tick tries again. `merged_head` is the
 /// merged pull request's head commit (empty when there is none).
-fn resolve_after_copy(ctx: &Ctx, project: &Project, t: &Thread, reason: &str, merged_head: String) -> Result<bool> {
+fn resolve_after_copy(ctx: &Ctx, project: &Project, t: &Thread, reason: &str, merged_head: String) -> Result<Thread> {
     // Items about this thread that exist now are answered by the resolve
     // below; ones it writes itself are newer and stay (see `threads::resolve`).
     let started = project::now();
@@ -2247,7 +2456,7 @@ fn resolve_after_copy(ctx: &Ctx, project: &Project, t: &Thread, reason: &str, me
     // Never a silent clean close: a resolve that left the agent running is an
     // error the ticker logs and an item the coordinator sees.
     threads::report_stray(project, &t.id, &resolved, cleaned.stray)?;
-    Ok(true)
+    Ok(resolved)
 }
 
 /// How long an item about a resolved thread may stay in the inbox before the
@@ -2275,11 +2484,17 @@ pub const RESOLVED_ITEM_AFTER_SECS: i64 = 2 * RE_NUDGE_EVERY_SECS;
 /// no action left, its pull request's url and state stay in the thread record
 /// and the report, and the item itself is still readable in `inbox/done/` for
 /// [`DONE_RETENTION_DAYS`].
+#[cfg(test)]
 pub fn archive_items_of_resolved_threads(project: &Project, now: jiff::Timestamp) -> Result<Vec<(String, String)>> {
-    let resolved: BTreeSet<String> = thread::list(project)
-        .into_iter()
+    let threads = thread::list(project);
+    archive_items_of_resolved_threads_with(project, now, &threads)
+}
+
+pub fn archive_items_of_resolved_threads_with(project: &Project, now: jiff::Timestamp, threads: &[Thread]) -> Result<Vec<(String, String)>> {
+    let resolved: BTreeSet<String> = threads
+        .iter()
         .filter(|t| t.status == Status::Resolved)
-        .map(|t| t.id)
+        .map(|t| t.id.clone())
         .collect();
     if resolved.is_empty() {
         return Ok(Vec::new());
@@ -2301,13 +2516,26 @@ pub fn archive_items_of_resolved_threads(project: &Project, now: jiff::Timestamp
 /// Step 4. Measured from the later of the last state change, the last report
 /// change and the time this ticker process started, so a ticker that was down
 /// for a week does not resolve everything at once.
+#[cfg(test)]
 pub fn auto_resolve(ctx: &Ctx, project: &Project, settings: &Settings, memory: &Memory, now: jiff::Timestamp) -> Vec<anyhow::Error> {
+    let mut threads = ThreadCache::new();
+    auto_resolve_with(ctx, project, settings, memory, now, &mut threads)
+}
+
+pub fn auto_resolve_with(
+    ctx: &Ctx,
+    project: &Project,
+    settings: &Settings,
+    memory: &Memory,
+    now: jiff::Timestamp,
+    thread_cache: &mut ThreadCache,
+) -> Vec<anyhow::Error> {
     let mut errors = Vec::new();
     let limit = i64::from(settings.auto_resolve_days) * 86_400;
     if limit == 0 {
         return errors;
     }
-    for t in thread::list(project) {
+    for t in thread_cache.clone_list(project) {
         if t.status != Status::Open || t.last_group != Group::Idle.token() {
             continue;
         }
@@ -2321,8 +2549,9 @@ pub fn auto_resolve(ctx: &Ctx, project: &Project, settings: &Settings, memory: &
         if since_thread.min(since_ticker_start) < limit {
             continue;
         }
-        if let Err(error) = resolve_after_copy(ctx, project, &t, "auto", String::new()) {
-            errors.push(error);
+        match resolve_after_copy(ctx, project, &t, "auto", String::new()) {
+            Ok(resolved) => thread_cache.put_thread(&project.slug, resolved),
+            Err(error) => errors.push(error),
         }
     }
     errors
@@ -2370,12 +2599,25 @@ pub struct NoprPass {
 /// `worktree` thread's local branch has nothing on it by construction, so it is
 /// deleted after the resolve instead of being left behind; a branch git refuses
 /// to delete is kept with one warning line, never as an error.
+#[cfg(test)]
 pub fn auto_resolve_nopr(ctx: &Ctx, project: &Project, settings: &Settings, state: &mut State, now: jiff::Timestamp) -> NoprPass {
+    let mut threads = ThreadCache::new();
+    auto_resolve_nopr_with(ctx, project, settings, state, now, &mut threads)
+}
+
+pub fn auto_resolve_nopr_with(
+    ctx: &Ctx,
+    project: &Project,
+    settings: &Settings,
+    state: &mut State,
+    now: jiff::Timestamp,
+    thread_cache: &mut ThreadCache,
+) -> NoprPass {
     let mut pass = NoprPass::default();
     let Some(window) = settings.auto_resolve_nopr.secs() else {
         return pass;
     };
-    let threads = thread::list(project);
+    let threads = thread_cache.clone_list(project);
     // Records about threads this project no longer has would age for ever.
     // A resolved record stays (that is what keeps a reopened thread marked).
     state.nopr_steady.retain(|id, _| threads.iter().any(|t| t.id == *id));
@@ -2403,7 +2645,8 @@ pub fn auto_resolve_nopr(ctx: &Ctx, project: &Project, settings: &Settings, stat
             continue;
         }
         match resolve_after_copy(ctx, project, &t, "auto-nopr", String::new()) {
-            Ok(_) => {
+            Ok(resolved) => {
+                thread_cache.put_thread(&project.slug, resolved);
                 // The ordinary resolve keeps a branch no pull request vouched
                 // for; this thread never had one, so the empty branch it leaves
                 // is collected with it. After the resolve, because only then is
@@ -2566,17 +2809,25 @@ fn prompt_items_in(project: &Project, lane: Option<&str>) -> Vec<inbox::Item> {
 
 #[cfg(test)]
 fn prompt_threads(project: &Project) -> BTreeSet<String> {
-    prompt_threads_in(project, None)
+    prompt_threads_in(project, None, None)
 }
 
-fn prompt_threads_in(project: &Project, lane: Option<&str>) -> BTreeSet<String> {
+fn prompt_threads_in(project: &Project, lane: Option<&str>, cached: Option<&[Thread]>) -> BTreeSet<String> {
     let scope = crate::lanes::split_in_use(project).then(|| {
         let default_lane = crate::lanes::default_lane_id(project);
         let lane = lane.map(str::to_string).unwrap_or_else(|| default_lane.clone());
         crate::lanes::Scope { lane, default_lane }
     });
+    let owned;
+    let list: &[Thread] = match cached {
+        Some(list) => list,
+        None => {
+            owned = thread::list(project);
+            &owned
+        }
+    };
     let mut threads = BTreeSet::new();
-    for t in thread::list(project).into_iter().filter(|t| t.status != Status::Resolved) {
+    for t in list.iter().filter(|t| t.status != Status::Resolved) {
         if let Some(scope) = &scope
             && !scope.admits(&t.lane)
         {
@@ -2609,7 +2860,7 @@ pub fn routines(project: &Project, state: &mut State, coordinator: bool, project
     if coordinator {
         online.insert(crate::lanes::default_lane_id(project));
     }
-    routines_for_lanes(project, state, &online, project_md_error, now)
+    routines_for_lanes_with(project, state, &online, project_md_error, now, None)
 }
 
 /// Lane-aware routine pass: `online_lanes` holds the lane ids that currently
@@ -2617,12 +2868,24 @@ pub fn routines(project: &Project, state: &mut State, coordinator: bool, project
 /// coordinator is online). Supports `lane = "<id|name|label>"` and
 /// `lane = "all-open"` in routine front matter; unset `lane` preserves the
 /// exact default-lane behavior.
+#[cfg(test)]
 pub fn routines_for_lanes(
     project: &Project,
     state: &mut State,
     online_lanes: &BTreeSet<String>,
     project_md_error: Option<(String, String)>,
     now: &jiff::Zoned,
+) -> Vec<anyhow::Error> {
+    routines_for_lanes_with(project, state, online_lanes, project_md_error, now, None)
+}
+
+pub fn routines_for_lanes_with(
+    project: &Project,
+    state: &mut State,
+    online_lanes: &BTreeSet<String>,
+    project_md_error: Option<(String, String)>,
+    now: &jiff::Zoned,
+    cached_threads: Option<&[Thread]>,
 ) -> Vec<anyhow::Error> {
     let mut errors = Vec::new();
     let (routines, broken) = routine::load_all(project);
@@ -2739,7 +3002,7 @@ pub fn routines_for_lanes(
                 continue;
             }
             let hash = prompt_hash(r);
-            let threads = prompt_threads_in(project, scope_lane.as_deref());
+            let threads = prompt_threads_in(project, scope_lane.as_deref(), cached_threads);
             let items = prompt_items_in(project, scope_lane.as_deref());
             let prompt_changed = hash != entry.output_hash;
             let unseen_thread = threads.iter().any(|t| !entry.seen_threads.contains(t));
@@ -4390,13 +4653,114 @@ mod tests {
         assert_eq!(PR_INTERVAL_SECS, 300);
 
         let mut state = State { last_pr_check: "2026-11-23T10:00:00Z".into(), ..State::default() };
+        let jitter = pr_jitter_secs(&project.slug);
+        assert!((0..PR_JITTER_SECS).contains(&jitter));
         // 240 seconds in: still waiting, and the clock is left where it was.
         assert!(pull_requests(&ctx, &project, &mut state, &mut memory, at("2026-11-23T10:04:00Z")).is_empty());
         assert_eq!(state.last_pr_check, "2026-11-23T10:00:00Z");
-        // 301 seconds in: the check runs and records the new time.
-        assert!(pull_requests(&ctx, &project, &mut state, &mut memory, at("2026-11-23T10:05:01Z")).is_empty());
-        assert_eq!(state.last_pr_check, "2026-11-23T10:05:01Z");
+        // Past PR_INTERVAL_SECS + jitter: the check runs and records the new time.
+        let due = at("2026-11-23T10:00:00Z")
+            .checked_add(jiff::SignedDuration::from_secs(PR_INTERVAL_SECS + jitter + 1))
+            .unwrap();
+        assert!(pull_requests(&ctx, &project, &mut state, &mut memory, due).is_empty());
+        assert_eq!(state.last_pr_check, due.to_string());
         assert!(runner.calls.borrow().is_empty(), "a project with no open threads asks nothing: {:?}", runner.calls.borrow());
+    }
+
+    #[test]
+    fn interrupt_long_turns_skips_screen_reads_before_repeat_window_lead() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "rexa", vec![]).unwrap();
+        let pane = "hp-rexa-coordinator";
+        let core = crate::fake_hc::FakeCore::new();
+        core.terminal(pane, &project.canonical_dir().to_string_lossy(), &[("hp_agent", "hpc-rexa")]);
+        core.set_status(pane, "working");
+        core.set_turn(pane, 7);
+        core.set_screen(pane, "$ cargo build\n");
+        let hc = crate::core::Core::new("hc", "", &core);
+        let panes = [live_coordinator(pane, "working", 7, "2026-11-21T07:00:00Z")];
+        let mut state = turn_started_at(pane, "2026-11-21T07:00:00Z");
+
+        // 3 minutes into a 10-minute limit (< 7m): no screen read yet.
+        let stops = interrupt_long_turns(&project, &mut state, &Settings::default(), &hc, &panes, at("2026-11-21T07:03:00Z"));
+        assert!(stops.stopped.is_empty());
+        assert!(!core.calls.borrow().iter().any(|c| c.contains(" read ")), "too early to read screen: {:?}", core.calls.borrow());
+
+        // 7 minutes in (== limit - REPEAT_WINDOW_SECS): screen watching starts.
+        let stops = interrupt_long_turns(&project, &mut state, &Settings::default(), &hc, &panes, at("2026-11-21T07:07:00Z"));
+        assert!(stops.stopped.is_empty());
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains(" read ")).count(), 1);
+    }
+
+    #[test]
+    fn open_branches_excludes_threads_that_already_have_a_pr() {
+        let with_pr = Thread {
+            id: "t-0001".into(),
+            status: Status::Open,
+            kind: Kind::Worktree,
+            origin: "https://github.com/o/r.git".into(),
+            branch: "hp/demo/t-0001".into(),
+            pr: "https://github.com/o/r/pull/1".into(),
+            ..Thread::default()
+        };
+        let without_pr = Thread {
+            id: "t-0002".into(),
+            status: Status::Open,
+            kind: Kind::Worktree,
+            origin: "https://github.com/o/r.git".into(),
+            branch: "hp/demo/t-0002".into(),
+            pr: String::new(),
+            ..Thread::default()
+        };
+        let branches = open_branches(&[with_pr, without_pr]);
+        assert_eq!(branches.get("https://github.com/o/r.git"), Some(&vec!["hp/demo/t-0002".to_string()]));
+    }
+
+    #[test]
+    fn other_pr_open_caches_open_own_numbers_for_pr_interval() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let env = crate::paths::Env::for_test(root.path(), &[]);
+        let runner = FakeRunner::new();
+        runner.on("gh pr list", ok(r#"[{"number": 42}]"#));
+        let ctx = Ctx { env: &env, root: root.path().to_path_buf(), config_dir: root.path().join("cfg"), runner: &runner, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+
+        let t = Thread {
+            id: "t-0001".into(),
+            origin: "https://github.com/o/r.git".into(),
+            pr: "https://github.com/o/r/pull/10".into(),
+            ..Thread::default()
+        };
+        std::fs::create_dir_all(project.dir().join("threads")).unwrap();
+        std::fs::write(thread::home_report_path(&project, "t-0001"), "PR: https://github.com/o/r/pull/10\nSee also https://github.com/o/r/pull/42\n").unwrap();
+
+        let t0 = at("2026-11-23T10:00:00Z");
+        assert!(other_pr_open(&ctx, &project, &t, Some(&mut memory), t0));
+        assert_eq!(runner.count("gh pr list"), 1);
+
+        // 15 seconds later: served from Memory cache without calling `gh pr list`.
+        assert!(other_pr_open(&ctx, &project, &t, Some(&mut memory), at("2026-11-23T10:00:15Z")));
+        assert_eq!(runner.count("gh pr list"), 1);
+
+        // After PR_INTERVAL_SECS (300s): refreshes via `gh pr list`.
+        assert!(other_pr_open(&ctx, &project, &t, Some(&mut memory), at("2026-11-23T10:05:00Z")));
+        assert_eq!(runner.count("gh pr list"), 2);
+    }
+
+    #[test]
+    fn space_check_and_inbox_prune_throttling() {
+        let t0 = at("2026-11-23T10:00:00Z");
+        assert!(should_check_empty_spaces(None, 2, t0));
+        let prev = SpaceCheck { open_count: 2, last_closed: false, checked_at: t0 };
+        assert!(!should_check_empty_spaces(Some(prev), 2, at("2026-11-23T10:02:00Z")));
+        assert!(should_check_empty_spaces(Some(prev), 1, at("2026-11-23T10:02:00Z")), "open count changed");
+        assert!(should_check_empty_spaces(Some(SpaceCheck { last_closed: true, ..prev }), 2, at("2026-11-23T10:00:15Z")), "closed last time");
+        assert!(should_check_empty_spaces(Some(prev), 2, at("2026-11-23T10:05:00Z")), "5 minutes elapsed");
+
+        assert!(should_prune_inbox_done(None, t0));
+        assert!(!should_prune_inbox_done(Some(t0), at("2026-11-23T10:59:59Z")));
+        assert!(should_prune_inbox_done(Some(t0), at("2026-11-23T11:00:00Z")));
     }
 
     /// The two records the new rule keeps go through the pre-lanes
