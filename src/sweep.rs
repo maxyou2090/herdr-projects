@@ -143,7 +143,7 @@ pub fn find(ctx: &Ctx, project: &Project) -> Vec<Orphan> {
     }
 
     if let Some(view) = &view {
-        orphans.extend(crate::spaces::empty(ctx, project, &view.herdr, true).into_iter().map(Orphan::Space));
+        orphans.extend(crate::spaces::empty(ctx, project, &view.herdr).into_iter().map(Orphan::Space));
     }
 
     let limit = std::time::Duration::from_secs(u64::from(crate::steps::DONE_RETENTION_DAYS as u32) * 86_400);
@@ -193,7 +193,7 @@ fn remove(ctx: &Ctx, project: &Project, orphan: &Orphan) -> Result<()> {
             // Judged again under the project lock: the listing this came from can
             // be minutes old, and a `thread start` may have placed a tab there
             // since.
-            if crate::spaces::close_one(ctx, project, &view.herdr, &space.id, true)? {
+            if crate::spaces::close_one(ctx, project, &view.herdr, &space.id)? {
                 Ok(())
             } else {
                 bail!("no longer empty; something is in it now")

@@ -42,8 +42,8 @@ enum Command {
         /// The project's name: it makes the slug (its folder) and, humanized
         /// when it is slug-like, the name every Space, row and brief shows
         name: String,
-        /// A repository, as PATH or PATH@MACHINE; repeatable
-        #[arg(long = "repo", value_name = "PATH[@MACHINE]")]
+        /// A repository path; repeatable
+        #[arg(long = "repo", value_name = "PATH")]
         repos: Vec<String>,
         /// The project's default thread profile (default: thread_profile in [defaults] of config.toml, else claude)
         #[arg(long, value_name = "NAME")]
@@ -248,7 +248,7 @@ enum TaskCommand {
         /// The list: a shared `## <list>` heading, or with --lane the part after `<lane>/`
         list: String,
         title: String,
-        /// The owner, in TASKS.md's existing syntax: me, PROFILE, @MACHINE or PROFILE@MACHINE
+        /// The owner, in TASKS.md's existing syntax: me or PROFILE
         #[arg(long, value_name = "OWNER")]
         owner: Option<String>,
         /// Write into this lane's list (`## <label>/<list>`) instead of the shared one

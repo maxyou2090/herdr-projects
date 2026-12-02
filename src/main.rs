@@ -11,6 +11,7 @@ mod command_link;
 mod coordinator;
 mod doctor;
 mod core;
+mod harness;
 mod inbox;
 mod lanes;
 mod lifecycle;

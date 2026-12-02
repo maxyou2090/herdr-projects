@@ -20,7 +20,7 @@ pub const KEYS: [(&str, &str); 10] = [
     ("nudge", "true/false"),
     ("coordinator_turn_limit", "10m, 5m or off"),
     ("base", "git ref a worktree thread starts from"),
-    ("repos.add", "PATH or PATH@MACHINE"),
+    ("repos.add", "PATH"),
     ("repos.remove", "PATH"),
 ];
 

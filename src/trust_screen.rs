@@ -6,30 +6,8 @@
 //! `blocked` (a new harness screen may read as `idle`), so the screen itself
 //! is read right before any prompt is sent.
 
+use crate::harness;
 use crate::prompt_box::{self, Draft};
-
-/// Lines that only a trust screen draws, from the harnesses' own strings.
-const PHRASES: &[&str] = &[
-    // Claude Code
-    "Quick safety check: Is this a project you created or one you trust",
-    "Do you trust the files in this folder?",
-    "Yes, I trust this folder",
-    "Yes, I trust these settings",
-    // Codex
-    "Trust this folder?",
-    "Do you trust the contents of this directory?",
-    "Hooks need review",
-    "Trust all and continue",
-    "Your trust decision will be saved",
-    // Gemini CLI and Qwen Code
-    "Do you trust this folder?",
-    // Cursor
-    "Workspace Trust Required",
-    // Copilot CLI
-    "Confirm folder trust",
-    // Antigravity (agy)
-    "Do you trust the contents of this project?",
-];
 
 /// The trust-screen line on `screen` (`hc read`), or `None`.
 /// A screen whose input box is visible and empty is the agent's prompt, and a
@@ -40,7 +18,10 @@ pub fn detect(kind: &str, screen: &str) -> Option<&'static str> {
         return None;
     }
     let plain = plain_text(screen);
-    PHRASES.iter().copied().find(|phrase| plain.contains(phrase))
+    harness::SPECS
+        .iter()
+        .flat_map(|spec| spec.trust_screen_phrases.iter().copied())
+        .find(|phrase| plain.contains(phrase))
 }
 
 /// The screen's text with escape sequences dropped and runs of spaces joined,

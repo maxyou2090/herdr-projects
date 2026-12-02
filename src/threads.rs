@@ -1761,7 +1761,7 @@ mod tests {
         assert!(panes.iter().any(|p| p.pane_id == second.pane_id), "the other thread's tab is untouched");
         // And the ticker's own sweep agrees: a Space an open thread is in is never empty.
         let herdr = Core::new("hc", "", &world.core);
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(!empty.iter().any(|s| s.id == first.workspace_id), "{empty:?}");
     }
 
@@ -1833,14 +1833,14 @@ mod tests {
         let ctx = world.ctx(&env);
         let herdr = Core::new("hc", "", &world.core);
 
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(!empty.iter().any(|s| s.id == fresh.workspace_id), "the pane says which thread it is: {empty:?}");
 
         // Take that self-claim away and the Space is what it looked like before
         // the fix: nothing left in it. This half is what makes the one above a
         // test of the rule rather than of "never close anything".
         herdr.set_labels(&fresh.pane_id, &[(crate::core::L_TAB_LABEL.to_string(), String::new())]).unwrap();
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(empty.iter().any(|s| s.id == fresh.workspace_id), "nothing names it any more: {empty:?}");
     }
 
@@ -1863,20 +1863,20 @@ mod tests {
         let ctx = world.ctx(&env);
         let herdr = Core::new("hc", "", &world.core);
 
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(!empty.iter().any(|s| s.id == "wnew"), "the tab says what it is: {empty:?}");
 
         // New lane-style coordinator tab labels protect the Space the same way.
         for label in ["c-1", "c-2", "c-3 · fixbug"] {
             herdr.set_labels(&pane.name, &[(crate::core::L_TAB_LABEL.to_string(), label.to_string())]).unwrap();
-            let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+            let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
             assert!(!empty.iter().any(|s| s.id == "wnew"), "tab label `{label}` must protect the home Space: {empty:?}");
         }
 
         // Take that self-claim away and the Space is what it looked like before
         // the fix: a leftover home Space with a shell in it.
         herdr.set_labels(&pane.name, &[(crate::core::L_TAB_LABEL.to_string(), String::new())]).unwrap();
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(empty.iter().any(|s| s.id == "wnew"), "nothing names it any more: {empty:?}");
     }
 
@@ -1898,7 +1898,7 @@ mod tests {
         // the new Space is nobody's by record.
         assert_ne!(world.project.coordinator().unwrap().workspace_id, "wnew");
 
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(!empty.iter().any(|s| s.id == "wnew"), "the pane names a lane nobody closed yet: {empty:?}");
 
         // A registry whose only lane is closed: the pane claims a retired line.
@@ -1910,7 +1910,7 @@ mod tests {
         .save(&world.project)
         .unwrap();
         herdr.set_labels(&pane.name, &[(crate::lanes::TOKEN.to_string(), "c-1".to_string())]).unwrap();
-        let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(empty.iter().any(|s| s.id == "wnew"), "a closed lane protects nothing: {empty:?}");
     }
 
