@@ -296,10 +296,17 @@ enum InboxCommand {
     /// Move handled items to inbox/done/
     Done {
         slug: String,
-        #[arg(value_name = "ITEM_ID", required_unless_present = "all")]
+        #[arg(value_name = "ITEM_ID", required_unless_present_any = ["all", "all_lanes"])]
         ids: Vec<String>,
+        /// Archive unhandled items in the caller's lane (or `--lane`)
         #[arg(long, conflicts_with = "ids")]
         all: bool,
+        /// Archive unhandled items of this lane (by id, name or label) instead of the caller's own
+        #[arg(long, value_name = "LANE", requires = "all", conflicts_with_all = ["ids", "all_lanes"])]
+        lane: Option<String>,
+        /// Archive unhandled items across every lane
+        #[arg(long, conflicts_with = "ids")]
+        all_lanes: bool,
     },
 }
 
@@ -746,6 +753,40 @@ fn profile_change(ctx: &Ctx, command: ProfileCommand) -> Result<crate::profiles:
     })
 }
 
+/// Resolves which lane `hp inbox done --all` archives:
+/// - `--all-lanes` returns `None` (archive across every lane).
+/// - `--lane <handle>` resolves by id, name, or label in `lanes.json`.
+/// - Otherwise, when `lanes.json` is in use, resolves the caller's lane
+///   (falling back to the default lane); pre-lane projects return `None`.
+fn resolve_inbox_done_lane(ctx: &Ctx, project: &Project, lane: Option<&str>, all_lanes: bool) -> Result<Option<String>> {
+    if all_lanes {
+        return Ok(None);
+    }
+    if let Some(handle) = lane {
+        if let Some(registry) = lanes::Registry::load(project) {
+            let found = registry
+                .find(handle)
+                .ok_or_else(|| anyhow::anyhow!("no lane `{handle}` in `{}`", project.slug))?;
+            return Ok(Some(found.id.clone()));
+        }
+        if handle == lanes::FALLBACK_ID {
+            return Ok(Some(lanes::FALLBACK_ID.to_string()));
+        }
+        bail!("no lane `{handle}` in `{}`", project.slug);
+    }
+    if !lanes::split_in_use(project) {
+        return Ok(None);
+    }
+    let agents = if ctx.env.this_terminal().is_some() && ctx.env.this_session().is_empty() {
+        let session = project.coordinator().map(|c| c.socket).unwrap_or_default();
+        crate::core::Core::new(ctx.env.hc_bin(), &session, ctx.runner).agent_list().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let caller = lanes::lane_of_initiator(ctx, project, &agents);
+    Ok(Some(if caller.is_empty() { lanes::default_lane_id(project) } else { caller }))
+}
+
 /// The lane `hp task move` / `hp task done` run as, for the cross-lane guard.
 /// A project without a registry has no lanes, so there is nothing to guard; a
 /// pane that resolves to no lane reads as the default lane (§10).
@@ -847,9 +888,15 @@ pub fn run() -> Result<()> {
         Command::Assignable { slug, check } => crate::assign::run(&ctx, &slug, check.as_deref()),
         Command::Overview { slug, all, needs_you, wait } => overview::run(&ctx, slug.as_deref(), all, wait, needs_you),
         Command::Inbox { command } => match command {
-            InboxCommand::Done { slug, ids, all } => {
+            InboxCommand::Done { slug, ids, all, lane, all_lanes } => {
                 let project = Project::load(&ctx.root, &slug)?;
-                let moved = inbox::done(&project, &ids, all)?;
+                let archive_all = all || all_lanes;
+                let target_lane = if archive_all {
+                    resolve_inbox_done_lane(&ctx, &project, lane.as_deref(), all_lanes)?
+                } else {
+                    None
+                };
+                let moved = inbox::done_in(&project, &ids, archive_all, target_lane.as_deref())?;
                 println!("{moved} item(s) moved to inbox/done");
                 Ok(())
             }
@@ -1092,5 +1139,41 @@ mod tests {
             let cli = Cli::try_parse_from(synced.clone()).unwrap();
             assert!(should_sync_agy_session(&cli.command), "must allow {synced:?}");
         }
+    }
+
+    #[test]
+    fn inbox_done_cli_flags_and_lane_resolution() {
+        // Supported combinations parse cleanly.
+        assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--all", "--lane", "c-2"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--all", "--all-lanes"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--all-lanes"]).is_ok());
+
+        // Invalid combinations are refused.
+        assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--lane", "c-2"]).is_err());
+        assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--all", "--lane", "c-2", "--all-lanes"]).is_err());
+
+        // Lane resolution against a two-lane project.
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        lanes::Registry::ensure_written(&project).unwrap();
+        let mut reg = lanes::Registry::load(&project).unwrap();
+        reg.create("books", "收藏");
+        reg.save(&project).unwrap();
+
+        let env = Env::for_test(home.path(), &[]);
+        let runner = crate::runner::fake::FakeRunner::new();
+        let ctx = Ctx {
+            env: &env,
+            root,
+            config_dir: home.path().join("cfg"),
+            runner: &runner,
+            detached_ticker: false,
+        };
+        assert_eq!(resolve_inbox_done_lane(&ctx, &project, None, true).unwrap(), None);
+        assert_eq!(resolve_inbox_done_lane(&ctx, &project, Some("books"), false).unwrap().as_deref(), Some("c-2"));
+        assert_eq!(resolve_inbox_done_lane(&ctx, &project, None, false).unwrap().as_deref(), Some("c-1"));
+        assert!(resolve_inbox_done_lane(&ctx, &project, Some("no-such-lane"), false).is_err());
     }
 }

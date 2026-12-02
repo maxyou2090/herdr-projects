@@ -180,7 +180,10 @@ impl Runner for RealRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
-        if cmd.own_group {
+        {
+            // Always place the child in its own process group so a timeout
+            // kill reaches grandchildren that inherited stdout/stderr pipes
+            // and would otherwise hang `join()` indefinitely.
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
@@ -208,7 +211,7 @@ impl Runner for RealRunner {
             }
             if Instant::now() >= deadline {
                 timed_out = true;
-                kill(&mut child, cmd.own_group);
+                kill(&mut child);
                 break child.wait().ok();
             }
             std::thread::sleep(poll_delay(started.elapsed()));
@@ -271,10 +274,14 @@ impl Runner for RealRunner {
 
 unsafe extern "C" {
     fn signal(signum: i32, handler: usize) -> usize;
+    #[cfg(unix)]
+    fn killpg(pgrp: i32, sig: i32) -> i32;
 }
 
 const SIGINT: i32 = 2;
 const SIGQUIT: i32 = 3;
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
 const SIG_IGN: usize = 1;
 
 /// SIGINT and SIGQUIT ignored in this process (set after the child's exec, so
@@ -311,23 +318,19 @@ fn join_text(thread: std::thread::JoinHandle<Vec<u8>>) -> String {
     String::from_utf8_lossy(&thread.join().unwrap_or_default()).into_owned()
 }
 
-fn kill(child: &mut std::process::Child, own_group: bool) {
-    if own_group {
-        // The child is its group's leader, so its pid is the pgid. Grandchildren
-        // hold the pipes open; killing only the child would leave readers hanging.
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", "--", &format!("-{}", child.id())])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        std::thread::sleep(Duration::from_millis(200));
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+fn kill(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // The child is its own process group's leader, so its pid is the pgid.
+        // Grandchildren inherit stdout/stderr pipes; SIGKILLing the entire
+        // group closes those pipes so the reader threads never hang on join().
+        let pgid = child.id() as i32;
+        if pgid > 0 {
+            // SAFETY: pgid > 0 targets only the child's own process group.
+            unsafe {
+                killpg(pgid, SIGKILL);
+            }
+        }
     }
     let _ = child.kill();
 }
@@ -494,5 +497,28 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
         std::thread::sleep(Duration::from_millis(2300));
         assert!(!marker.exists(), "grandchild outlived the group kill");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_run_timeout_kills_grandchildren_holding_stdio_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-alive");
+        // Plain Cmd::new (no `.own_group()`): grandchild inherits stdout/stderr
+        // and sleeps 30s. Without process_group(0) + killpg(SIGKILL), join()
+        // would block until the grandchild exits.
+        let script = format!("(sleep 30; touch '{}') & wait", marker.display());
+        let start = Instant::now();
+        let out = RealRunner
+            .run(&Cmd::new("sh", Duration::from_millis(250)).args(["-c", &script]))
+            .unwrap();
+        assert!(out.timed_out);
+        assert!(out.code.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stdout/stderr join hung on grandchild: {:?}",
+            start.elapsed()
+        );
+        assert!(!marker.exists());
     }
 }
