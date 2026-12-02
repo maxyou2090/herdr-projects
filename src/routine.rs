@@ -285,7 +285,18 @@ pub fn print_list(project: &Project) {
 #[serde(default)]
 pub struct State {
     pub last_run: String,
+    /// SHA-256 of the routine's prompt text at its last fire. Changing the
+    /// prompt re-arms the routine.
     pub output_hash: String,
+    /// `"<thread_id> <group>"` entries of the needs-you threads a prompt-only
+    /// routine saw at its last fire (`steps::prompt_threads`). A due run fires
+    /// on a `(thread, group)` not in here, so resolving a thread or returning
+    /// it to `working` does not bounce an empty sweep; quiet runs intersect
+    /// this set with the current needs-you threads so a thread that later
+    /// enters `ready-for-review` or `waiting-on-you` again re-arms the sweep
+    /// (t-0139).
+    #[serde(default)]
+    pub seen_threads: BTreeSet<String>,
     /// Ids of the unhandled items a prompt-only routine saw at its last fire
     /// (`steps::prompt_items`). A due run fires on an id that is not in here,
     /// so an item the coordinator archived afterwards is not news a second
