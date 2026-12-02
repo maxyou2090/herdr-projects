@@ -102,6 +102,10 @@ pub fn when_text(routine: &Routine, state: Option<&State>, now: &jiff::Zoned) ->
     format!("last {} · next {next}{skipped}{alone}{quiet}", last.map(local).unwrap_or_else(|| "never".into()))
 }
 
+/// Special `lane` value in a routine's front matter: run and maintain state
+/// independently for every open lane.
+pub const ALL_OPEN_LANES: &str = "all-open";
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 struct Front {
@@ -111,11 +115,14 @@ struct Front {
     /// `"pr"`: fired by the ticker's pull request poll instead of a schedule.
     on: String,
     events: Vec<String>,
+    /// Optional lane routing: a lane id/name/label, or `"all-open"` to target
+    /// every open lane independently. Unset keeps the default-lane behavior.
+    lane: Option<String>,
 }
 
 impl Default for Front {
     fn default() -> Self {
-        Front { schedule: String::new(), command: String::new(), enabled: true, on: String::new(), events: Vec::new() }
+        Front { schedule: String::new(), command: String::new(), enabled: true, on: String::new(), events: Vec::new(), lane: None }
     }
 }
 
@@ -140,6 +147,9 @@ pub struct Routine {
     pub command: String,
     pub enabled: bool,
     pub prompt: String,
+    /// Optional lane target (`id`/`name`/`label` or `"all-open"`). `None` keeps
+    /// the default-lane behavior.
+    pub lane: Option<String>,
 }
 
 /// A routine file that could not be used, keyed by its content hash so an
@@ -170,6 +180,10 @@ pub fn parse(name: &str, text: &str) -> Result<Routine> {
         }
         other => bail!("`on = \"{other}\"` is not a trigger; use `on = \"pr\"` or a `schedule`"),
     };
+    let lane = front
+        .lane
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     Ok(Routine {
         name: name.to_string(),
         trigger,
@@ -177,6 +191,7 @@ pub fn parse(name: &str, text: &str) -> Result<Routine> {
         command: front.command.trim().to_string(),
         enabled: front.enabled,
         prompt: body.trim().to_string(),
+        lane,
     })
 }
 
@@ -418,5 +433,17 @@ mod tests {
         assert_eq!(routines.len(), 3);
         assert_eq!(broken.len(), 2);
         assert!(broken.iter().all(|b| b.hash.len() == 64));
+    }
+
+    #[test]
+    fn routine_parses_optional_lane_field() {
+        let default_r = parse("a", "+++\nschedule = \"every 1h\"\n+++\nGo.").unwrap();
+        assert_eq!(default_r.lane, None);
+        let blank_r = parse("b", "+++\nschedule = \"every 1h\"\nlane = \"  \"\n+++\nGo.").unwrap();
+        assert_eq!(blank_r.lane, None);
+        let named_r = parse("c", "+++\nschedule = \"every 1h\"\nlane = \"books\"\n+++\nGo.").unwrap();
+        assert_eq!(named_r.lane.as_deref(), Some("books"));
+        let all_r = parse("d", "+++\nschedule = \"every 1h\"\nlane = \"all-open\"\n+++\nGo.").unwrap();
+        assert_eq!(all_r.lane.as_deref(), Some(ALL_OPEN_LANES));
     }
 }

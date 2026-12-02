@@ -1984,7 +1984,6 @@ pub fn lane_assign(ctx: &Ctx, project: &Project, handle: &str, pane: &str) -> Re
 /// does, so every `Thread.lane`, inbox item and `hp_lane` token keeps naming
 /// the same lane.
 pub fn lane_rename(ctx: &Ctx, project: &Project, handle: &str, label: &str, name: Option<&str>) -> Result<()> {
-    let _ = ctx;
     if label.trim().is_empty() {
         bail!("the label may not be empty");
     }
@@ -2011,11 +2010,34 @@ pub fn lane_rename(ctx: &Ctx, project: &Project, handle: &str, label: &str, name
         registry.lanes[index].name = new.to_string();
     }
     registry.lanes[index].label = label.to_string();
+    let new_name = registry.lanes[index].name.clone();
+    let renamed = registry.lanes[index].clone();
     registry.save(project)?;
+    let rewritten = crate::tasks::rename_lane_headings_locked(project, &old_label, &old_name, label, &new_name)?;
+    drop(_lock);
+
+    // Refresh the running coordinator tab label if a live pane serves this lane.
+    if let Some(session) = crate::threads::session_view(ctx, project) {
+        let view = View::with_session(ctx, project, Some(&session));
+        if let Some(pane) = running_pane_for(&view, &renamed) {
+            crate::labels::report_pane(
+                &session.herdr,
+                &pane,
+                &crate::labels::coordinator_display(project, Some(&id)),
+                &project.slug,
+                Some(&id),
+            );
+            crate::coordinator::keep_names_for_lane(&session.herdr, project, &pane, Some(&id));
+        }
+    }
+
     println!("lane {id}: label `{old_label}` -> `{label}`{}", match name {
         Some(new) if new != old_name => format!(", name `{old_name}` -> `{new}`"),
         _ => String::new(),
     });
+    if rewritten > 0 {
+        println!("rewrote {rewritten} heading(s) in TASKS.md");
+    }
     println!("id {id} is unchanged, so threads and inbox items keep pointing at it");
     Ok(())
 }
@@ -3505,5 +3527,39 @@ mod tests {
 
         assert_eq!(registry.coordinator_for(&project, &lane_with_kind).agent, "agy");
         assert_eq!(registry.coordinator_for(&project, &lane_custom_profile).agent, "");
+    }
+
+    #[test]
+    fn lane_rename_rewrites_tasks_headings_and_keeps_tasks_bound_to_lane() {
+        let (home, project) = temp_project("demo");
+        Registry::ensure_written(&project).unwrap();
+        let mut registry = Registry::load(&project).unwrap();
+        registry.create("fix", "抢修");
+        registry.save(&project).unwrap();
+
+        std::fs::write(
+            project.dir().join("TASKS.md"),
+            "# Tasks\n\n## Backlog\n- [ ] Shared\n\n## 抢修/Backlog\n- [ ] Hotfix\n",
+        )
+        .unwrap();
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let runner = crate::runner::fake::FakeRunner::new();
+        let ctx = Ctx {
+            env: &env,
+            root: home.path().join("root"),
+            config_dir: home.path().join("cfg"),
+            runner: &runner,
+            detached_ticker: false,
+        };
+        lane_rename(&ctx, &project, "fix", "应急", None).unwrap();
+
+        let tasks_md = std::fs::read_to_string(project.dir().join("TASKS.md")).unwrap();
+        assert!(tasks_md.contains("## 应急/Backlog\n"), "{tasks_md}");
+        assert!(!tasks_md.contains("## 抢修/Backlog"), "{tasks_md}");
+        let updated_reg = Registry::load(&project).unwrap();
+        let parsed = crate::tasks::parse_with(&tasks_md, Some(&updated_reg));
+        let hotfix = parsed.iter().find(|t| t.title == "Hotfix").unwrap();
+        assert_eq!(hotfix.lane.as_deref(), Some("c-2"));
     }
 }

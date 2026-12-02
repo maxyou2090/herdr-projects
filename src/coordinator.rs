@@ -1832,6 +1832,57 @@ pub fn prompt_to(ctx: &Ctx, slug: &str, text: &str, lane: Option<&str>) -> Resul
     Ok(())
 }
 
+/// `hp lane send <project> [--lane <id|name|label>] --subject <topic> --text-file <file>`:
+/// writes an asynchronous `kind = "handoff"` inbox item directly to the target
+/// project's lane (or its default lane when `--lane` is omitted). Works offline
+/// and is never blocked by user drafts; the ticker nudges the target lane when
+/// its coordinator is idle.
+pub fn send_handoff(ctx: &Ctx, target_slug: &str, target_lane: Option<&str>, subject: &str, text: &str) -> Result<String> {
+    let project = Project::load(&ctx.root, target_slug)?;
+    let subject = subject.trim();
+    if subject.is_empty() {
+        bail!("--subject may not be empty");
+    }
+    let body = text.trim();
+    if body.is_empty() {
+        bail!("the handoff text is empty");
+    }
+    let dest_lane = match target_lane {
+        Some(handle) => {
+            if let Some(registry) = crate::lanes::Registry::load(&project) {
+                let found = registry
+                    .find(handle)
+                    .with_context(|| format!("no lane `{handle}` in `{target_slug}`; `hp lane list {target_slug}` shows its lanes"))?;
+                if !found.is_open() {
+                    let name = if found.label.is_empty() { &found.name } else { &found.label };
+                    bail!("lane `{name}` ({}) is closed; reopen it with `lane open {}` first", found.id, found.id);
+                }
+                found.id.clone()
+            } else if handle == crate::lanes::FALLBACK_ID || handle == crate::lanes::DEFAULT_NAME {
+                String::new()
+            } else {
+                bail!("no lane `{handle}` in `{target_slug}`; `{target_slug}` has no lanes yet");
+            }
+        }
+        None => {
+            if crate::lanes::split_in_use(&project) {
+                crate::lanes::default_lane_id(&project)
+            } else {
+                String::new()
+            }
+        }
+    };
+    let from_project = crate::overview::resolve_slug_quiet(ctx).unwrap_or_default();
+    let from_lane = if !from_project.is_empty()
+        && let Ok(sender) = Project::load(&ctx.root, &from_project)
+    {
+        crate::lanes::lane_of_initiator(ctx, &sender, &[])
+    } else {
+        String::new()
+    };
+    inbox::write_handoff(&project, &dest_lane, subject, &from_project, &from_lane, body)
+}
+
 /// The lane a prompt goes to (§5.2, §12 commit 3): the caller's own, resolved
 /// from `HC_TERMINAL_ID` through the same five rules.
 ///
@@ -2066,7 +2117,7 @@ fn digest_for_with_options(ctx: &Ctx, project: &Project, prefix: &str, options: 
         let _ = writeln!(out, "\n{}", inbox_heading(project, lane, items.len()));
         for item in &items {
             let _ = writeln!(out, "- {} [{}] {}: {}", item.id, item.kind, item.subject, item.summary);
-            if item.kind == "routine" && !item.body.is_empty() {
+            if matches!(item.kind.as_str(), "routine" | "handoff") && !item.body.is_empty() {
                 let _ = writeln!(out, "{}", item.body);
             }
         }
@@ -4522,5 +4573,44 @@ mod default_line_tests {
         let (name, kind) = live_without_labels(&project, &record, &terminal, "c-2").expect("recognized as coordinator");
         assert_eq!(name, "hpc-demo-1");
         assert_eq!(kind, "agy");
+    }
+
+    #[test]
+    fn send_handoff_works_offline_and_renders_body_in_context() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let target = crate::project::create(&root, "target", vec![]).unwrap();
+        crate::lanes::Registry::ensure_written(&target).unwrap();
+        let mut reg = crate::lanes::Registry::load(&target).unwrap();
+        reg.create("books", "收藏");
+        reg.save(&target).unwrap();
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let runner = crate::runner::fake::FakeRunner::new();
+        let ctx = Ctx {
+            env: &env,
+            root: root.clone(),
+            config_dir: home.path().join("cfg"),
+            runner: &runner,
+            detached_ticker: false,
+        };
+
+        // Offline handoff to specific lane by name (`books` -> `c-2`) succeeds with no live session.
+        let id = send_handoff(&ctx, "target", Some("books"), "sync-schema", "Please adopt v2 schema.\nDetails here.").unwrap();
+        assert!(id.contains("-handoff-sync-schema-"), "{id}");
+        assert!(inbox::unhandled_in(&target, "c-1").is_empty());
+        let c2 = inbox::unhandled_in(&target, "c-2");
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].kind, "handoff");
+        assert_eq!(c2[0].body, "Please adopt v2 schema.\nDetails here.");
+
+        // Omitting `--lane` routes to default lane (`c-1`), and `context` prints the handoff body.
+        let _ = send_handoff(&ctx, "target", None, "default-topic", "Body for default lane.").unwrap();
+        let (digest, _, _) = digest_for(&ctx, &target, "hp").unwrap();
+        assert!(digest.contains("[handoff] default-topic:"), "{digest}");
+        assert!(digest.contains("Body for default lane."), "{digest}");
+
+        // Closed or unknown lanes are refused.
+        assert!(send_handoff(&ctx, "target", Some("missing"), "x", "y").is_err());
     }
 }
