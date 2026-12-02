@@ -68,11 +68,12 @@ fn older_than(stamp: &str, days: u32, now: jiff::Timestamp) -> bool {
     days > 0 && thread::seconds_since(stamp, now) > i64::from(days) * 86_400
 }
 
-pub fn find(ctx: &Ctx, project: &Project) -> Vec<Orphan> {
+pub fn find_with_cache<'a>(ctx: &'a Ctx, project: &Project, sessions: &mut threads::SessionCache<'a>) -> Vec<Orphan> {
     let prefixes = project.branch_prefixes();
     let threads = thread::list(project);
     let settings = project.read_project_md().map(|(s, _)| s).unwrap_or_default();
-    let view = threads::session_view(ctx, project);
+    let view = sessions.for_project(ctx, project);
+    let state = crate::steps::load_state(project);
     let now = jiff::Timestamp::now();
     let mut orphans = Vec::new();
 
@@ -110,7 +111,6 @@ pub fn find(ctx: &Ctx, project: &Project) -> Vec<Orphan> {
             if with_worktree.iter().any(|b| b == branch) {
                 continue;
             }
-            let state = crate::steps::load_state(project);
             let merged = threads.iter().any(|t| {
                 t.branch == branch && t.status == Status::Resolved && t.pr_state.eq_ignore_ascii_case("merged")
                     // Only when the local tip is what was merged.
@@ -156,7 +156,7 @@ pub fn find(ctx: &Ctx, project: &Project) -> Vec<Orphan> {
     orphans
 }
 
-fn remove(ctx: &Ctx, project: &Project, orphan: &Orphan) -> Result<()> {
+fn remove<'a>(ctx: &'a Ctx, project: &Project, orphan: &Orphan, sessions: &mut threads::SessionCache<'a>) -> Result<()> {
     match orphan {
         Orphan::Worktree { repo, path, pane, thread: owner, .. } => {
             if let Some(id) = owner {
@@ -169,7 +169,7 @@ fn remove(ctx: &Ctx, project: &Project, orphan: &Orphan) -> Result<()> {
             // The shared `.agents` link must not count as work for either
             // non-forced removal, as in `threads::remove_worktree`.
             let _ = crate::skills::exclude_shared_link_if_present(Path::new(repo), Path::new(path));
-            if let (Some(pane), Some(view)) = (pane, threads::session_view(ctx, project)) {
+            if let (Some(pane), Some(view)) = (pane, sessions.for_project(ctx, project)) {
                 return view.herdr.worktree_remove(pane).map_err(|e| anyhow::anyhow!("{e}"));
             }
             git(ctx, repo, &["worktree", "remove", path]).ok_or_else(|| anyhow::anyhow!("git refused to remove {path} (uncommitted changes?)"))?;
@@ -178,18 +178,18 @@ fn remove(ctx: &Ctx, project: &Project, orphan: &Orphan) -> Result<()> {
         }
         Orphan::Branch { repo, branch } => git(ctx, repo, &["branch", "-D", branch]).map(|_| ()).ok_or_else(|| anyhow::anyhow!("git refused to delete {branch}")),
         Orphan::Tab { tab, .. } => {
-            let view = threads::session_view(ctx, project).ok_or_else(|| anyhow::anyhow!("the session is not reachable"))?;
+            let view = sessions.for_project(ctx, project).ok_or_else(|| anyhow::anyhow!("the session is not reachable"))?;
             view.herdr.tab_close(tab).map_err(|e| anyhow::anyhow!("{e}"))
         }
         Orphan::Pane { id, pane } => {
-            let view = threads::session_view(ctx, project).ok_or_else(|| anyhow::anyhow!("the session is not reachable"))?;
+            let view = sessions.for_project(ctx, project).ok_or_else(|| anyhow::anyhow!("the session is not reachable"))?;
             view.herdr.pane_close(pane).map_err(|e| anyhow::anyhow!("{e}"))?;
             thread::update(project, id, |t| t.worktree_path.clear())?;
             Ok(())
         }
         Orphan::Folder { path, .. } => Ok(std::fs::remove_dir_all(path)?),
         Orphan::Space(space) => {
-            let view = threads::session_view(ctx, project).ok_or_else(|| anyhow::anyhow!("the session is not reachable"))?;
+            let view = sessions.for_project(ctx, project).ok_or_else(|| anyhow::anyhow!("the session is not reachable"))?;
             // Judged again under the project lock: the listing this came from can
             // be minutes old, and a `thread start` may have placed a tab there
             // since.
@@ -209,7 +209,8 @@ fn remove(ctx: &Ctx, project: &Project, orphan: &Orphan) -> Result<()> {
 /// `sweep <slug> [--dry-run] [--yes]`.
 pub fn run(ctx: &Ctx, slug: &str, dry_run: bool, yes: bool) -> Result<()> {
     let project = Project::load(&ctx.root, slug)?;
-    let orphans = find(ctx, &project);
+    let mut sessions = threads::SessionCache::new();
+    let orphans = find_with_cache(ctx, &project, &mut sessions);
     if orphans.is_empty() {
         println!("nothing to clean in `{slug}`");
         return Ok(());
@@ -236,7 +237,7 @@ pub fn run(ctx: &Ctx, slug: &str, dry_run: bool, yes: bool) -> Result<()> {
     }
     let mut failed = 0;
     for orphan in &orphans {
-        match remove(ctx, &project, orphan) {
+        match remove(ctx, &project, orphan, &mut sessions) {
             Ok(()) => println!("removed: {}", orphan.describe()),
             Err(error) => {
                 failed += 1;

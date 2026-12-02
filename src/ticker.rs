@@ -26,6 +26,11 @@ use crate::{inbox, thread};
 pub const TICK: Duration = Duration::from_secs(15);
 /// How often a brief is checked for between ticks after an agent start.
 const BRIEF_POLL: Duration = Duration::from_secs(2);
+/// Only `.toml` files modified within this window are parsed during the 2s
+/// `brief_pass_in` poll; older (typically resolved) records are skipped by
+/// `stat` without opening or parsing. Full open-thread checks still run every
+/// 15s in `tick_cheap`.
+const BRIEF_MTIME_WINDOW: Duration = Duration::from_secs(3600);
 const STOP_WAIT: Duration = Duration::from_secs(60);
 const IDLE_EXIT: Duration = Duration::from_secs(300);
 /// How long `ticker start` waits for the loop it just started to take the lock.
@@ -1287,12 +1292,13 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
     let mut reachable = Vec::new();
     let mut unreachable = Vec::new();
     let mut sessions = Sessions::new(ctx);
+    let mut thread_cache = steps::ThreadCache::new();
     for slug in project::list_slugs(&ctx.root) {
         timings.stage(&slug, "load");
         let Ok(project) = Project::load(&ctx.root, &slug) else {
             continue;
         };
-        match tick_cheap(ctx, &project, &mut sessions, timings) {
+        match tick_cheap(ctx, &project, &mut sessions, memory, &mut thread_cache, timings) {
             Ok(Some(seen)) => {
                 if let Some(line) = update_held_log(memory, &slug, &seen.nudge_held, jiff::Timestamp::now()) {
                     log.line(&line);
@@ -1312,17 +1318,22 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
             Err(error) => log.line(&format!("{slug}: {error:#}")),
         }
     }
+    // Progress records of panes that are gone are dropped once per reachable
+    // session per round instead of once per project.
+    timings.stage(ROUND, "progress_prune");
+    sessions.prune_progress(&ctx.root);
     let any_reachable = !reachable.is_empty() || sessions.any_reachable();
+    let mut refreshed_view = false;
     for (project, seen) in &reachable {
         timings.stage(&project.slug, "slow");
-        for error in tick_slow(ctx, project, seen, memory, log, timings) {
+        for error in tick_slow(ctx, project, seen, memory, &mut thread_cache, &mut refreshed_view, log, timings) {
             log.line(&format!("{}: {error:#}", project.slug));
         }
     }
     // No coordinator: due routines are recorded as skipped, nothing fires.
     timings.stage(ROUND, "headless");
     for project in &unreachable {
-        for error in headless_routines(project) {
+        for error in headless_routines(project, &mut thread_cache) {
             log.line(&format!("{}: {error:#}", project.slug));
         }
     }
@@ -1356,17 +1367,50 @@ pub fn brief_pass(ctx: &Ctx, log: &Log) -> bool {
     waiting
 }
 
+/// Threads in `project` whose `.toml` record was modified within
+/// [`BRIEF_MTIME_WINDOW`] and that are still waiting for a ticker brief.
+/// Historical resolved `.toml` files are skipped by `stat` without opening or
+/// parsing TOML.
+fn recent_pending_briefs(project: &Project, now: std::time::SystemTime) -> Vec<thread::Thread> {
+    let Ok(entries) = std::fs::read_dir(project.dir().join("threads")) else {
+        return Vec::new();
+    };
+    let mut pending = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(id) = name.strip_suffix(".toml") else {
+            continue;
+        };
+        let recent = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .map_or(true, |modified| now.duration_since(modified).map_or(true, |age| age <= BRIEF_MTIME_WINDOW));
+        if !recent {
+            continue;
+        }
+        let Ok(t) = thread::load(project, id) else {
+            continue;
+        };
+        if t.status == thread::Status::Open && t.prompt_pending && !t.brief_stuck && t.launch_attempts > 0 {
+            pending.push(t);
+        }
+    }
+    pending.sort_by(|a, b| a.id.cmp(&b.id));
+    pending
+}
+
 fn brief_pass_in(ctx: &Ctx, log: &Log) -> bool {
     let mut waiting = false;
+    let now = std::time::SystemTime::now();
     let mut lists: std::collections::BTreeMap<String, Option<Vec<Agent>>> = Default::default();
     for slug in project::list_slugs(&ctx.root) {
         let Ok(project) = Project::load(&ctx.root, &slug) else {
             continue;
         };
-        let pending: Vec<thread::Thread> = thread::list(&project)
-            .into_iter()
-            .filter(|t| t.status == thread::Status::Open && t.prompt_pending && !t.brief_stuck && t.launch_attempts > 0)
-            .collect();
+        let pending = recent_pending_briefs(&project, now);
         let Some(record) = project.coordinator().filter(|r| !pending.is_empty() && !r.socket.is_empty()) else {
             continue;
         };
@@ -1421,9 +1465,9 @@ impl Sessions {
             .entry(socket.to_string())
             .or_insert_with(|| {
                 // A session is a core session name, empty for the default core;
-                // the two calls below are what say whether it answers.
+                // `lists()` fetches both agents and panes in one `terminals()` pass.
                 let herdr = Core::new(ctx.env.hc_bin(), socket, ctx.runner);
-                Some((herdr.agent_list().ok()?, herdr.pane_list().ok()?))
+                herdr.lists().ok()
             })
             .as_ref()
     }
@@ -1448,6 +1492,15 @@ impl Sessions {
 
     fn any_reachable(&self) -> bool {
         self.lists.values().any(Option::is_some)
+    }
+
+    fn prune_progress(&self, root: &Path) {
+        for (socket, lists) in &self.lists {
+            if let Some((_, panes)) = lists {
+                let live_ids: Vec<String> = panes.iter().map(|p| p.pane_id.clone()).collect();
+                crate::progress::prune(root, socket, &live_ids);
+            }
+        }
     }
 }
 
@@ -1493,10 +1546,10 @@ fn discover_record(ctx: &Ctx, project: &Project, sessions: &mut Sessions) -> Res
 
 /// Due routines of a project whose session cannot be reached or that has no
 /// coordinator: each is recorded as skipped, with no item.
-fn headless_routines(project: &Project) -> Vec<anyhow::Error> {
+fn headless_routines(project: &Project, thread_cache: &mut steps::ThreadCache) -> Vec<anyhow::Error> {
     let mut state = steps::load_state(project);
     let before = state.clone();
-    let mut errors = routine_pass(project, &mut state, false);
+    let mut errors = routine_pass(project, &mut state, false, Some(thread_cache.get(project)));
     if state != before {
         errors.extend(steps::save_state(project, &state).err());
     }
@@ -1517,14 +1570,14 @@ fn has_routine_coordinator(project: &Project, coordinators: &[coordinator::LiveP
 }
 
 /// `coordinator`: the routine's target lane has a live coordinator this tick.
-fn routine_pass(project: &Project, state: &mut steps::State, coordinator: bool) -> Vec<anyhow::Error> {
+fn routine_pass(project: &Project, state: &mut steps::State, coordinator: bool, cached_threads: Option<&[thread::Thread]>) -> Vec<anyhow::Error> {
     let zoned = jiff::Zoned::now();
     match project.read_project_md() {
-        Ok(_) => steps::routines(project, state, coordinator, None, &zoned),
+        Ok(_) => steps::routines_with(project, state, coordinator, None, &zoned, cached_threads),
         Err(error) => {
             let text = std::fs::read(project.project_md()).unwrap_or_default();
             let problem = Some((thread::sha256_hex(&text), format!("{error:#}")));
-            steps::routines(project, state, coordinator, problem, &zoned)
+            steps::routines_with(project, state, coordinator, problem, &zoned, cached_threads)
         }
     }
 }
@@ -1663,12 +1716,18 @@ pub fn tick_project(ctx: &Ctx, project: &Project) -> Result<bool> {
 #[cfg(test)]
 pub fn tick_project_with(ctx: &Ctx, project: &Project, memory: &mut Memory) -> Result<bool> {
     let mut timings = Timings::off();
-    match tick_cheap(ctx, project, &mut Sessions::new(ctx), &mut timings)? {
-        Some(seen) => match tick_slow(ctx, project, &seen, memory, &Log::at(std::env::temp_dir().join("hp-test-tick.log")), &mut timings).into_iter().next() {
-            Some(error) => Err(error),
-            None => Ok(true),
-        },
-        None => match headless_routines(project).into_iter().next() {
+    let mut sessions = Sessions::new(ctx);
+    let mut thread_cache = steps::ThreadCache::new();
+    match tick_cheap(ctx, project, &mut sessions, memory, &mut thread_cache, &mut timings)? {
+        Some(seen) => {
+            sessions.prune_progress(&ctx.root);
+            let mut refreshed_view = false;
+            match tick_slow(ctx, project, &seen, memory, &mut thread_cache, &mut refreshed_view, &Log::at(std::env::temp_dir().join("hp-test-tick.log")), &mut timings).into_iter().next() {
+                Some(error) => Err(error),
+                None => Ok(true),
+            }
+        }
+        None => match headless_routines(project, &mut thread_cache).into_iter().next() {
             Some(error) => Err(error),
             None => Ok(false),
         },
@@ -1686,14 +1745,24 @@ struct Pass {
     error: Option<anyhow::Error>,
 }
 
-fn thread_pass(project: &Project, herdr: &Core, socket: &str, threads: &[thread::Thread], agents: &[Agent], panes: &[Pane], hashes: Option<&std::collections::BTreeMap<String, String>>) -> Result<Pass> {
+fn thread_pass(
+    project: &Project,
+    herdr: &Core,
+    socket: &str,
+    threads: &[thread::Thread],
+    agents: &[Agent],
+    panes: &[Pane],
+    hashes: Option<&std::collections::BTreeMap<String, String>>,
+    memory: &mut Memory,
+    thread_cache: &mut steps::ThreadCache,
+) -> Result<Pass> {
     let slug = &project.slug;
     let now = jiff::Timestamp::now();
     let mut pass = Pass { transitions: Vec::new(), stuck: Vec::new(), recorded_panes: 0, missing_panes: 0, error: None };
     for t in threads {
         if t.status == thread::Status::Starting {
             if thread::seconds_since(&t.updated, now) >= thread::STARTING_TIMEOUT_SECS {
-                thread::update(project, &t.id, |t| {
+                let updated = thread::update(project, &t.id, |t| {
                     if t.status == thread::Status::Starting
                         && thread::seconds_since(&t.updated, jiff::Timestamp::now()) >= thread::STARTING_TIMEOUT_SECS
                     {
@@ -1702,10 +1771,12 @@ fn thread_pass(project: &Project, herdr: &Core, socket: &str, threads: &[thread:
                         t.error = "still starting after five minutes".into();
                     }
                 })?;
+                thread_cache.put_thread(slug, updated);
             }
             continue;
         }
         let mut live = thread::live_with_report(t, agents, panes, now, &project.root, socket);
+        let matched_agent = agents.iter().find(|a| thread::agent_matches(t, a));
         // Herdr's native resume starts our agent again without its name.
         if let Some(agent) = agents.iter().find(|a| thread::needs_rename(t, a))
             && let Err(error) = herdr.agent_rename(&agent.pane_id, &t.agent_name)
@@ -1734,10 +1805,19 @@ fn thread_pass(project: &Project, herdr: &Core, socket: &str, threads: &[thread:
         if t.prompt_pending
             && !t.brief_stuck
             && !hold_brief
-            && let Some(agent) = agents.iter().find(|a| thread::agent_matches(t, a))
+            && let Some(agent) = matched_agent
         {
             match crate::brief::deliver(project, herdr, t, agent, crate::brief::Sender::Ticker) {
-                Ok(outcome) => delivered = outcome == crate::brief::Outcome::Delivered,
+                Ok(outcome) => {
+                    delivered = outcome == crate::brief::Outcome::Delivered;
+                    if matches!(outcome, crate::brief::Outcome::Delivered | crate::brief::Outcome::Stuck) {
+                        if let Ok(reloaded) = thread::load(project, &t.id) {
+                            thread_cache.put_thread(slug, reloaded);
+                        } else {
+                            thread_cache.invalidate(slug);
+                        }
+                    }
+                }
                 Err(error) => pass.error = pass.error.or(Some(anyhow::anyhow!("{}: brief: {error:#}", t.id))),
             }
         }
@@ -1763,7 +1843,7 @@ fn thread_pass(project: &Project, herdr: &Core, socket: &str, threads: &[thread:
         let activity = live.self_report.as_ref().map(|r| r.activity.clone()).unwrap_or_default();
         let self_changed = activity != t.activity;
         if delivered || state != t.last_state || group.token() != t.last_group || line != t.state_line || self_changed {
-            thread::update(project, &t.id, |t| {
+            let updated = thread::update(project, &t.id, |t| {
                 if delivered {
                     t.prompt_pending = false;
                 }
@@ -1777,6 +1857,7 @@ fn thread_pass(project: &Project, herdr: &Core, socket: &str, threads: &[thread:
                     t.activity = activity.clone();
                 }
             })?;
+            thread_cache.put_thread(slug, updated);
         }
         if live.pane_exists {
             let tokens = panes.iter().find(|p| p.pane_id == t.pane_id).map(|p| &p.tokens);
@@ -1784,11 +1865,35 @@ fn thread_pass(project: &Project, herdr: &Core, socket: &str, threads: &[thread:
         }
         // A thread sitting idle with a failed retry on its pane has lost its
         // turn: no report is coming, so it is reported for the coordinator
-        // instead.
-        if live.pane_exists && matches!(state.as_str(), "idle" | "done" | "error")
-            && let Some(line) = crate::stuck::retry_failure(&herdr.agent_screen(&t.pane_id).unwrap_or_default())
+        // instead. Only `pi` prints the retry-failure phrase, and we cache the
+        // screen verdict per `(state_change_seq, state)` so quiet idle panes do
+        // not trigger `hc read` every 15s.
+        let stuck_key = format!("{slug}\0{}", t.id);
+        let agent_kind = matched_agent
+            .map(|a| a.agent.as_str())
+            .filter(|k| !k.is_empty())
+            .unwrap_or(&t.agent);
+        if live.pane_exists
+            && matches!(state.as_str(), "idle" | "done" | "error")
+            && crate::agents::canonical_kind(agent_kind) == "pi"
         {
-            pass.stuck.push(crate::steps::Stuck { id: t.id.clone(), pane: t.pane_id.clone(), line });
+            let seq = matched_agent.map(|a| a.state_change_seq).unwrap_or(0);
+            let line = match memory.stuck_screen.get(&stuck_key) {
+                Some(cached) if cached.seq == seq && cached.state == state => cached.line.clone(),
+                _ => {
+                    let found = crate::stuck::retry_failure(&herdr.agent_screen(&t.pane_id).unwrap_or_default());
+                    memory.stuck_screen.insert(
+                        stuck_key,
+                        steps::StuckCheck { seq, state: state.clone(), line: found.clone() },
+                    );
+                    found
+                }
+            };
+            if let Some(line) = line {
+                pass.stuck.push(crate::steps::Stuck { id: t.id.clone(), pane: t.pane_id.clone(), line });
+            }
+        } else {
+            memory.stuck_screen.remove(&stuck_key);
         }
     }
     Ok(pass)
@@ -1798,7 +1903,15 @@ fn thread_pass(project: &Project, herdr: &Core, socket: &str, threads: &[thread:
 /// `agent start` per tick (`may_start`), and never a start and a prompt for
 /// the same pane in one tick: prompts only go to agents that were already
 /// listed before any start.
-fn launch_pass(ctx: &Ctx, project: &Project, seen: &Seen, threads: &[thread::Thread], may_start: &mut bool, errors: &mut Vec<anyhow::Error>) {
+fn launch_pass(
+    ctx: &Ctx,
+    project: &Project,
+    seen: &Seen,
+    threads: &[thread::Thread],
+    may_start: &mut bool,
+    thread_cache: &mut steps::ThreadCache,
+    errors: &mut Vec<anyhow::Error>,
+) {
     let now = jiff::Timestamp::now();
     let herdr = Core::new(ctx.env.hc_bin(), &seen.socket, ctx.runner);
     let (agents, panes) = (&seen.agents, &seen.panes);
@@ -1814,8 +1927,14 @@ fn launch_pass(ctx: &Ctx, project: &Project, seen: &Seen, threads: &[thread::Thr
             continue;
         }
         let t = match thread::claim_launch(project, &t.id) {
-            Ok(Some(t)) => t,
-            Ok(None) => continue,
+            Ok(Some(t)) => {
+                thread_cache.put_thread(&project.slug, t.clone());
+                t
+            }
+            Ok(None) => {
+                thread_cache.invalidate(&project.slug);
+                continue;
+            }
             Err(error) => {
                 errors.push(error);
                 continue;
@@ -1833,7 +1952,8 @@ fn launch_pass(ctx: &Ctx, project: &Project, seen: &Seen, threads: &[thread::Thr
                 // check as before. The refused ones are dropped for good.
                 let (model, refused) = crate::agents::split_model_args(&t.agent, &t.agent_args);
                 if !refused.is_empty() {
-                    thread::update(project, &t.id, |t| t.agent_args = model.clone())?;
+                    let updated = thread::update(project, &t.id, |t| t.agent_args = model.clone())?;
+                    thread_cache.put_thread(&project.slug, updated);
                     let summary = format!(
                         "{}: launched without agent arguments that are not a model flag: {}. Launch flags belong in a profile, which only the user sets (`hp profile list`)",
                         t.id,
@@ -1850,17 +1970,19 @@ fn launch_pass(ctx: &Ctx, project: &Project, seen: &Seen, threads: &[thread::Thr
                     Ok(profile) => profile,
                     Err(error) => {
                         let message = format!("{error:#}");
-                        thread::update(project, &t.id, |t| {
+                        let updated = thread::update(project, &t.id, |t| {
                             t.status = thread::Status::Failed;
                             t.error = message.clone();
                         })?;
+                        thread_cache.put_thread(&project.slug, updated);
                         inbox::write_in(project, &inbox::lane_of_thread(project, &t.id), "thread-state", &t.id, "not launched", &format!("{}: not launched: {message}", t.id), "")?;
                         return Ok(());
                     }
                 };
                 if profile.agent() != t.agent {
                     let agent = profile.agent().to_string();
-                    thread::update(project, &t.id, |t| t.agent = agent)?;
+                    let updated = thread::update(project, &t.id, |t| t.agent = agent)?;
+                    thread_cache.put_thread(&project.slug, updated);
                 }
                 (profile.agent().to_string(), crate::profiles::launch_args(&profile, &safety.thread_agent_args, &legacy))
             };
@@ -1903,11 +2025,18 @@ fn should_save_cheap_state(before: &steps::State, after: &steps::State, now: jif
 /// changed or at least [`TICK_AT_FLUSH_SECS`] elapsed since the last persisted
 /// `tick_at`. `hp context` runs in another process, so the persisted state is
 /// the only place the two meet.
-fn tick_cheap(ctx: &Ctx, project: &Project, sessions: &mut Sessions, timings: &mut Timings) -> Result<Option<Seen>> {
+fn tick_cheap(
+    ctx: &Ctx,
+    project: &Project,
+    sessions: &mut Sessions,
+    memory: &mut Memory,
+    thread_cache: &mut steps::ThreadCache,
+    timings: &mut Timings,
+) -> Result<Option<Seen>> {
     timings.stage(&project.slug, "state");
     let mut state = steps::load_state(project);
     let before = state.clone();
-    let result = tick_cheap_body(ctx, project, sessions, &mut state, timings);
+    let result = tick_cheap_body(ctx, project, sessions, memory, thread_cache, &mut state, timings);
     let now = jiff::Timestamp::now();
     let should_save = should_save_cheap_state(&before, &state, now);
     if should_save {
@@ -1924,7 +2053,15 @@ fn tick_cheap(ctx: &Ctx, project: &Project, sessions: &mut Sessions, timings: &m
 /// Returns `Ok(None)` when the project's session cannot be reached, or it has
 /// no record and no agent works in its folder: then no state is read, so
 /// nothing is ever reported as gone.
-fn tick_cheap_body(ctx: &Ctx, project: &Project, sessions: &mut Sessions, state: &mut steps::State, timings: &mut Timings) -> Result<Option<Seen>> {
+fn tick_cheap_body(
+    ctx: &Ctx,
+    project: &Project,
+    sessions: &mut Sessions,
+    memory: &mut Memory,
+    thread_cache: &mut steps::ThreadCache,
+    state: &mut steps::State,
+    timings: &mut Timings,
+) -> Result<Option<Seen>> {
     let recorded = project.coordinator();
     let record = match recorded {
         Some(record) => record,
@@ -2048,13 +2185,9 @@ fn tick_cheap_body(ctx: &Ctx, project: &Project, sessions: &mut Sessions, state:
     }
 
     timings.stage(slug, "thread_list");
-    let open = open_threads(project);
+    let open = thread_cache.open(project);
     timings.stage(slug, "threads");
-    let pass = thread_pass(project, &herdr, &record.socket, &open, &agents, &panes, None)?;
-    // Progress records of panes that are gone are dropped; a new agent in a
-    // reused pane id is told apart by its terminal id.
-    let live_ids: Vec<String> = panes.iter().map(|p| p.pane_id.clone()).collect();
-    crate::progress::prune(&ctx.root, &record.socket, &live_ids);
+    let pass = thread_pass(project, &herdr, &record.socket, &open, &agents, &panes, None, memory, thread_cache)?;
     first_error = first_error.or(pass.error);
     let coordinator_recorded = usize::from(!record.pane_id.is_empty());
     let coordinator_missing = usize::from(coordinator_recorded == 1 && coordinators.is_empty() && !panes.iter().any(|p| coordinator::pane_matches(&record, p)));
@@ -2120,7 +2253,17 @@ fn tick_cheap_body(ctx: &Ctx, project: &Project, sessions: &mut Sessions, state:
 
 /// Copies and launches, then inbox items, pull requests, routines,
 /// auto-resolve and housekeeping.
-fn tick_slow(ctx: &Ctx, project: &Project, seen: &Seen, memory: &mut Memory, log: &Log, timings: &mut Timings) -> Vec<anyhow::Error> {
+#[allow(clippy::too_many_arguments)]
+fn tick_slow(
+    ctx: &Ctx,
+    project: &Project,
+    seen: &Seen,
+    memory: &mut Memory,
+    thread_cache: &mut steps::ThreadCache,
+    refreshed_view: &mut bool,
+    log: &Log,
+    timings: &mut Timings,
+) -> Vec<anyhow::Error> {
     let slug = &project.slug;
     timings.stage(slug, "slow_load");
     let mut errors = Vec::new();
@@ -2132,7 +2275,7 @@ fn tick_slow(ctx: &Ctx, project: &Project, seen: &Seen, memory: &mut Memory, log
 
     // Local threads: copy home when the report changed, then launches.
     timings.stage(slug, "slow_thread_list");
-    let local = open_threads(project);
+    let local = thread_cache.open(project);
     timings.stage(slug, "copy");
     // One-time backfill for worktrees placed before `skills::prepare` wrote the
     // shared `.agents` link into `info/exclude`: without it a direct
@@ -2140,10 +2283,11 @@ fn tick_slow(ctx: &Ctx, project: &Project, seen: &Seen, memory: &mut Memory, log
     // (`dirty_worktree_requires_force`). Recorded, so each thread pays for
     // this check once, not every tick.
     for t in local.iter().filter(|t| t.status == thread::Status::Open && t.kind == thread::Kind::Worktree && !t.worktree_path.is_empty() && !t.agents_excluded) {
-        if crate::skills::exclude_shared_link_if_present(Path::new(&t.repo), Path::new(&t.worktree_path)).is_ok()
-            && let Err(error) = thread::update(project, &t.id, |t| t.agents_excluded = true)
-        {
-            errors.push(error.context(format!("{}: .agents exclude backfill", t.id)));
+        if crate::skills::exclude_shared_link_if_present(Path::new(&t.repo), Path::new(&t.worktree_path)).is_ok() {
+            match thread::update(project, &t.id, |t| t.agents_excluded = true) {
+                Ok(updated) => thread_cache.put_thread(slug, updated),
+                Err(error) => errors.push(error.context(format!("{}: .agents exclude backfill", t.id))),
+            }
         }
     }
     for t in local.iter().filter(|t| t.status == thread::Status::Open) {
@@ -2157,26 +2301,28 @@ fn tick_slow(ctx: &Ctx, project: &Project, seen: &Seen, memory: &mut Memory, log
                     if let thread::CopyOutcome::Partial(notes) = outcome {
                         copy_notes.insert(t.id.clone(), notes);
                     }
-                    let updated = thread::update(project, &t.id, |t| {
+                    match thread::update(project, &t.id, |t| {
                         t.report_hash = hash.clone();
                         t.last_report_change = project::now();
-                    });
-                    errors.extend(updated.err());
+                    }) {
+                        Ok(updated) => thread_cache.put_thread(slug, updated),
+                        Err(error) => errors.push(error),
+                    }
                 }
             }
         }
     }
     timings.stage(slug, "launch");
-    launch_pass(ctx, project, seen, &local, &mut may_start, &mut errors);
+    launch_pass(ctx, project, seen, &local, &mut may_start, thread_cache, &mut errors);
 
     timings.stage(slug, "slow_state");
     let mut state = steps::load_state(project);
     let before = state.clone();
 
     timings.stage(slug, "items");
-    errors.extend(steps::write_thread_items(project, &mut state, transitions, seen.session_lost, &copy_notes).err());
+    errors.extend(steps::write_thread_items_with(project, &mut state, transitions, seen.session_lost, &copy_notes, thread_cache).err());
     errors.extend(steps::write_stuck_items(project, &mut state, &seen.stuck).err());
-    errors.extend(steps::write_idle_notes(project, &mut state, now).err());
+    errors.extend(steps::write_idle_notes_with(project, &mut state, now, thread_cache.get(project)).err());
     // The registry audit, on its own clock (`steps::AUDIT_EVERY_SECS`) instead
     // of on the sweep routine's: that prompt is suppressed while a project is
     // quiet, which is exactly when a resolved thread that never stopped running
@@ -2205,18 +2351,18 @@ fn tick_slow(ctx: &Ctx, project: &Project, seen: &Seen, memory: &mut Memory, log
     // A coordinator whose recorded terminal is gone and whose agent could not
     // be found anywhere: one `coordinator` item per lane, so a project nobody is
     // watching still says that no prompt can reach it. Nothing restarts it.
-    errors.extend(steps::write_coordinator_lost_items(project, &mut state, &seen.lost_coordinators).err());
+    errors.extend(steps::write_coordinator_lost_items_with(project, &mut state, &seen.lost_coordinators, thread_cache.get(project)).err());
     timings.stage(slug, "pr");
-    errors.extend(steps::pull_requests(ctx, project, &mut state, memory, now));
+    errors.extend(steps::pull_requests_with(ctx, project, &mut state, memory, now, thread_cache));
     timings.stage(slug, "resolve");
-    errors.extend(steps::resolve_merged(ctx, project, &mut state, now));
+    errors.extend(steps::resolve_merged_with(ctx, project, &mut state, Some(memory), now, thread_cache));
     timings.stage(slug, "routines");
-    errors.extend(routine_pass(project, &mut state, seen.coordinator));
+    errors.extend(routine_pass(project, &mut state, seen.coordinator, Some(thread_cache.get(project))));
     if let Ok((settings, _)) = project.read_project_md() {
         // First the close a reader is likelier to be surprised by (a thread
         // that produced nothing, resolved after `auto_resolve_nopr`), then the
         // week-long idle rule.
-        let nopr = steps::auto_resolve_nopr(ctx, project, &settings, &mut state, now);
+        let nopr = steps::auto_resolve_nopr_with(ctx, project, &settings, &mut state, now, thread_cache);
         if !nopr.resolved.is_empty() {
             log.line(&format!(
                 "{}: resolved {} automatically (no pull request, no commit of its own, its report unchanged for {}): `auto_resolve_nopr`",
@@ -2229,12 +2375,12 @@ fn tick_slow(ctx: &Ctx, project: &Project, seen: &Seen, memory: &mut Memory, log
         for line in &nopr.branches {
             log.line(&format!("{}: {line}", project.slug));
         }
-        errors.extend(steps::auto_resolve(ctx, project, &settings, memory, now));
+        errors.extend(steps::auto_resolve_with(ctx, project, &settings, memory, now, thread_cache));
     }
     // Backstop for inbox items whose thread is long resolved: they can no
     // longer be acted on, and unhandled ones are re-announced forever.
     timings.stage(slug, "housekeeping");
-    match steps::archive_items_of_resolved_threads(project, now) {
+    match steps::archive_items_of_resolved_threads_with(project, now, thread_cache.get(project)) {
         Ok(archived) if !archived.is_empty() => {
             let mut per_thread: std::collections::BTreeMap<&str, usize> = Default::default();
             for (_, subject) in &archived {
@@ -2246,17 +2392,35 @@ fn tick_slow(ctx: &Ctx, project: &Project, seen: &Seen, memory: &mut Memory, log
         Ok(_) => {}
         Err(error) => errors.push(error.context("archiving items of resolved threads")),
     }
-    // Orphan home Spaces and the thread Space once empty. The sweep decides
-    // whether to close a Space from the session's listing, so it is given one no
-    // older than a round: the held view is dropped when it predates this.
-    crate::core::view::refresh_if_older(VIEW_FRESH);
-    errors.extend(crate::spaces::close_empty(ctx, project, &herdr));
+    // Orphan home Spaces and the thread Space once empty. Throttled to run when
+    // the open thread count changed, the previous check closed a Space, or 5
+    // minutes have elapsed. Refresh the held view at most once per round when
+    // a slow round exceeded `VIEW_FRESH`, so subsequent projects share it.
+    let open_ids: std::collections::BTreeSet<String> = thread_cache
+        .get(project)
+        .iter()
+        .filter(|t| matches!(t.status, thread::Status::Open | thread::Status::Starting))
+        .map(|t| t.id.clone())
+        .collect();
+    if steps::should_check_empty_spaces(memory.space_checks.get(slug).copied(), open_ids.len(), now) {
+        if !*refreshed_view {
+            crate::core::view::refresh_if_older(VIEW_FRESH);
+            *refreshed_view = true;
+        }
+        let outcome = crate::spaces::close_empty_with(ctx, project, &herdr, thread_cache);
+        errors.extend(outcome.errors);
+        memory.space_checks.insert(
+            slug.clone(),
+            steps::SpaceCheck { open_count: open_ids.len(), last_closed: outcome.closed > 0, checked_at: now },
+        );
+    }
     // The home Space's label and the thread Space's follow the project's name
-    // without an `open`.
-    crate::spaces::sync_home_label(project, &herdr);
-    crate::spaces::sync_threads_label(project, &herdr);
-    inbox::prune_done(project, steps::DONE_RETENTION_DAYS);
-    let open_ids: std::collections::BTreeSet<String> = open_threads(project).into_iter().map(|t| t.id).collect();
+    // without an `open`, sharing one `workspace_list()` call.
+    crate::spaces::sync_labels(project, &herdr);
+    if steps::should_prune_inbox_done(memory.last_inbox_prune.get(slug).copied(), now) {
+        inbox::prune_done(project, steps::DONE_RETENTION_DAYS);
+        memory.last_inbox_prune.insert(slug.clone(), now);
+    }
     state.prune_closed_threads(&open_ids);
     if state != before {
         errors.extend(steps::save_state(project, &state).err());
@@ -2860,7 +3024,8 @@ mod tests {
         let seen = Seen { socket: f.project.coordinator().unwrap().socket, agents: Vec::new(), panes: vec![pane], ..Seen::default() };
         let mut may_start = true;
         let mut errors = Vec::new();
-        launch_pass(&ctx, &f.project, &seen, &[stale_snapshot], &mut may_start, &mut errors);
+        let mut thread_cache = steps::ThreadCache::new();
+        launch_pass(&ctx, &f.project, &seen, &[stale_snapshot], &mut may_start, &mut thread_cache, &mut errors);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(runner.count("agent start"), 0);
         let current = thread::load(&f.project, &pending.id).unwrap();
@@ -3528,7 +3693,7 @@ mod tests {
         );
         let coord_online = has_routine_coordinator(&project, &[live_pane("p2", "c-2")]);
         assert!(!coord_online);
-        assert!(routine_pass(&project, &mut state, coord_online).is_empty());
+        assert!(routine_pass(&project, &mut state, coord_online, None).is_empty());
         assert!(inbox::unhandled(&project).is_empty(), "side-lane coordinator must not trigger default-lane routine");
         assert_eq!(state.routines["sweep"].no_coordinator, 1);
 
@@ -3686,5 +3851,103 @@ mod tests {
         // ...AND tick_slow still ran and pruned closed thread `t-9999` from State::prs!
         let after = steps::load_state(&project);
         assert!(!after.prs.contains_key("t-9999"), "tick_slow must still run and prune closed threads");
+    }
+
+    #[test]
+    fn recent_pending_briefs_skips_old_toml_files_by_mtime() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let t = thread::allocate(&project, |t| {
+            t.title = "new".into();
+            t.kind = thread::Kind::Local;
+            t.agent = "pi".into();
+            t.status = thread::Status::Open;
+            t.prompt_pending = true;
+            t.launch_attempts = 1;
+        })
+        .unwrap();
+
+        let now = std::time::SystemTime::now();
+        let found = recent_pending_briefs(&project, now);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, t.id);
+
+        // When `now` is beyond BRIEF_MTIME_WINDOW after the file's mtime, it is skipped without parsing.
+        let later = now + BRIEF_MTIME_WINDOW + Duration::from_secs(60);
+        assert!(recent_pending_briefs(&project, later).is_empty());
+    }
+
+    #[test]
+    fn thread_pass_gates_stuck_screen_checks_by_kind_and_state_change_seq() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "demo", vec![]).unwrap();
+
+        let pi_t = thread::allocate(&project, |t| {
+            t.title = "pi thread".into();
+            t.kind = thread::Kind::Local;
+            t.agent = "pi".into();
+            t.status = thread::Status::Open;
+            t.pane_id = "p-pi".into();
+            t.agent_name = "hp-demo-t-0001".into();
+            t.prompt_pending = false;
+        })
+        .unwrap();
+        let agy_t = thread::allocate(&project, |t| {
+            t.title = "agy thread".into();
+            t.kind = thread::Kind::Local;
+            t.agent = "agy".into();
+            t.status = thread::Status::Open;
+            t.pane_id = "p-agy".into();
+            t.agent_name = "hp-demo-t-0002".into();
+            t.prompt_pending = false;
+        })
+        .unwrap();
+
+        let core = crate::fake_hc::FakeCore::new();
+        core.terminal("p-pi", &pi_t.thread_dir, &[("hp_agent", "hp-demo-t-0001"), ("hp_kind", "pi")]);
+        core.set_status("p-pi", "idle");
+        core.set_turn("p-pi", 3);
+        core.set_screen("p-pi", "Error: Retry failed after 3 attempts: terminated\n");
+
+        core.terminal("p-agy", &agy_t.thread_dir, &[("hp_agent", "hp-demo-t-0002"), ("hp_kind", "agy")]);
+        core.set_status("p-agy", "idle");
+        core.set_turn("p-agy", 2);
+        core.set_screen("p-agy", "Error: Retry failed after 3 attempts: terminated\n");
+
+        let herdr = Core::new("hc", "", &core);
+        let (agents, panes) = herdr.lists().unwrap();
+        let env = Env::for_test(home.path(), &[]);
+        let ctx = Ctx { env: &env, root, config_dir: home.path().join("cfg"), runner: &core, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+        let mut cache = steps::ThreadCache::new();
+        let read_calls = |pane: &str| {
+            core.calls
+                .borrow()
+                .iter()
+                .filter(|c| c.as_str() == format!("hc --json read {pane}"))
+                .count()
+        };
+
+        // Tick 1: pi is read once and reports stuck; agy is never read.
+        let p1 = thread_pass(&project, &herdr, "", &[pi_t.clone(), agy_t.clone()], &agents, &panes, None, &mut memory, &mut cache).unwrap();
+        assert_eq!(p1.stuck.len(), 1);
+        assert_eq!(p1.stuck[0].id, pi_t.id);
+        assert_eq!(read_calls("p-pi"), 1);
+        assert_eq!(read_calls("p-agy"), 0);
+
+        // Tick 2 (same state_change_seq=3, state=idle): 0 new `hc read`, stuck verdict preserved.
+        let p2 = thread_pass(&project, &herdr, "", &[pi_t.clone(), agy_t.clone()], &agents, &panes, None, &mut memory, &mut cache).unwrap();
+        assert_eq!(p2.stuck.len(), 1);
+        assert_eq!(read_calls("p-pi"), 1, "unchanged idle pi pane must not be re-read");
+        assert_eq!(read_calls("p-agy"), 0);
+
+        // Tick 3 (state_change_seq advances to 4 and screen clears): re-reads once and clears stuck.
+        core.set_turn("p-pi", 4);
+        core.set_screen("p-pi", "all good\n");
+        let (agents2, panes2) = herdr.lists().unwrap();
+        let p3 = thread_pass(&project, &herdr, "", &[pi_t, agy_t], &agents2, &panes2, None, &mut memory, &mut cache).unwrap();
+        assert!(p3.stuck.is_empty());
+        assert_eq!(read_calls("p-pi"), 2);
     }
 }

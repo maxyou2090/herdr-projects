@@ -266,28 +266,13 @@ fn cut(summary: &str) -> String {
 pub fn needs_you_text(ctx: &Ctx, slugs: &[String]) -> Result<String> {
     let now = jiff::Timestamp::now();
     let projects: Vec<Project> = slugs.iter().map(|slug| Project::load(&ctx.root, slug)).collect::<Result<Vec<_>>>()?;
-    let socket_of = |project: &Project| project.coordinator().map(|record| record.socket).unwrap_or_default();
-    let mut views: std::collections::BTreeMap<String, Option<threads::SessionView>> = std::collections::BTreeMap::new();
-    // A project that has a coordinator record answers for its whole session in
-    // one try; one with no record has to look for an agent of its own first.
-    let mut ordered: Vec<&Project> = projects.iter().collect();
-    ordered.sort_by_key(|project| project.coordinator().is_none());
-    for project in ordered {
-        let socket = socket_of(project);
-        // Keep trying until this session answers: an early project may have no
-        // record at all, and its `None` says nothing about the session.
-        if views.get(&socket).is_some_and(Option::is_some) {
-            continue;
-        }
-        let view = threads::session_view(ctx, project);
-        views.insert(socket, view);
-    }
+    let mut sessions = threads::SessionCache::new();
     // (slug, the line without its slug column)
     let mut lines: Vec<(String, String)> = Vec::new();
     let mut details: Vec<(usize, String)> = Vec::new();
     for project in &projects {
         let slug = &project.slug;
-        let view = views.get(&socket_of(project)).and_then(Option::as_ref);
+        let view = sessions.for_project(ctx, project);
         let rows = threads::rows_with_view(project, view);
         let mut waiting: Vec<Row> = rows
             .into_iter()
@@ -335,12 +320,14 @@ pub fn run(ctx: &Ctx, slug: Option<&str>, all: bool, wait: bool, needs_you: bool
     } else if needs_you {
         print!("{}", needs_you_text(ctx, &slugs)?);
     } else {
+        let mut sessions = threads::SessionCache::new();
         for (index, slug) in slugs.iter().enumerate() {
             let project = Project::load(&ctx.root, slug)?;
             if index > 0 {
                 println!();
             }
-            print!("{}", render(&project, &threads::rows(ctx, &project)));
+            let view = sessions.for_project(ctx, &project);
+            print!("{}", render(&project, &threads::rows_with_view(&project, view)));
         }
     }
     // `--wait` is for a person reading it; an agent calling this never waits.

@@ -482,6 +482,19 @@ pub mod view {
         });
     }
 
+    /// Drops only one pane's cached terminal record, keeping the session's
+    /// terminal list and every other pane's record intact. Called after
+    /// `send`, `keys`, or `interrupt`, which may change that pane's state
+    /// without adding or removing terminals.
+    pub fn forget_pane(session: &str, pane: &str) {
+        with(|view| {
+            view.terms.remove(&(session.to_string(), pane.to_string()));
+            view.terms.retain(|(s, _), term| {
+                s != session || (term.name.as_deref() != Some(pane) && term.address != pane)
+            });
+        });
+    }
+
     /// [`forget`] when the held view is older than `max`: for a caller that
     /// judges on it (closing Spaces), a listing from the start of a slow pass is
     /// not good enough.
@@ -761,50 +774,65 @@ impl<'a> Core<'a> {
         Ok(true)
     }
 
+    fn term_to_pane(t: &Term) -> Pane {
+        Pane {
+            pane_id: t.pane_id(),
+            tab_id: t.label(L_TAB),
+            workspace_id: t.label(L_WS),
+            cwd: t.cwd(),
+            foreground_cwd: t.cwd(),
+            terminal_id: t.address.clone(),
+            focused: false,
+            tokens: t.labels.clone(),
+        }
+    }
+
+    fn term_to_agent(t: &Term) -> Agent {
+        let status = t.status.clone().unwrap_or_default();
+        Agent {
+            pane_id: t.pane_id(),
+            tab_id: t.label(L_TAB),
+            workspace_id: t.label(L_WS),
+            name: t.label(L_AGENT),
+            agent: crate::agents::canonical_kind(&t.label(L_KIND)).to_string(),
+            agent_status: if t.reported { status.state.clone() } else { String::new() },
+            agent_status_msg: if t.reported { clean_status_msg(status.msg.as_deref()) } else { String::new() },
+            cwd: t.cwd(),
+            foreground_cwd: t.cwd(),
+            terminal_id: t.address.clone(),
+            state_change_seq: t.turn,
+            agent_session: {
+                let value = t.label(L_SESSION);
+                (!value.is_empty()).then_some(AgentSession { value })
+            },
+            interactive_ready: t.reported,
+            tokens: t.labels.clone(),
+        }
+    }
+
+    /// Reads both the agent and pane lists from a single `terminals()` pass,
+    /// so one-shot CLI callers do not pay for `hc ls` + `hc get` twice.
+    pub fn lists(&self) -> Result<(Vec<Agent>, Vec<Pane>), CoreError> {
+        let terms = self.terminals()?;
+        let agents = terms
+            .iter()
+            .filter(|t| !t.label(L_AGENT).is_empty())
+            .map(Self::term_to_agent)
+            .collect();
+        let panes = terms.iter().map(Self::term_to_pane).collect();
+        Ok((agents, panes))
+    }
+
     pub fn pane_list(&self) -> Result<Vec<Pane>, CoreError> {
-        Ok(self
-            .terminals()?
-            .into_iter()
-            .map(|t| Pane {
-                pane_id: t.pane_id(),
-                tab_id: t.label(L_TAB),
-                workspace_id: t.label(L_WS),
-                cwd: t.cwd(),
-                foreground_cwd: t.cwd(),
-                terminal_id: t.address.clone(),
-                focused: false,
-                tokens: t.labels.clone(),
-            })
-            .collect())
+        Ok(self.terminals()?.iter().map(Self::term_to_pane).collect())
     }
 
     pub fn agent_list(&self) -> Result<Vec<Agent>, CoreError> {
         Ok(self
             .terminals()?
-            .into_iter()
+            .iter()
             .filter(|t| !t.label(L_AGENT).is_empty())
-            .map(|t| {
-                let status = t.status.clone().unwrap_or_default();
-                Agent {
-                    pane_id: t.pane_id(),
-                    tab_id: t.label(L_TAB),
-                    workspace_id: t.label(L_WS),
-                    name: t.label(L_AGENT),
-                    agent: crate::agents::canonical_kind(&t.label(L_KIND)).to_string(),
-                    agent_status: if t.reported { status.state.clone() } else { String::new() },
-                    agent_status_msg: if t.reported { clean_status_msg(status.msg.as_deref()) } else { String::new() },
-                    cwd: t.cwd(),
-                    foreground_cwd: t.cwd(),
-                    terminal_id: t.address.clone(),
-                    state_change_seq: t.turn,
-                    agent_session: {
-                        let value = t.label(L_SESSION);
-                        (!value.is_empty()).then_some(AgentSession { value })
-                    },
-                    interactive_ready: t.reported,
-                    tokens: t.labels.clone(),
-                }
-            })
+            .map(Self::term_to_agent)
             .collect())
     }
 
@@ -1099,6 +1127,7 @@ impl<'a> Core<'a> {
     /// others: the first refusal is returned once the rest are tried.
     pub fn workspace_close(&self, workspace: &str) -> Result<(), CoreError> {
         if workspace.starts_with("sp") && crate::app::running(self.runner) && crate::app::space_close(self.runner, workspace) {
+            view::forget();
             return Ok(());
         }
         let mut refused = None;
@@ -1156,13 +1185,16 @@ impl<'a> Core<'a> {
         }
         let deadline = std::time::Instant::now() + END_WAIT;
         loop {
-            // Whether it is gone yet is the whole question: ask core, not a
-            // view held from before the kill.
-            view::forget();
+            // Whether it is gone yet is the whole question: ask core for this
+            // pane, not a view held from before the kill.
+            view::forget_pane(&self.session, pane);
             match self.terminal_fate(pane) {
                 Ok(fate) if !fate.live() => break,
                 // Gone from core's own view: nothing to remove.
-                Err(error) if error.code == "pane_not_found" => return Ok(()),
+                Err(error) if error.code == "pane_not_found" => {
+                    view::forget();
+                    return Ok(());
+                }
                 // A terminal that will not go, or a core that will not answer:
                 // stop waiting and let `rm` say what it found.
                 Ok(_) if std::time::Instant::now() >= deadline => break,
@@ -1351,7 +1383,7 @@ impl<'a> Core<'a> {
         loop {
             // The program's status is what this waits for: never read it from a
             // view held from before the send.
-            view::forget();
+            view::forget_pane(&self.session, pane);
             let agent = self.agent(pane)?;
             if agent.reported_status_blocked() {
                 return Err(CoreError {
@@ -1405,7 +1437,7 @@ impl<'a> Core<'a> {
     /// `"started": true` or an omitted field returns `Ok(true)`.
     pub fn agent_prompt_started(&self, target: &str, text: &str) -> Result<bool, CoreError> {
         let result = self.json(&["send", target, text], CALL_TIMEOUT);
-        view::forget();
+        view::forget_pane(&self.session, target);
         let result = result?;
         Ok(result["started"].as_bool() != Some(false))
     }
@@ -1413,7 +1445,7 @@ impl<'a> Core<'a> {
     /// Submits a prompt and returns core's word on whether the turn started.
     pub fn agent_prompt_confirmed(&self, target: &str, text: &str) -> Result<(), CoreError> {
         let result = self.json(&["send", target, text], PROMPT_WAIT + Duration::from_secs(5));
-        view::forget();
+        view::forget_pane(&self.session, target);
         let result = result?;
         match result["started"].as_bool() {
             Some(true) => Ok(()),
@@ -1450,7 +1482,7 @@ impl<'a> Core<'a> {
         let mut args: Vec<&str> = vec!["keys", target];
         args.extend(keys.iter().map(String::as_str));
         let sent = self.json(&args, CALL_TIMEOUT).map(|_| ());
-        view::forget();
+        view::forget_pane(&self.session, target);
         sent
     }
 
@@ -1460,7 +1492,7 @@ impl<'a> Core<'a> {
     /// the pane's own status is the answer on the next tick.
     pub fn interrupt(&self, pane: &str) -> Result<(), CoreError> {
         let pressed = self.json(&["interrupt", pane], INTERRUPT_TIMEOUT).map(|_| ());
-        view::forget();
+        view::forget_pane(&self.session, pane);
         pressed
     }
 
@@ -1468,7 +1500,7 @@ impl<'a> Core<'a> {
     /// paste plus Enter, and that is what every caller here wants.
     pub fn pane_send_text(&self, pane: &str, text: &str) -> Result<(), CoreError> {
         let sent = self.json(&["send", pane, text], CALL_TIMEOUT).map(|_| ());
-        view::forget();
+        view::forget_pane(&self.session, pane);
         sent
     }
 
@@ -2084,5 +2116,42 @@ mod tests {
         let err = next_name_with(long_label, std::slice::from_ref(&first), |_| "abcdef".to_string()).unwrap_err();
         assert_eq!(err.code, "failed");
         assert!(err.message.contains("after"), "{err}");
+    }
+
+    #[test]
+    fn send_keys_and_interrupt_only_invalidate_target_pane_in_held_view() {
+        let fake = crate::fake_hc::FakeCore::new();
+        let herdr = Core::new("hc", "", &fake);
+        fake.terminal("t1", "/r/a", &[("hp_ws", "sp1")]);
+        fake.terminal("t2", "/r/b", &[("hp_ws", "sp1")]);
+
+        view::begin();
+        assert_eq!(herdr.terminals().unwrap().len(), 2);
+        let ls_count = || fake.calls.borrow().iter().filter(|c| c.as_str() == "hc --json ls").count();
+        let get_count = |pane: &str| fake.calls.borrow().iter().filter(|c| c.as_str() == format!("hc --json get {pane}")).count();
+        assert_eq!(ls_count(), 1);
+        assert_eq!(get_count("t1"), 1);
+        assert_eq!(get_count("t2"), 1);
+
+        // send/keys/interrupt only forget the target pane (`t1`), keeping `hc ls` and `t2` cached.
+        herdr.agent_prompt_started("t1", "hello").unwrap();
+        assert_eq!(herdr.terminals().unwrap().len(), 2);
+        assert_eq!(ls_count(), 1, "send must not drop session terminal list");
+        assert_eq!(get_count("t1"), 2, "target pane must be refreshed");
+        assert_eq!(get_count("t2"), 1, "other panes must stay cached");
+
+        herdr.agent_send_keys("t1", &["enter".to_string()]).unwrap();
+        assert_eq!(herdr.terminals().unwrap().len(), 2);
+        assert_eq!(ls_count(), 1);
+        assert_eq!(get_count("t1"), 3);
+        assert_eq!(get_count("t2"), 1);
+
+        herdr.interrupt("t1").unwrap();
+        assert_eq!(herdr.terminals().unwrap().len(), 2);
+        assert_eq!(ls_count(), 1);
+        assert_eq!(get_count("t1"), 4);
+        assert_eq!(get_count("t2"), 1);
+
+        view::end();
     }
 }

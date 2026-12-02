@@ -28,21 +28,77 @@ pub struct SessionView<'a> {
 /// record and no agent works in its folder in the current session.
 pub fn session_view<'a>(ctx: &'a Ctx, project: &Project) -> Option<SessionView<'a>> {
     // A record is the session it names, empty for the default core; whether that
-    // core answers is the two calls below, not a path on disk.
+    // core answers is the listing below, not a path on disk.
     let record = match project.coordinator() {
         Some(record) => record,
         None => {
             let session = crate::paths::resolve_session(&Default::default(), ctx.env).ok()?;
             let socket = session.socket.clone();
-            let agents = Core::new(ctx.env.hc_bin(), &socket, ctx.runner).agent_list().ok()?;
+            let herdr = Core::new(ctx.env.hc_bin(), &socket, ctx.runner);
+            let (agents, panes) = herdr.lists().ok()?;
             // Read only: the ticker records it on its next tick.
-            crate::coordinator::found(project, &socket, &agents)?
+            crate::coordinator::found(project, &socket, &agents)?;
+            return Some(SessionView { herdr, socket, agents, panes });
         }
     };
     let herdr = Core::new(ctx.env.hc_bin(), &record.socket, ctx.runner);
-    let agents = herdr.agent_list().ok()?;
-    let panes = herdr.pane_list().ok()?;
+    let (agents, panes) = herdr.lists().ok()?;
     Some(SessionView { herdr, socket: record.socket, agents, panes })
+}
+
+/// Reusable per-session cache of [`SessionView`], keyed by normalized
+/// [`crate::core::session_key`]. Multi-project CLI commands (`list`,
+/// `overview`, `doctor`, `sweep`) share one instance so N projects in the same
+/// core session pay for one `terminals()` listing instead of N.
+pub struct SessionCache<'a> {
+    views: std::collections::BTreeMap<String, Option<SessionView<'a>>>,
+}
+
+impl<'a> Default for SessionCache<'a> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'a> SessionCache<'a> {
+    pub fn new() -> Self {
+        Self { views: std::collections::BTreeMap::new() }
+    }
+
+    /// Returns the cached [`SessionView`] for `socket` (normalized via
+    /// [`crate::core::session_key`]), querying core at most once per key.
+    pub fn for_socket(&mut self, ctx: &'a Ctx, socket: &str) -> Option<&SessionView<'a>> {
+        let key = crate::core::session_key(socket);
+        self.views
+            .entry(key.clone())
+            .or_insert_with(|| {
+                let herdr = Core::new(ctx.env.hc_bin(), &key, ctx.runner);
+                let (agents, panes) = herdr.lists().ok()?;
+                Some(SessionView { herdr, socket: socket.to_string(), agents, panes })
+            })
+            .as_ref()
+    }
+
+    /// Returns the cached [`SessionView`] for `project`: uses its recorded
+    /// coordinator socket when present, otherwise resolves the current session
+    /// and verifies an agent works in the project's folder (matching
+    /// [`session_view`]).
+    pub fn for_project(&mut self, ctx: &'a Ctx, project: &Project) -> Option<&SessionView<'a>> {
+        if let Some(record) = project.coordinator() {
+            return self.for_socket(ctx, &record.socket);
+        }
+        let session = crate::paths::resolve_session(&Default::default(), ctx.env).ok()?;
+        let key = crate::core::session_key(&session.socket);
+        let found = {
+            let view = self.for_socket(ctx, &session.socket)?;
+            crate::coordinator::found(project, &session.socket, &view.agents).is_some()
+        };
+        if found {
+            self.views.get(&key).and_then(Option::as_ref)
+        } else {
+            None
+        }
+    }
 }
 
 fn require_session<'a>(ctx: &'a Ctx, project: &Project) -> Result<SessionView<'a>> {
@@ -2759,5 +2815,36 @@ mod coordinator_caller_tests {
         };
         let got_blank = row(&thread, root.path(), Some(&view_blank_msg), now);
         assert_eq!(got_blank.note, "error");
+    }
+
+    #[test]
+    fn session_cache_reuses_one_listing_across_projects_in_same_session() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let alpha = project::create(&root, "alpha", vec![]).unwrap();
+        let beta = project::create(&root, "beta", vec![]).unwrap();
+        alpha.update_coordinator(|c| c.socket = String::new()).unwrap();
+        // Legacy socket path normalizes to the same default session key "".
+        beta.update_coordinator(|c| c.socket = "/tmp/old-herdr.sock".into()).unwrap();
+
+        let core = crate::fake_hc::FakeCore::new();
+        core.terminal("hpc-alpha", &alpha.canonical_dir().to_string_lossy(), &[("hp_agent", "hpc-alpha")]);
+        core.terminal("hpc-beta", &beta.canonical_dir().to_string_lossy(), &[("hp_agent", "hpc-beta")]);
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let ctx = Ctx {
+            env: &env,
+            root,
+            config_dir: home.path().join("cfg"),
+            runner: &core,
+            detached_ticker: false,
+        };
+        let mut cache = SessionCache::new();
+        assert!(cache.for_project(&ctx, &alpha).is_some());
+        assert!(cache.for_project(&ctx, &beta).is_some());
+        let ls_calls = core.calls.borrow().iter().filter(|c| c.as_str() == "hc --json ls").count();
+        let get_calls = core.calls.borrow().iter().filter(|c| c.starts_with("hc --json get")).count();
+        assert_eq!(ls_calls, 1, "both projects share one hc ls: {:?}", core.calls.borrow());
+        assert_eq!(get_calls, 2, "each terminal is fetched once, not per project: {:?}", core.calls.borrow());
     }
 }
