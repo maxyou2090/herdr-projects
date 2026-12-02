@@ -1860,6 +1860,7 @@ pub fn lane_adopt(ctx: &Ctx, project: Option<&str>, handle: &str) -> Result<()> 
         })?;
     }
     crate::labels::report_pane(&herdr, &pane, &crate::labels::coordinator_display(&project, Some(&lane.id)), &project.slug, Some(&lane.id));
+    crate::coordinator::keep_names_for_lane(&herdr, &project, &pane, Some(&lane.id));
     let prefix = crate::coordinator::current_prefix(&ctx.root)?;
     println!("lane `{}` ({}) is coordinated by pane {pane}", lane.label, lane.id);
     println!("Commands: {prefix}");
@@ -1931,6 +1932,7 @@ pub fn lane_assign(ctx: &Ctx, project: &Project, handle: &str, pane: &str) -> Re
         }
     })?;
     crate::labels::report_pane(&session.herdr, pane, &crate::labels::coordinator_display(project, Some(&lane.id)), &project.slug, Some(&lane.id));
+    crate::coordinator::keep_names_for_lane(&session.herdr, project, pane, Some(&lane.id));
     if !old_pane.is_empty() && old_pane != pane {
         // Clear only the lane claim: the old pane may still be a shell or an
         // agent the user is using for something else. It must not keep saying

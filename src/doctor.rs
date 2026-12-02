@@ -566,10 +566,8 @@ fn report(
                     &label,
                     notes.join("; "),
                 );
-                if let Some(view) = &app_view {
-                    for note in coordinator_name_notes(&herdr, &project, view, record.as_ref()) {
-                        check(&mut out, None, &format!("names {slug}"), note);
-                    }
+                for (status, note) in sync_coordinator_names(&herdr, &project, app_view.as_ref(), record.as_ref(), fix, runner) {
+                    check(&mut out, status, &format!("names {slug}"), note);
                 }
                 // §5.4: a lane pane that is alive but unrecognizable is a
                 // warning, never a FAIL — the project still works, but the
@@ -723,49 +721,146 @@ fn coordinator_rows(project: &project::Project, record: Option<&project::Coordin
         .collect()
 }
 
+fn coordinator_panes_with_lanes(
+    project: &project::Project,
+    record: Option<&project::Coordinator>,
+) -> std::collections::BTreeMap<String, Option<String>> {
+    let mut panes = std::collections::BTreeMap::new();
+    if let Some(registry) = crate::lanes::Registry::load(project) {
+        for lane in registry.open_lanes().into_iter().filter(|lane| !lane.pane_id.is_empty()) {
+            panes.insert(lane.pane_id.clone(), Some(lane.id.clone()));
+        }
+        if let Some(record) = record
+            && !record.pane_id.is_empty()
+        {
+            panes.entry(record.pane_id.clone()).or_insert_with(|| registry.default_lane().map(|lane| lane.id.clone()));
+        }
+    } else if let Some(record) = record
+        && !record.pane_id.is_empty()
+    {
+        panes.insert(record.pane_id.clone(), None);
+    }
+    panes
+}
+
+fn coordinator_name_issue(
+    project: &project::Project,
+    pane: &str,
+    address: &str,
+    space: &str,
+    tab: &str,
+    current_tab_label: &str,
+    label: &str,
+    tab_label: &str,
+    view: Option<&serde_json::Value>,
+) -> Option<String> {
+    if let Some(view) = view {
+        if space.is_empty() || tab.is_empty() {
+            return Some(format!(
+                "coordinator {pane} carries no `hp_ws`/`hp_tab` and the app knows no Space for it; `open {}` names it",
+                project.slug
+            ));
+        }
+        match crate::app::shown_in(view, space, address) {
+            Some(shown) if shown.space == label && shown.tab_name == tab_label && current_tab_label == tab_label => None,
+            Some(shown) if shown.space == label && shown.tab_name == tab_label => Some(format!(
+                "coordinator {pane} carries `hp_tab_label` `{current_tab_label}`, not `{tab_label}`; `doctor --fix` or `open {}` updates it (the ticker does it every tick too)",
+                project.slug
+            )),
+            Some(shown) => Some(format!(
+                "coordinator {pane} sits in the app's Space `{}` tab `{}`, not `{label}` / `{tab_label}`; `open {}` renames both (the ticker does it every tick too)",
+                shown.space, shown.tab_name, project.slug
+            )),
+            None => Some(format!(
+                "the app does not show coordinator {pane} ({address}) in Space {space}; `open {}` puts its Space and tab names on it",
+                project.slug
+            )),
+        }
+    } else if current_tab_label != tab_label {
+        Some(format!(
+            "coordinator {pane} carries `hp_tab_label` `{current_tab_label}`, not `{tab_label}`; `doctor --fix` or `open {}` updates it (the ticker does it every tick too)",
+            project.slug
+        ))
+    } else {
+        None
+    }
+}
+
+/// Checks (and with `fix`, refreshes) every live coordinator's Space name,
+/// `hp_tab_label`, and herdr app tab title against the unified lane tab name
+/// (`c-1`, `c-2`, `c-3 · fixbug`, etc.).
+fn sync_coordinator_names(
+    herdr: &Core,
+    project: &project::Project,
+    view: Option<&serde_json::Value>,
+    record: Option<&project::Coordinator>,
+    fix: bool,
+    runner: &dyn Runner,
+) -> Vec<(Option<bool>, String)> {
+    let label = project.display_name();
+    let mut out = Vec::new();
+    for (pane, lane_id) in coordinator_panes_with_lanes(project, record) {
+        let tab_label = crate::labels::coordinator_tab_label(project, lane_id.as_deref());
+        let (Ok((space, tab)), Ok(pane_info)) = (herdr.locate(&pane), herdr.pane_get(&pane)) else {
+            continue;
+        };
+        let address = pane_info.terminal_id;
+        let current_tab_label = pane_info.tokens.get(crate::core::L_TAB_LABEL).map(String::as_str).unwrap_or("");
+        let Some(issue) = coordinator_name_issue(project, &pane, &address, &space, &tab, current_tab_label, &label, &tab_label, view) else {
+            continue;
+        };
+        if !fix {
+            out.push((None, issue));
+            continue;
+        }
+        crate::coordinator::keep_names_for_lane(herdr, project, &pane, lane_id.as_deref());
+        let refreshed_view = view.and_then(|_| crate::app::ls(runner));
+        let (new_space, new_tab) = herdr.locate(&pane).unwrap_or((space, tab));
+        let new_tab_label = herdr
+            .pane_get(&pane)
+            .ok()
+            .and_then(|p| p.tokens.get(crate::core::L_TAB_LABEL).cloned())
+            .unwrap_or_default();
+        match coordinator_name_issue(
+            project,
+            &pane,
+            &address,
+            &new_space,
+            &new_tab,
+            &new_tab_label,
+            &label,
+            &tab_label,
+            refreshed_view.as_ref().or(view),
+        ) {
+            None => out.push((Some(true), format!("fixed: coordinator {pane} named `{label}` / `{tab_label}`"))),
+            Some(still) => out.push((None, still)),
+        }
+    }
+    out
+}
+
 /// The app's names against the ones a coordinator's Space and tab must show.
-/// `Core::name_space_and_tab` (run by `open` and by the ticker every tick) is
-/// what makes them match, so a line here means the rename keeps failing, or the
+/// `Core::name_place` (run by `open` and by the ticker every tick) is what
+/// makes them match, so a line here means the rename keeps failing, or the
 /// terminal is not in the window at all — a warning with the command that
 /// redoes it, never a FAIL.
+#[cfg(test)]
 fn coordinator_name_notes(
     herdr: &Core,
     project: &project::Project,
     view: &serde_json::Value,
     record: Option<&project::Coordinator>,
 ) -> Vec<String> {
-    // What a coordinator's Space and tab must be called: the project's display
-    // name and one word (t-0051). Only where those go is checked here.
     let label = project.display_name();
-    let tab_label = crate::labels::coordinator_tab_label();
-    let mut panes: Vec<String> = record.map(|record| record.pane_id.clone()).into_iter().filter(|pane| !pane.is_empty()).collect();
-    if let Some(registry) = crate::lanes::Registry::load(project) {
-        panes.extend(registry.lanes.iter().map(|lane| lane.pane_id.clone()).filter(|pane| !pane.is_empty()));
-    }
-    panes.sort();
-    panes.dedup();
     let mut notes = Vec::new();
-    for pane in panes {
-        let (Ok((space, tab)), Ok(address)) = (herdr.locate(&pane), herdr.pane_get(&pane).map(|p| p.terminal_id)) else {
+    for (pane, lane_id) in coordinator_panes_with_lanes(project, record) {
+        let tab_label = crate::labels::coordinator_tab_label(project, lane_id.as_deref());
+        let (Ok((space, tab)), Ok(pane_info)) = (herdr.locate(&pane), herdr.pane_get(&pane)) else {
             continue;
         };
-        if space.is_empty() || tab.is_empty() {
-            notes.push(format!(
-                "coordinator {pane} carries no `hp_ws`/`hp_tab` and the app knows no Space for it; `open {}` names it",
-                project.slug
-            ));
-            continue;
-        }
-        match crate::app::shown_in(view, &space, &address) {
-            Some(shown) if shown.space == label && shown.tab_name == tab_label => {}
-            Some(shown) => notes.push(format!(
-                "coordinator {pane} sits in the app's Space `{}` tab `{}`, not `{label}` / `{tab_label}`; `open {}` renames both (the ticker does it every tick too)",
-                shown.space, shown.tab_name, project.slug
-            )),
-            None => notes.push(format!(
-                "the app does not show coordinator {pane} ({address}) in Space {space}; `open {}` puts its Space and tab names on it",
-                project.slug
-            )),
+        let current_tab_label = pane_info.tokens.get(crate::core::L_TAB_LABEL).map(String::as_str).unwrap_or("");
+        if let Some(issue) = coordinator_name_issue(project, &pane, &pane_info.terminal_id, &space, &tab, current_tab_label, &label, &tab_label, Some(view)) {
+            notes.push(issue);
         }
     }
     notes
@@ -800,7 +895,7 @@ mod tests {
         let view = crate::app::ls(&app).unwrap();
 
         let notes = coordinator_name_notes(&herdr, &project, &view, Some(&record));
-        assert!(notes.iter().any(|note| note.contains("tab `1`") && note.contains("coordinator") && note.contains("open rexa")), "{notes:?}");
+        assert!(notes.iter().any(|note| note.contains("tab `1`") && note.contains("`c-1`") && note.contains("open rexa")), "{notes:?}");
 
         // Once the names are put right the line is gone: the check is about a
         // name that is wrong, not about the app being used.
@@ -808,6 +903,52 @@ mod tests {
         assert_eq!((found_space.as_str(), found_tab.as_str()), (space.as_str(), tab.as_str()));
         let view = crate::app::ls(&app).unwrap();
         assert!(coordinator_name_notes(&herdr, &project, &view, Some(&record)).is_empty());
+    }
+
+    #[test]
+    fn doctor_fix_refreshes_legacy_coordinator_tab_names_per_lane() {
+        let home = tempfile::tempdir().unwrap();
+        let project = project::create(home.path(), "Law", vec![]).unwrap();
+        let fake = crate::fake_hc::FakeCore::new();
+        let app = crate::fake_hc::FakeApp::new(&fake);
+        let herdr = Core::new("hc", "", &app);
+        let space = app.shown_space("Law");
+        let t1 = fake.terminal("t1", "/r/law", &[(crate::core::L_APP_SPACE, space.as_str()), (crate::core::L_TAB_LABEL, "coordinator")]);
+        let t2 = fake.terminal("t2", "/r/law", &[(crate::core::L_APP_SPACE, space.as_str()), (crate::core::L_TAB_LABEL, "coordinator2")]);
+        let t3 = fake.terminal("t3", "/r/law", &[(crate::core::L_APP_SPACE, space.as_str()), (crate::core::L_TAB_LABEL, "coordinator")]);
+        for (term, legacy) in [(&t1, "coordinator"), (&t2, "coordinator2"), (&t3, "coordinator")] {
+            let tab = format!("apptab-{}", term.address);
+            fake.terminals.borrow_mut().iter_mut().find(|t| t.address == term.address).unwrap().labels.insert(crate::core::L_APP_TAB.into(), tab.clone());
+            app.tab_names.borrow_mut().insert(tab, legacy.into());
+        }
+        crate::lanes::Registry {
+            lanes: vec![
+                crate::lanes::Lane { id: "c-1".into(), name: "default".into(), pane_id: t1.address.clone(), ..Default::default() },
+                crate::lanes::Lane { id: "c-2".into(), name: "coordinator2".into(), pane_id: t2.address.clone(), ..Default::default() },
+                crate::lanes::Lane { id: "c-3".into(), name: "fixbug".into(), pane_id: t3.address.clone(), ..Default::default() },
+            ],
+            default: "c-1".into(),
+            next: 4,
+        }
+        .save(&project)
+        .unwrap();
+
+        let view = crate::app::ls(&app).unwrap();
+        let notes = coordinator_name_notes(&herdr, &project, &view, None);
+        assert_eq!(notes.len(), 3, "all three legacy tabs should be flagged: {notes:?}");
+        assert!(notes.iter().any(|n| n.contains("`c-1`")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("`c-2`")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("`c-3 · fixbug`")), "{notes:?}");
+
+        let fixed = sync_coordinator_names(&herdr, &project, Some(&view), None, true, &app);
+        assert_eq!(fixed.len(), 3, "{fixed:?}");
+        assert!(fixed.iter().all(|(ok, msg)| *ok == Some(true) && msg.starts_with("fixed:")), "{fixed:?}");
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t1.address)], "c-1");
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t2.address)], "c-2");
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t3.address)], "c-3 · fixbug");
+
+        let refreshed_view = crate::app::ls(&app).unwrap();
+        assert!(coordinator_name_notes(&herdr, &project, &refreshed_view, None).is_empty());
     }
 
     /// A plist written by `install_agent`, under a temporary HOME, and the root
