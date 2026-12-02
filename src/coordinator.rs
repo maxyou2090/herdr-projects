@@ -758,6 +758,9 @@ fn adopt(project: &Project, herdr: &Core, record: &Coordinator, agent: &Agent, l
     // The claim the resolver reads next: `hp_project` and the lane's
     // `hp_lane`, on the pane that is now the coordinator.
     report_tokens(herdr, project, &agent.pane_id);
+    if !lane.is_empty() || !crate::lanes::exists(project) {
+        keep_names_for_lane(herdr, project, &agent.pane_id, (!lane.is_empty()).then_some(lane));
+    }
     Ok(())
 }
 
@@ -989,11 +992,7 @@ fn free_for_reuse(lane: &crate::lanes::Lane, live: &[String]) -> bool {
 /// user chose: digits only, so `coordinator`, `coordinator2x` and `fixbug`
 /// never count as automatic.
 fn auto_lane_number(name: &str) -> Option<u32> {
-    let digits = name.strip_prefix("coordinator")?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
+    crate::labels::auto_lane_number(name)
 }
 
 /// The handle a bare `--lane` takes: the smallest `coordinator<N>`, N from 2,
@@ -1278,7 +1277,7 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         // pane's own labels come first, the app's `herdr.space`/`herdr.tab` when
         // hp never wrote any — a coordinator started in a terminal the window
         // made has only those (t-0051).
-        let (space, tab) = keep_names(&herdr, &project, &agent.pane_id);
+        let (space, tab) = keep_names_for_lane(&herdr, &project, &agent.pane_id, Some(&target_lane.id));
         let _ = herdr.agent_focus(&agent.pane_id);
         // `coordinator.json` is the default lane's view, so a second lane's
         // `open` writes `lanes.json` alone (2026-11-26). The pane, session and
@@ -1348,7 +1347,7 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         herdr
             .set_labels(&record.pane_id, &pairs)
             .with_context(|| format!("could not write the agent labels of pane {}", record.pane_id))?;
-        let (space, tab) = keep_names(&herdr, &project, &record.pane_id);
+        let (space, tab) = keep_names_for_lane(&herdr, &project, &record.pane_id, Some(&target_lane.id));
         let _ = herdr.agent_focus(&record.pane_id);
         let (pane_id, agent_session, agent_session_kind, lane_profile) =
             (record.pane_id.clone(), record.agent_session.clone(), record.agent_session_kind.clone(), record.profile.clone());
@@ -1420,28 +1419,29 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         // be one the window made — a person typing `open` in a terminal they
         // just opened — and then its Space and tab are the app's, not hp's
         // labels (t-0051).
-        let (space, tab) = keep_names(&herdr, &project, &pane.pane_id);
+        let (space, tab) = keep_names_for_lane(&herdr, &project, &pane.pane_id, Some(&target_lane.id));
         (
             if space.is_empty() { pane.workspace_id.clone() } else { space },
             if tab.is_empty() { pane.tab_id.clone() } else { tab },
             pane.pane_id.clone(),
         )
     } else if let Some(record) = reusable {
-        let (space, tab) = keep_names(&herdr, &project, &record.pane_id);
+        let (space, tab) = keep_names_for_lane(&herdr, &project, &record.pane_id, Some(&target_lane.id));
         (
             if space.is_empty() { record.workspace_id.clone() } else { space },
             if tab.is_empty() { record.tab_id.clone() } else { tab },
             record.pane_id.clone(),
         )
     } else {
+        let tab_label = crate::labels::coordinator_tab_label_for_lane(Some(&target_lane));
         let created = match home_space(&herdr, previous.as_ref(), &panes) {
             Some(id) => {
                 sync_label(&herdr, &id, &label);
-                herdr.tab_create(&id, &dir, crate::labels::coordinator_tab_label())?
+                herdr.tab_create(&id, &dir, &tab_label)?
             }
-            None => herdr.workspace_create(&dir, &label, crate::labels::coordinator_tab_label())?,
+            None => herdr.workspace_create(&dir, &label, &tab_label)?,
         };
-        keep_names(&herdr, &project, &created.pane_id);
+        keep_names_for_lane(&herdr, &project, &created.pane_id, Some(&target_lane.id));
         (created.workspace_id, created.tab_id, created.pane_id)
     };
 
@@ -1739,15 +1739,24 @@ fn sync_label(herdr: &Core, workspace_id: &str, label: &str) {
 /// every coordinator on every tick, so a name that never landed — a coordinator
 /// started in a terminal the window made carries no `hp_ws` at all (t-0051) — is
 /// repaired without anyone typing another command.
+#[cfg(test)]
 pub fn keep_names(herdr: &Core, project: &Project, pane: &str) -> (String, String) {
+    let lane = crate::lanes::token_for_pane(project, pane);
+    keep_names_for_lane(herdr, project, pane, lane.as_deref())
+}
+
+/// [`keep_names`] for a known lane id (or `None` for a pre-lane project).
+/// Refreshes `hp_tab_label` and the app's tab title to the unified lane tab
+/// name (`c-1`, `c-2`, `c-3 · fixbug`, etc.) only when they differ.
+pub fn keep_names_for_lane(herdr: &Core, project: &Project, pane: &str, lane_id: Option<&str>) -> (String, String) {
     if pane.is_empty() {
         return (String::new(), String::new());
     }
     // The Space a project owns is named by its display name (`REXA`, `Herdr
     // Projects`), and the host that draws it is `name_place`'s business.
     let label = project.display_name();
-    let tab_label = crate::labels::coordinator_tab_label();
-    let (space, tab, notes) = herdr.name_place(pane, &label, tab_label);
+    let tab_label = crate::labels::coordinator_tab_label(project, lane_id);
+    let (space, tab, notes) = herdr.name_place(pane, &label, &tab_label);
     // The ticker runs this every tick: a name that has not landed yet is
     // retried every tick (that is the repair), but its note is said once per
     // change instead of once per tick.
@@ -2287,7 +2296,7 @@ mod tests {
         assert_eq!(found_space, space, "the record gets the Space the pane is really in");
         assert_eq!(found_tab, tab, "and the tab, from the app since hp wrote none");
         assert_eq!(app.spaces.borrow()[0].1, "REXA", "the Space is the project's display name");
-        assert_eq!(app.tab_names.borrow()[&tab], "coordinator", "the tab is the coordinator's");
+        assert_eq!(app.tab_names.borrow()[&tab], "c-1", "the tab is the coordinator's lane id");
         let labels = fake.terminals.borrow()[0].labels.clone();
         assert_eq!(labels.get(crate::core::L_WS).map(String::as_str), Some(space.as_str()), "hp's labels are the record now");
         assert_eq!(labels.get(crate::core::L_TAB).map(String::as_str), Some(tab.as_str()));
@@ -2315,13 +2324,14 @@ mod tests {
             assert!(!labels.get(key).unwrap_or(&String::new()).is_empty(), "{key} is missing: {labels:?}");
         }
         assert_eq!(labels["hp_project"], "rexa");
-        assert_eq!(labels[crate::core::L_TAB_LABEL], "coordinator");
-        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", term.address)], "coordinator");
+        assert_eq!(labels[crate::core::L_TAB_LABEL], "c-1");
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", term.address)], "c-1");
         assert_eq!(app.spaces.borrow()[0].1, "REXA");
     }
 
     /// The ticker runs `keep_names` on every tick, so a coordinator that was
-    /// never named repairs itself: the second call finds nothing to do.
+    /// named under the legacy `coordinator` label repairs itself once: the
+    /// second call finds nothing to do.
     #[test]
     fn a_second_pass_finds_the_names_already_right() {
         let root = tempfile::tempdir().unwrap();
@@ -2330,14 +2340,68 @@ mod tests {
         let app = crate::fake_hc::FakeApp::new(&fake);
         let herdr = Core::new("hc", "", &app);
         let space = app.shown_space("old name");
-        let term = fake.terminal("t52", "/r/rexa", &[(crate::core::L_APP_SPACE, space.as_str())]);
-        app.tab_names.borrow_mut().insert(format!("apptab-{}", term.address), "coordinator".into());
+        let term = fake.terminal("t52", "/r/rexa", &[(crate::core::L_APP_SPACE, space.as_str()), (crate::core::L_TAB_LABEL, "coordinator")]);
+        let tab = format!("apptab-{}", term.address);
+        app.tab_names.borrow_mut().insert(tab.clone(), "coordinator".into());
 
         keep_names(&herdr, &project, &term.address);
+        assert_eq!(app.tab_names.borrow()[&tab], "c-1", "legacy coordinator tab is refreshed to c-1");
+        assert_eq!(fake.terminals.borrow()[0].labels.get(crate::core::L_TAB_LABEL).map(String::as_str), Some("c-1"));
         let renames = app.renamed.borrow().len();
         keep_names(&herdr, &project, &term.address);
         assert_eq!(app.renamed.borrow().len(), renames, "an already named tab is not renamed again");
         assert_eq!(app.spaces.borrow()[0].1, "REXA");
+    }
+
+    /// Multi-lane projects name each coordinator tab after its lane (`c-1`,
+    /// `c-2`, `c-3 · fixbug`), refresh legacy `coordinator`/`coordinator2`
+    /// tabs on the first pass, and make no write calls on the next pass.
+    #[test]
+    fn multi_lane_keep_names_refreshes_legacy_tabs_once() {
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::project::create(root.path(), "Law", vec![]).unwrap();
+        let fake = crate::fake_hc::FakeCore::new();
+        let app = crate::fake_hc::FakeApp::new(&fake);
+        let herdr = Core::new("hc", "", &app);
+        let space = app.shown_space("Law");
+        let t1 = fake.terminal("t1", "/r/law", &[(crate::core::L_APP_SPACE, space.as_str()), (crate::core::L_TAB_LABEL, "coordinator")]);
+        let t2 = fake.terminal("t2", "/r/law", &[(crate::core::L_APP_SPACE, space.as_str()), (crate::core::L_TAB_LABEL, "coordinator2")]);
+        let t3 = fake.terminal("t3", "/r/law", &[(crate::core::L_APP_SPACE, space.as_str()), (crate::core::L_TAB_LABEL, "coordinator")]);
+        app.tab_names.borrow_mut().insert(format!("apptab-{}", t1.address), "coordinator".into());
+        app.tab_names.borrow_mut().insert(format!("apptab-{}", t2.address), "coordinator2".into());
+        app.tab_names.borrow_mut().insert(format!("apptab-{}", t3.address), "coordinator".into());
+        crate::lanes::Registry {
+            lanes: vec![
+                crate::lanes::Lane { id: "c-1".into(), name: "default".into(), pane_id: t1.address.clone(), ..Default::default() },
+                crate::lanes::Lane { id: "c-2".into(), name: "coordinator2".into(), pane_id: t2.address.clone(), ..Default::default() },
+                crate::lanes::Lane { id: "c-3".into(), name: "fixbug".into(), pane_id: t3.address.clone(), ..Default::default() },
+            ],
+            default: "c-1".into(),
+            next: 4,
+        }
+        .save(&project)
+        .unwrap();
+
+        keep_names_for_lane(&herdr, &project, &t1.address, Some("c-1"));
+        keep_names_for_lane(&herdr, &project, &t2.address, Some("c-2"));
+        keep_names_for_lane(&herdr, &project, &t3.address, Some("c-3"));
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t1.address)], "c-1");
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t2.address)], "c-2");
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t3.address)], "c-3 · fixbug");
+
+        let before = app.calls.borrow().len();
+        crate::core::view::begin();
+        crate::app::begin();
+        keep_names_for_lane(&herdr, &project, &t1.address, Some("c-1"));
+        keep_names_for_lane(&herdr, &project, &t2.address, Some("c-2"));
+        keep_names_for_lane(&herdr, &project, &t3.address, Some("c-3"));
+        let during: Vec<String> = app.calls.borrow()[before..].to_vec();
+        crate::app::end();
+        crate::core::view::end();
+        assert!(
+            during.iter().all(|line| !line.contains("rename") && !line.contains("hc --json label")),
+            "already-refreshed tabs must not issue rename or label calls: {during:?}"
+        );
     }
 
     /// A ticker pass names every coordinator of every project: the window and

@@ -139,11 +139,77 @@ pub fn tight_cjk(text: &str) -> String {
     out
 }
 
-/// A coordinator's tab name, in the Space the project owns. That Space is
-/// called by the project's name; the tab is the one word that says what runs
-/// there.
-pub fn coordinator_tab_label() -> &'static str {
-    "coordinator"
+/// The N of an automatic lane handle (`coordinator<N>`), or `None` for a name
+/// the user chose: digits only, so `coordinator`, `coordinator2x` and `fixbug`
+/// never count as automatic.
+pub fn auto_lane_number(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("coordinator")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Whether `name` is an automatic lane handle (`coordinator<N>`).
+pub fn is_auto_lane_name(name: &str) -> bool {
+    auto_lane_number(name).is_some()
+}
+
+/// A coordinator's tab name for one lane, matching the thread `t-xxxx` id style:
+/// - default (`name == "default"`), automatic (`coordinator<N>`), empty, or
+///   equal to `id`: `<lane.id>` (e.g. `c-1`, `c-2`);
+/// - user-named lane (e.g. `fixbug`): `<lane.id> · <lane.name>` (e.g. `c-3 · fixbug`);
+/// - pre-lane project (`None`): `c-1` (`lanes::FALLBACK_ID`).
+pub fn coordinator_tab_label_for_lane(lane: Option<&crate::lanes::Lane>) -> String {
+    let Some(lane) = lane else {
+        return crate::lanes::FALLBACK_ID.to_string();
+    };
+    let id = lane.id.trim();
+    let id = if id.is_empty() { crate::lanes::FALLBACK_ID } else { id };
+    let name = lane.name.trim();
+    if name.is_empty() || name == crate::lanes::DEFAULT_NAME || name == id || is_auto_lane_name(name) {
+        id.to_string()
+    } else {
+        format!("{id} · {name}")
+    }
+}
+
+/// A coordinator's tab name for `project` and an optional lane id:
+/// - pre-lane project (no `lanes.json`): `"c-1"`;
+/// - `lane_id` present and found in `lanes.json`: [`coordinator_tab_label_for_lane`];
+/// - `lane_id` present but not in `lanes.json`: `lane_id` itself;
+/// - `lane_id` absent or empty: the project's default lane (or `"c-1"`).
+pub fn coordinator_tab_label(project: &Project, lane_id: Option<&str>) -> String {
+    let Some(registry) = crate::lanes::Registry::load(project) else {
+        return crate::lanes::FALLBACK_ID.to_string();
+    };
+    let lane_id = lane_id.map(str::trim).filter(|id| !id.is_empty());
+    match lane_id {
+        Some(id) => match registry.get(id) {
+            Some(lane) => coordinator_tab_label_for_lane(Some(lane)),
+            None => id.to_string(),
+        },
+        None => coordinator_tab_label_for_lane(registry.default_lane()),
+    }
+}
+
+/// Whether `label` is a coordinator tab name — either the current `<c-N>` /
+/// `<c-N> · <name>` format or the legacy `coordinator` / `coordinator<N>`
+/// name. Used by `spaces::empty` to recognise a freshly created coordinator
+/// tab before `open` has written its record.
+pub fn is_coordinator_tab_label(label: &str) -> bool {
+    let label = label.trim();
+    if label == "coordinator" || is_auto_lane_name(label) {
+        return true;
+    }
+    let is_lane_id = |s: &str| {
+        s.strip_prefix("c-")
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if is_lane_id(label) {
+        return true;
+    }
+    label.split_once(" · ").is_some_and(|(id, name)| is_lane_id(id) && !name.trim().is_empty())
 }
 
 /// Row 1 of a thread, as `hp_display` carries it: its id and its title, one
@@ -259,6 +325,54 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let project = crate::project::create(&root.path().join("root"), "demo", vec![]).unwrap();
         assert_eq!(coordinator_display(&project, None), "Demo", "a project with no lane registry reads as before");
+    }
+
+    #[test]
+    fn coordinator_tab_labels_follow_lane_id_and_custom_name_rules() {
+        let lane = |id: &str, name: &str| crate::lanes::Lane {
+            id: id.into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        assert_eq!(coordinator_tab_label_for_lane(None), "c-1");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-1", "default"))), "c-1");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-2", "coordinator2"))), "c-2");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-4", "coordinator12"))), "c-4");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-2", ""))), "c-2");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-2", "c-2"))), "c-2");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-3", "fixbug"))), "c-3 · fixbug");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-5", "coordinator2x"))), "c-5 · coordinator2x");
+
+        // Pre-lane project (no lanes.json) always uses c-1.
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::project::create(&root.path().join("root"), "demo", vec![]).unwrap();
+        assert_eq!(coordinator_tab_label(&project, None), "c-1");
+        assert_eq!(coordinator_tab_label(&project, Some("c-1")), "c-1");
+
+        // Project with lanes.json resolves default, auto-numbered, and custom lanes.
+        crate::lanes::Registry {
+            lanes: vec![
+                lane("c-1", "default"),
+                lane("c-2", "coordinator2"),
+                lane("c-3", "fixbug"),
+            ],
+            default: "c-1".into(),
+            next: 4,
+        }
+        .save(&project)
+        .unwrap();
+        assert_eq!(coordinator_tab_label(&project, None), "c-1");
+        assert_eq!(coordinator_tab_label(&project, Some("c-1")), "c-1");
+        assert_eq!(coordinator_tab_label(&project, Some("c-2")), "c-2");
+        assert_eq!(coordinator_tab_label(&project, Some("c-3")), "c-3 · fixbug");
+
+        // Both new and legacy coordinator tab labels are recognized.
+        for valid in ["c-1", "c-2", "c-3 · fixbug", "coordinator", "coordinator2"] {
+            assert!(is_coordinator_tab_label(valid), "expected coordinator tab label: {valid}");
+        }
+        for invalid in ["", "t-0001", "bash", "1", "c-", "c-1 · ", "c-abc", "coordinator2x"] {
+            assert!(!is_coordinator_tab_label(invalid), "expected non-coordinator tab label: {invalid}");
+        }
     }
 
     #[test]

@@ -30,7 +30,8 @@ pub struct Space {
 /// itself (`hp_tab_label` is that thread's tab). Both are needed — the record is
 /// written after `tab_create`, and until it is, the pane is all there is
 /// (`docs/thread-space.md` §5). A coordinator's tab says its own name the same
-/// way (`hp_tab_label = coordinator`), which is what keeps the Space it was made
+/// way (`hp_tab_label` is `c-1`, `c-3 · fixbug`, or legacy `coordinator`),
+/// which is what keeps the Space it was made
 /// in from being judged empty before `open` has written its record.
 ///
 /// Takes no lock: [`close_empty`] takes it around this call and the close, and
@@ -149,7 +150,7 @@ pub fn empty(ctx: &Ctx, project: &Project, herdr: &Core, include_focused: bool) 
 /// (`docs/lanes.md` §6.4), and one the pane does not name yet is the window
 /// itself.
 fn coordinator_pane(project: &Project, lanes: Option<&crate::lanes::Registry>, pane: &Pane) -> bool {
-    pane.tokens.get(L_TAB_LABEL).is_some_and(|label| label == crate::labels::coordinator_tab_label())
+    pane.tokens.get(L_TAB_LABEL).is_some_and(|label| crate::labels::is_coordinator_tab_label(label))
         && pane.tokens.get(crate::labels::PROJECT_TOKEN).is_none_or(|slug| slug == &project.slug)
         && pane
             .tokens

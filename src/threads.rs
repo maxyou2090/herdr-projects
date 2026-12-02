@@ -1866,6 +1866,13 @@ mod tests {
         let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
         assert!(!empty.iter().any(|s| s.id == "wnew"), "the tab says what it is: {empty:?}");
 
+        // New lane-style coordinator tab labels protect the Space the same way.
+        for label in ["c-1", "c-2", "c-3 · fixbug"] {
+            herdr.set_labels(&pane.name, &[(crate::core::L_TAB_LABEL.to_string(), label.to_string())]).unwrap();
+            let empty = crate::spaces::empty(&ctx, &world.project, &herdr, false);
+            assert!(!empty.iter().any(|s| s.id == "wnew"), "tab label `{label}` must protect the home Space: {empty:?}");
+        }
+
         // Take that self-claim away and the Space is what it looked like before
         // the fix: a leftover home Space with a shell in it.
         herdr.set_labels(&pane.name, &[(crate::core::L_TAB_LABEL.to_string(), String::new())]).unwrap();

@@ -1911,11 +1911,15 @@ fn tick_cheap_body(ctx: &Ctx, project: &Project, sessions: &mut Sessions, state:
         crate::labels::report_pane_unless(&herdr, &c.pane_id, &crate::labels::coordinator_display(project, lane.as_deref()), slug, lane.as_deref(), tokens);
         // The names that pane's Space and tab must show, repaired here rather
         // than on demand: the ticker already visits every coordinator, so one
-        // that was never named — a coordinator started in a terminal the app
-        // made carries no `hp_ws` (t-0051) — is put right on the next tick.
-        // `keep_names` prints a line only when a name did not land.
-        timings.stage(slug, "keep_names");
-        crate::coordinator::keep_names(&herdr, project, &c.pane_id);
+        // that was never named — or still carries a legacy `coordinator` tab
+        // name — is put right on the next tick. `keep_names_for_lane` skips
+        // any write when the Space and tab already match, and an `Ambiguous`
+        // pane in a lane-registered project is left alone rather than guessed
+        // as the default lane.
+        if lane.is_some() || !crate::lanes::exists(project) {
+            timings.stage(slug, "keep_names");
+            crate::coordinator::keep_names_for_lane(&herdr, project, &c.pane_id, lane.as_deref());
+        }
     }
 
     // The coordinator's own turn, timed here and nowhere else: a coordinator
