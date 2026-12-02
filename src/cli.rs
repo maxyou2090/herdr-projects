@@ -99,9 +99,15 @@ enum Command {
     /// Print the digest the coordinator reads at the start of every turn
     Context {
         slug: String,
-        /// Print without recording the inbox items as seen
+        /// Print without recording the inbox items as seen or updating memory hash state
         #[arg(long)]
         peek: bool,
+        /// Print full unfolded Tasks (including done items) and full Memory index
+        #[arg(long)]
+        full: bool,
+        /// Print only the named section(s): comma-separated list of inbox, threads, tasks, memory, routines
+        #[arg(long, value_name = "SECTIONS", value_delimiter = ',')]
+        section: Vec<String>,
     },
     /// Who TASKS.md tasks may be assigned to: this project's thread profiles here, and `me`
     Assignable {
@@ -843,7 +849,10 @@ pub fn run() -> Result<()> {
                 }
             }
         },
-        Command::Context { slug, peek } => coordinator::context(&ctx, &slug, peek),
+        Command::Context { slug, peek, full, section } => {
+            let sections = coordinator::ContextSection::parse_list(&section)?;
+            coordinator::context(&ctx, &slug, &coordinator::ContextOptions { peek, full, sections })
+        }
         Command::Assignable { slug, check } => crate::assign::run(&ctx, &slug, check.as_deref()),
         Command::Overview { slug, all, needs_you, wait } => overview::run(&ctx, slug.as_deref(), all, wait, needs_you),
         Command::Inbox { command } => match command {
@@ -1092,5 +1101,21 @@ mod tests {
             let cli = Cli::try_parse_from(synced.clone()).unwrap();
             assert!(should_sync_agy_session(&cli.command), "must allow {synced:?}");
         }
+    }
+
+    #[test]
+    fn context_cli_parses_full_and_section_flags() {
+        let cli = Cli::try_parse_from(["hp", "context", "demo", "--peek", "--full", "--section", "inbox,tasks"]).unwrap();
+        match cli.command {
+            Command::Context { slug, peek, full, section } => {
+                assert_eq!(slug, "demo");
+                assert!(peek);
+                assert!(full);
+                let parsed = coordinator::ContextSection::parse_list(&section).unwrap();
+                assert_eq!(parsed, vec![coordinator::ContextSection::Inbox, coordinator::ContextSection::Tasks]);
+            }
+            _ => panic!("expected Context"),
+        }
+        assert!(coordinator::ContextSection::parse_list(&["bogus".to_string()]).is_err());
     }
 }
