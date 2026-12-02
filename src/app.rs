@@ -87,7 +87,9 @@ where
 
 /// `HERDR_APP_BIN`, else `herdr-app`.
 pub fn bin() -> String {
-    std::env::var("HERDR_APP_BIN").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "herdr-app".to_string())
+    crate::paths::Env::from_process()
+        .map(|env| env.herdr_app_bin())
+        .unwrap_or_else(|_| "herdr-app".to_string())
 }
 
 /// Whether the window is cooling down after a call to it timed out: the

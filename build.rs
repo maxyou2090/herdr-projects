@@ -1,18 +1,50 @@
+use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-// No rerun-if-changed lines on purpose: cargo then reruns this script whenever
-// any file in the package changes, so a rebuilt binary always gets a new build id.
-fn main() {
-    let hash = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
+fn git_stdout(args: &[&str]) -> Option<String> {
+    Command::new("git")
+        .args(args)
         .output()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "nogit".to_string());
+}
+
+fn emit_git_rerun_hints() {
+    let Some(head_path) = git_stdout(&["rev-parse", "--git-path", "HEAD"]) else {
+        return;
+    };
+    if Path::new(&head_path).exists() {
+        println!("cargo:rerun-if-changed={head_path}");
+    }
+    if let Ok(head_contents) = std::fs::read_to_string(&head_path)
+        && let Some(reference) = head_contents.trim().strip_prefix("ref: ")
+        && let Some(ref_path) = git_stdout(&["rev-parse", "--git-path", reference.trim()])
+        && Path::new(&ref_path).exists()
+    {
+        println!("cargo:rerun-if-changed={ref_path}");
+    }
+    if let Some(packed_refs) = git_stdout(&["rev-parse", "--git-path", "packed-refs"])
+        && Path::new(&packed_refs).exists()
+    {
+        println!("cargo:rerun-if-changed={packed_refs}");
+    }
+}
+
+fn main() {
+    // Explicit rerun-if-changed keeps `cargo build` / `cargo test` from
+    // recompiling and relinking when nothing changed, while `touch build.rs`
+    // still forces a fresh build id.
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=skill");
+    emit_git_rerun_hints();
+
+    let hash = git_stdout(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "nogit".to_string());
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

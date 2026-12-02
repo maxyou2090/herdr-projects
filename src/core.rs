@@ -1,5 +1,4 @@
-//! Typed calls to herdr-core's `hc` CLI. Differences between core and the
-//! Herdr 1 plugin API stay here.
+//! Typed calls to herdr-core's `hc` CLI.
 //!
 //! herdr-core has no workspaces, tabs, panes, agent registry or plugin API: it
 //! runs programs in terminals, keeps them alive, takes labels and reads status
@@ -142,8 +141,6 @@ pub struct Pane {
     pub foreground_cwd: String,
     #[serde(default)]
     pub terminal_id: String,
-    #[serde(default)]
-    pub focused: bool,
     /// Every label the terminal carries (`hp_project`, `hp_ws`, …), as `hc get`
     /// reports them. The pane's Space and its project are labels in core, so a
     /// caller that wants "which project is this pane's" reads them here rather
@@ -157,8 +154,6 @@ pub struct Workspace {
     pub workspace_id: String,
     #[serde(default)]
     pub label: String,
-    #[serde(default)]
-    pub focused: bool,
     #[serde(default)]
     pub pane_count: usize,
     /// The worktree this Space *is*, when every terminal in it names the same
@@ -772,7 +767,6 @@ impl<'a> Core<'a> {
                 cwd: t.cwd(),
                 foreground_cwd: t.cwd(),
                 terminal_id: t.address.clone(),
-                focused: false,
                 tokens: t.labels.clone(),
             })
             .collect())
@@ -831,7 +825,7 @@ impl<'a> Core<'a> {
                         space.label = label;
                     }
                 }
-                None => out.push(Workspace { workspace_id: id, label, focused: false, pane_count: 1, worktree: None }),
+                None => out.push(Workspace { workspace_id: id, label, pane_count: 1, worktree: None }),
             }
         }
         // A Space is a worktree Space only when **every** terminal in it names
@@ -1083,7 +1077,6 @@ impl<'a> Core<'a> {
             cwd: term.cwd(),
             foreground_cwd: term.cwd(),
             terminal_id: term.address.clone(),
-            focused: false,
             tokens: term.labels.clone(),
         })
     }
@@ -1482,11 +1475,7 @@ impl<'a> Core<'a> {
         self.label(pane, &[(L_AGENT, name)])
     }
 
-    /// Herdr 1's agent view was a window feature; core draws nothing, so the
-    /// projection this used to install is a no-op. Kept until the modules that
-    /// call it are removed.
-        /// Herdr 1 let a Space be moved in its list. With no list, nothing to move.
-        /// `hpw-<label>-<suffix>`, unique among the terminals this session has.
+    /// `hpw-<label>-<suffix>`, unique among the terminals this session has.
     ///
     /// The suffix is random, not a count: ids outlive the terminals that carried
     /// them (thread records, coordinator records, a digest), and a count hands an

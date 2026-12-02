@@ -39,13 +39,7 @@ pub enum Draft {
 /// Placeholders a harness draws in an empty box, by kind. A prefix: opencode
 /// rotates a suggestion in after its fixed phrase.
 fn placeholders(kind: &str) -> &'static [&'static str] {
-    match kind {
-        "codex" => &["Ask Codex to do anything"],
-        "cursor" => &["Plan, search, build anything"],
-        "gemini" => &["Type your message or @path/to/file"],
-        "opencode" => &["Ask anything…"],
-        _ => &[],
-    }
+    crate::harness::spec(kind).map(|s| s.prompt_box_placeholders).unwrap_or(&[])
 }
 
 /// Claude Code rotates a suggestion into its empty box: `Try "fix lint"`,
@@ -59,6 +53,7 @@ fn is_claude_suggestion(text: &str) -> bool {
 /// Whether a box holding exactly this one line is empty: a placeholder, or one
 /// of their families.
 fn is_placeholder(kind: &str, text: &str) -> bool {
+    let kind = crate::harness::canonical_kind(kind);
     (kind == "claude" && is_claude_suggestion(text)) || placeholders(kind).iter().any(|p| text.starts_with(p))
 }
 
@@ -167,9 +162,9 @@ fn is_labelled_rule(line: &[char]) -> bool {
 /// The input box's lines, or `None` when it is not on the screen.
 fn input_box(kind: &str, lines: &[Line]) -> Option<Vec<Line>> {
     let last = |pred: &dyn Fn(usize, &[char]) -> bool| lines.iter().enumerate().rev().find(|(i, l)| pred(*i, l)).map(|(i, _)| i);
-    match kind {
+    match crate::harness::canonical_kind(kind) {
         // `>` right under a horizontal rule, continued until the closing rule.
-        "agy" | "antigravity" => {
+        "agy" => {
             let at = last(&|i, l| trimmed_starts(l, ">") && i > 0 && is_rule(&lines[i - 1]))?;
             let end = (at + 1..lines.len()).find(|&i| is_rule(&lines[i]))?;
             let first = after(&lines[at], '>')?;
@@ -274,7 +269,7 @@ pub fn box_text(kind: &str, screen: &str) -> Option<String> {
 
 /// True for the kinds whose input box this module can find.
 pub fn knows(kind: &str) -> bool {
-    matches!(kind, "agy" | "antigravity" | "claude" | "codex" | "cursor" | "gemini" | "opencode" | "pi")
+    crate::harness::spec(kind).is_some_and(|s| s.prompt_box)
 }
 
 /// The screen's plain text, styling dropped.

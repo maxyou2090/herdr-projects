@@ -3,7 +3,12 @@
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
+
+use crate::runner::{Cmd, RealRunner, Runner};
+
+/// Timeout for local `git` metadata queries (`rev-parse`, `ls-files`) in `skills`.
+const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Link the primary checkout's `.agents` directory into a newly placed worktree.
 pub fn prepare(repo: &Path, worktree: &Path) -> Result<()> {
@@ -134,7 +139,8 @@ pub(crate) fn exclude_line(path: &Path, line: &str) -> Result<()> {
     }
     text.push_str(line);
     text.push('\n');
-    fs::write(path, text).with_context(|| format!("could not update {}", path.display()))
+    crate::project::write_atomic(path, text.as_bytes())
+        .with_context(|| format!("could not update {}", path.display()))
 }
 
 /// Inspect real directories only. Refusing all entries that are symlinks avoids
@@ -167,22 +173,18 @@ fn reject_symlink_entries(root: &Path, directory: &Path) -> Result<()> {
 }
 
 fn refuse_tracked_agents(worktree: &Path) -> Result<()> {
-    let output = Command::new("git")
-        .args([
-            "-C",
-            worktree.to_str().context("worktree path is not UTF-8")?,
-            "ls-files",
-            "-z",
-            "--",
-            ".agents",
-        ])
-        .output()
-        .context("could not inspect tracked worktree .agents content")?;
-    if !output.status.success() {
-        bail!("git ls-files failed in {}", worktree.display());
+    let worktree_arg = worktree.to_str().context("worktree path is not UTF-8")?;
+    let output = run_git(
+        &RealRunner,
+        &["-C", worktree_arg, "ls-files", "-z", "--", ".agents"],
+        "could not inspect tracked worktree .agents content",
+    )?;
+    if !output.success() {
+        bail!("git ls-files failed in {}: {}", worktree.display(), output.error_text());
     }
     if output
         .stdout
+        .as_bytes()
         .split(|byte| *byte == 0)
         .any(|path| !path.is_empty())
     {
@@ -275,32 +277,41 @@ fn primary_checkout(repo: &Path) -> Result<PathBuf> {
     Ok(primary)
 }
 
+fn run_git(runner: &dyn Runner, args: &[&str], context: &str) -> Result<crate::runner::Output> {
+    runner
+        .run(&Cmd::new("git", GIT_TIMEOUT).args(args.iter().copied()))
+        .with_context(|| context.to_string())
+}
+
 fn git_value_with(repo: &str, arg: &str, extra: &str) -> Result<String> {
-    let output = Command::new("git")
-        .args(["-C", repo, "rev-parse", arg, extra])
-        .output()
-        .context("could not run git to locate primary checkout")?;
-    if !output.status.success() {
-        bail!("git rev-parse {arg} failed in {repo}");
+    let output = run_git(
+        &RealRunner,
+        &["-C", repo, "rev-parse", arg, extra],
+        "could not run git to locate primary checkout",
+    )?;
+    if !output.success() {
+        bail!("git rev-parse {arg} failed in {repo}: {}", output.error_text());
     }
-    Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    Ok(output.stdout.trim().to_string())
 }
 
 fn git_value(repo: &str, arg: &str) -> Result<String> {
-    let output = Command::new("git")
-        .args(["-C", repo, "rev-parse", arg])
-        .output()
-        .context("could not run git to locate primary checkout")?;
-    if !output.status.success() {
-        bail!("git rev-parse {arg} failed in {repo}");
+    let output = run_git(
+        &RealRunner,
+        &["-C", repo, "rev-parse", arg],
+        "could not run git to locate primary checkout",
+    )?;
+    if !output.success() {
+        bail!("git rev-parse {arg} failed in {repo}: {}", output.error_text());
     }
-    Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    Ok(output.stdout.trim().to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+    use std::process::Command;
     use tempfile::TempDir;
 
     struct Fixture {
