@@ -685,6 +685,41 @@ pub fn done(project: &Project, title: &str, lane: Option<&str>) -> Result<String
     })
 }
 
+/// Auto-tick any unchecked `- [ ]` task in `TASKS.md` linked to `thread_id`
+/// (`· <thread_id>` or legacy `(owner → <thread_id>)`), under the project lock
+/// and preserving all surrounding bytes. Returns the titles that were ticked.
+pub fn done_by_thread(project: &Project, thread_id: &str) -> Result<Vec<String>> {
+    let thread_id = thread_id.trim();
+    if !is_thread_id(thread_id) {
+        return Ok(Vec::new());
+    }
+    if !project.dir().join("TASKS.md").is_file() {
+        return Ok(Vec::new());
+    }
+    with_tasks(project, |document| {
+        let tasks = located_tasks(&document.lines, None);
+        let mut ticked = Vec::new();
+        for task in tasks {
+            let line = &document.lines[task.start].text;
+            if checkbox_state(line) != Some(' ') {
+                continue;
+            }
+            let Some((_, title, _, Some(tid))) = task_line_parts(line) else {
+                continue;
+            };
+            if tid != thread_id {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            document.lines[task.start]
+                .text
+                .replace_range(indent + 3..indent + 4, "x");
+            ticked.push(title);
+        }
+        Ok(ticked)
+    })
+}
+
 /// `hp task delete`: remove the uniquely titled task's whole block — its line
 /// and its indented notes — and no other byte. An empty section keeps its
 /// heading; removing that would be a second edit the caller did not ask for.

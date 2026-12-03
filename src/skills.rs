@@ -123,15 +123,35 @@ pub fn exclude_shared_link_if_present(repo: &Path, worktree: &Path) -> Result<()
     exclude_shared_link(&primary)
 }
 
+/// Lock file paired with a git exclude file so concurrent thread starts on
+/// the same repository serialize their read-modify-write updates.
+fn exclude_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".hp.lock");
+    PathBuf::from(name)
+}
+
 /// Add one line to a git exclude file if it is not already listed, keeping
-/// the rest of the file.
+/// the rest of the file. Serialized via a sibling lock file so concurrent
+/// thread starts on the same repository never clobber each other's entries.
 pub(crate) fn exclude_line(path: &Path, line: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    let lock_path = exclude_lock_path(path);
+    let lock_file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("could not open lock {}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("could not lock {}", lock_path.display()))?;
+
     let current = fs::read_to_string(path).unwrap_or_default();
     if current.lines().any(|existing| existing.trim() == line) {
         return Ok(());
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
     }
     let mut text = current;
     if !text.is_empty() && !text.ends_with('\n') {

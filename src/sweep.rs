@@ -178,13 +178,30 @@ pub fn find_with_cache<'a>(ctx: &'a Ctx, project: &Project, sessions: &mut threa
 
 fn remove<'a>(ctx: &'a Ctx, project: &Project, orphan: &Orphan, sessions: &mut threads::SessionCache<'a>) -> Result<()> {
     match orphan {
-        Orphan::Worktree { repo, path, pane, thread: owner, .. } => {
+        Orphan::Worktree { repo, path, pane, branch, thread: owner } => {
             if let Some(id) = owner {
                 let t = thread::load(project, id)?;
                 let copied = threads::final_copy(ctx, project, &Thread { thread_dir: t.thread_dir.clone(), ..t });
                 if copied.outcome != thread::CopyOutcome::Complete {
                     bail!("not everything in it could be copied home first");
                 }
+            }
+            // Re-verify under the project lock against fresh thread records
+            // from disk so a concurrent `thread start` or `--reopen` cannot
+            // race between `find_with_cache` and worktree removal.
+            let _lock = project.lock()?;
+            let fresh = thread::list(project);
+            if let Some(active) = fresh
+                .iter()
+                .find(|t| t.status != Status::Resolved && (t.branch == *branch || t.worktree_path == *path))
+            {
+                bail!("now owned by open thread {}", active.id);
+            }
+            if fresh
+                .iter()
+                .any(|t| (t.branch == *branch || t.worktree_path == *path) && t.kept_worktree)
+            {
+                bail!("marked --keep-worktree");
             }
             // The shared `.agents` link must not count as work for either
             // non-forced removal, as in `threads::remove_worktree`.
@@ -196,7 +213,14 @@ fn remove<'a>(ctx: &'a Ctx, project: &Project, orphan: &Orphan, sessions: &mut t
             let _ = git(ctx, repo, &["worktree", "prune"]);
             Ok(())
         }
-        Orphan::Branch { repo, branch } => git(ctx, repo, &["branch", "-D", branch]).map(|_| ()).ok_or_else(|| anyhow::anyhow!("git refused to delete {branch}")),
+        Orphan::Branch { repo, branch } => {
+            let _lock = project.lock()?;
+            let fresh = thread::list(project);
+            if let Some(active) = fresh.iter().find(|t| t.status != Status::Resolved && t.branch == *branch) {
+                bail!("now owned by open thread {}", active.id);
+            }
+            git(ctx, repo, &["branch", "-D", branch]).map(|_| ()).ok_or_else(|| anyhow::anyhow!("git refused to delete {branch}"))
+        }
         Orphan::Tab { tab, .. } => {
             let view = sessions.for_project(ctx, project).ok_or_else(|| anyhow::anyhow!("the session is not reachable"))?;
             view.herdr.tab_close(tab).map_err(|e| anyhow::anyhow!("{e}"))
@@ -271,6 +295,78 @@ pub fn run(ctx: &Ctx, slug: &str, dry_run: bool, yes: bool) -> Result<()> {
         }
     }
     println!("swept `{slug}`: {} removed, {failed} kept", orphans.len() - failed);
+    Ok(())
+}
+
+/// Finds orphans across every project under `ctx.root`, returning only projects
+/// that have at least one orphan.
+pub fn find_all<'a>(ctx: &'a Ctx, sessions: &mut threads::SessionCache<'a>) -> Vec<(Project, Vec<Orphan>)> {
+    let mut found = Vec::new();
+    for slug in crate::project::list_slugs(&ctx.root) {
+        let Ok(project) = Project::load(&ctx.root, &slug) else {
+            continue;
+        };
+        let orphans = find_with_cache(ctx, &project, sessions);
+        if !orphans.is_empty() {
+            found.push((project, orphans));
+        }
+    }
+    found
+}
+
+/// `sweep --all [--dry-run] [--yes]`.
+pub fn run_all(ctx: &Ctx, dry_run: bool, yes: bool) -> Result<()> {
+    let slugs = crate::project::list_slugs(&ctx.root);
+    if slugs.is_empty() {
+        println!("no projects found under {}", ctx.root.display());
+        return Ok(());
+    }
+    let mut sessions = threads::SessionCache::new();
+    let found = find_all(ctx, &mut sessions);
+    if found.is_empty() {
+        println!("nothing to clean across {} project(s)", slugs.len());
+        return Ok(());
+    }
+    for (project, orphans) in &found {
+        println!("[{}] ({} item(s)):", project.slug, orphans.len());
+        for orphan in orphans {
+            println!("  {}", orphan.describe());
+        }
+    }
+    if dry_run {
+        return Ok(());
+    }
+    if !yes {
+        use std::io::{BufRead, IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            bail!("pass --yes to remove these (or --dry-run to only list them)");
+        }
+        print!("Remove all of this across {} project(s)? [y/N] ", found.len());
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        if !matches!(line.trim(), "y" | "Y" | "yes") {
+            println!("nothing was removed");
+            return Ok(());
+        }
+    }
+    let mut total_removed = 0;
+    let mut total_failed = 0;
+    for (project, orphans) in &found {
+        for orphan in orphans {
+            match remove(ctx, project, orphan, &mut sessions) {
+                Ok(()) => {
+                    total_removed += 1;
+                    println!("removed: [{}] {}", project.slug, orphan.describe());
+                }
+                Err(error) => {
+                    total_failed += 1;
+                    println!("kept: [{}] {} ({error:#})", project.slug, orphan.describe());
+                }
+            }
+        }
+    }
+    println!("swept {} project(s): {total_removed} removed, {total_failed} kept", found.len());
     Ok(())
 }
 

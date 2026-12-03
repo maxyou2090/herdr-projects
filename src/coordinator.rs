@@ -1846,7 +1846,14 @@ pub struct HandoffSent {
 }
 
 /// its coordinator is idle.
-pub fn send_handoff(ctx: &Ctx, target_slug: &str, target_lane: Option<&str>, subject: &str, text: &str) -> Result<HandoffSent> {
+pub fn send_handoff(
+    ctx: &Ctx,
+    target_slug: &str,
+    target_lane: Option<&str>,
+    subject: &str,
+    text: &str,
+    about_thread: Option<&str>,
+) -> Result<HandoffSent> {
     let project = Project::load(&ctx.root, target_slug)?;
     let subject = subject.trim();
     if subject.is_empty() {
@@ -1856,6 +1863,30 @@ pub fn send_handoff(ctx: &Ctx, target_slug: &str, target_lane: Option<&str>, sub
     if body.is_empty() {
         bail!("the handoff text is empty");
     }
+    let thread_ref = match about_thread {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("--about-thread may not be empty");
+            }
+            if trimmed.contains(['\n', '\r']) {
+                bail!("--about-thread may not contain a line break");
+            }
+            trimmed
+        }
+        None => "",
+    };
+    let from_project = crate::overview::resolve_slug_quiet(ctx).unwrap_or_default();
+    let from_lane = if !from_project.is_empty()
+        && let Ok(sender) = Project::load(&ctx.root, &from_project)
+    {
+        crate::lanes::caller_lane(ctx, &sender)
+    } else {
+        String::new()
+    };
+    // Hold the target project's lock across lane validation AND the inbox
+    // write so a concurrent `lane close` cannot race between them.
+    let lock = project.lock()?;
     let dest_lane = match target_lane {
         Some(handle) => {
             if let Some(registry) = crate::lanes::Registry::load(&project) {
@@ -1881,15 +1912,17 @@ pub fn send_handoff(ctx: &Ctx, target_slug: &str, target_lane: Option<&str>, sub
             }
         }
     };
-    let from_project = crate::overview::resolve_slug_quiet(ctx).unwrap_or_default();
-    let from_lane = if !from_project.is_empty()
-        && let Ok(sender) = Project::load(&ctx.root, &from_project)
-    {
-        crate::lanes::caller_lane(ctx, &sender)
-    } else {
-        String::new()
-    };
-    let id = inbox::write_handoff(&project, &dest_lane, subject, &from_project, &from_lane, body)?;
+    let id = inbox::write_handoff_locked(
+        &project,
+        &lock,
+        &dest_lane,
+        subject,
+        &from_project,
+        &from_lane,
+        "",
+        thread_ref,
+        body,
+    )?;
     Ok(HandoffSent { id, lane: dest_lane })
 }
 
@@ -1909,25 +1942,6 @@ pub fn reply_handoff(ctx: &Ctx, slug: &str, item_id: &str, text: &str) -> Result
         bail!("inbox item `{item_id}` has no sender project (`from_project`); cannot reply");
     }
     let target = Project::load(&ctx.root, target_slug)?;
-    let dest_lane = if !item.from_lane.trim().is_empty() {
-        let handle = item.from_lane.trim();
-        if let Some(registry) = crate::lanes::Registry::load(&target) {
-            let found = registry
-                .find(handle)
-                .with_context(|| format!("sender lane `{handle}` no longer exists in `{target_slug}`"))?;
-            if !found.is_open() {
-                let name = if found.label.is_empty() { &found.name } else { &found.label };
-                bail!("sender lane `{name}` ({}) in `{target_slug}` is closed; reopen it with `lane open {}` first", found.id, found.id);
-            }
-            found.id.clone()
-        } else {
-            String::new()
-        }
-    } else if crate::lanes::split_in_use(&target) {
-        crate::lanes::default_lane_id(&target)
-    } else {
-        String::new()
-    };
     let reply_subject = if item.subject.to_ascii_lowercase().starts_with("re:") {
         item.subject.clone()
     } else {
@@ -1940,15 +1954,39 @@ pub fn reply_handoff(ctx: &Ctx, slug: &str, item_id: &str, text: &str) -> Result
     } else {
         String::new()
     };
-    let reply_id = inbox::write_handoff_with_reply(
-        &target,
-        &dest_lane,
-        &reply_subject,
-        &project.slug,
-        &from_lane,
-        &item.id,
-        body,
-    )?;
+    let reply_id = {
+        let lock = target.lock()?;
+        let dest_lane = if !item.from_lane.trim().is_empty() {
+            let handle = item.from_lane.trim();
+            if let Some(registry) = crate::lanes::Registry::load(&target) {
+                let found = registry
+                    .find(handle)
+                    .with_context(|| format!("sender lane `{handle}` no longer exists in `{target_slug}`"))?;
+                if !found.is_open() {
+                    let name = if found.label.is_empty() { &found.name } else { &found.label };
+                    bail!("sender lane `{name}` ({}) in `{target_slug}` is closed; reopen it with `lane open {}` first", found.id, found.id);
+                }
+                found.id.clone()
+            } else {
+                String::new()
+            }
+        } else if crate::lanes::split_in_use(&target) {
+            crate::lanes::default_lane_id(&target)
+        } else {
+            String::new()
+        };
+        inbox::write_handoff_locked(
+            &target,
+            &lock,
+            &dest_lane,
+            &reply_subject,
+            &project.slug,
+            &from_lane,
+            &item.id,
+            &item.thread,
+            body,
+        )?
+    };
     if status == inbox::ItemStatus::Unhandled {
         inbox::done_in(&project, std::slice::from_ref(&item.id), false, None)?;
     }
@@ -2174,17 +2212,17 @@ fn digest_for_with_options_at(ctx: &Ctx, project: &Project, prefix: &str, option
     let view = crate::threads::session_view(ctx, project);
     let identity_view = crate::lanes::View::with_session(ctx, project, view.as_ref());
     let scope = crate::lanes::reader_scope(project, &identity_view);
-    // Read before the header so the turn line can name how many items wait;
-    // nothing about it depends on the order of the digest.
-    let items = match &scope {
+    let lane = scope.as_ref().map(|scope| scope.lane.as_str()).unwrap_or("");
+    let load_inbox = || match &scope {
         Some(scope) => inbox::unhandled_in(project, &scope.lane),
         None => inbox::unhandled(project),
     };
-    let lane = scope.as_ref().map(|scope| scope.lane.as_str()).unwrap_or("");
+    let mut items_cache: Option<Vec<inbox::Item>> = None;
     out.push_str(&crate::lanes::identity_line(&identity_view));
     // The coordinator's own turn, straight under who it is: the ticker timed
-    // it, because nothing else watches the pane between turns.
-    if let Some(line) = turn_line(project, &identity_view, &items) {
+    // it, because nothing else watches the pane between turns. Only reads
+    // inbox items when a turn clock actually exists for this pane.
+    if let Some(line) = turn_line(project, &identity_view, &mut items_cache, load_inbox) {
         out.push_str(&line);
     }
 
@@ -2241,6 +2279,10 @@ fn digest_for_with_options_at(ctx: &Ctx, project: &Project, prefix: &str, option
     // on one. Background follows, so a long memory index can never push a
     // waiting item out of the top of the digest.
     let shown_inbox = if options.includes(ContextSection::Inbox) {
+        let items = items_cache.unwrap_or_else(|| match &scope {
+            Some(scope) => inbox::unhandled_in(project, &scope.lane),
+            None => inbox::unhandled(project),
+        });
         let _ = writeln!(out, "\n{}", inbox_heading(project, lane, items.len()));
         for item in &items {
             let _ = writeln!(out, "- {} [{}] {}: {}", item.id, item.kind, item.subject, item.summary);
@@ -2366,12 +2408,18 @@ fn digest_for_with_options_at(ctx: &Ctx, project: &Project, prefix: &str, option
 ///
 /// Read only, like the rest of the digest: the numbers come from the state file
 /// the ticker writes, and the items are the ones this digest is about to print.
-fn turn_line(project: &Project, view: &crate::lanes::View, items: &[inbox::Item]) -> Option<String> {
+fn turn_line(
+    project: &Project,
+    view: &crate::lanes::View,
+    items_cache: &mut Option<Vec<inbox::Item>>,
+    load_items: impl FnOnce() -> Vec<inbox::Item>,
+) -> Option<String> {
     if view.this_pane.is_empty() {
         return None;
     }
     let now = jiff::Timestamp::now();
     let clock = crate::steps::turn_clock(&crate::steps::load_state(project), &view.this_pane, now)?;
+    let items = items_cache.get_or_insert_with(load_items);
     let mut parts = vec![match clock.working_secs {
         Some(secs) => format!("working {} on this turn", crate::steps::turn_text(secs)),
         None => "idle".to_string(),
@@ -4802,23 +4850,25 @@ mod default_line_tests {
         };
 
         // Offline handoff to specific lane by name (`books` -> `c-2`) succeeds with no live session.
-        let sent = send_handoff(&ctx, "target", Some("books"), "sync-schema", "Please adopt v2 schema.\nDetails here.").unwrap();
+        let sent = send_handoff(&ctx, "target", Some("books"), "sync-schema", "Please adopt v2 schema.\nDetails here.", Some("t-0042")).unwrap();
         assert!(sent.id.contains("-handoff-sync-schema-"), "{}", sent.id);
         assert_eq!(sent.lane, "c-2");
         assert!(inbox::unhandled_in(&target, "c-1").is_empty());
         let c2 = inbox::unhandled_in(&target, "c-2");
         assert_eq!(c2.len(), 1);
         assert_eq!(c2[0].kind, "handoff");
+        assert_eq!(c2[0].thread, "t-0042");
+        assert!(c2[0].summary.contains("(about t-0042)"), "{}", c2[0].summary);
         assert_eq!(c2[0].body, "Please adopt v2 schema.\nDetails here.");
 
         // Omitting `--lane` routes to default lane (`c-1`), and `context` prints the handoff body.
-        let _ = send_handoff(&ctx, "target", None, "default-topic", "Body for default lane.").unwrap();
+        let _ = send_handoff(&ctx, "target", None, "default-topic", "Body for default lane.", None).unwrap();
         let (digest, _, _) = digest_for(&ctx, &target, "hp").unwrap();
         assert!(digest.contains("[handoff] default-topic:"), "{digest}");
         assert!(digest.contains("Body for default lane."), "{digest}");
 
         // Closed or unknown lanes are refused.
-        assert!(send_handoff(&ctx, "target", Some("missing"), "x", "y").is_err());
+        assert!(send_handoff(&ctx, "target", Some("missing"), "x", "y", None).is_err());
     }
 
     #[test]

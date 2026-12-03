@@ -2436,6 +2436,11 @@ fn resolve_after_copy(ctx: &Ctx, project: &Project, t: &Thread, reason: &str, me
     };
     let archived = inbox::done_for_thread(project, &t.id, &started)?;
     let mut notes = cleaned.notes;
+    if reason == "merged" && t.status == Status::Open && cleaned.stray.is_none() {
+        for title in crate::tasks::done_by_thread(project, &t.id).unwrap_or_default() {
+            notes.push(format!("ticked TASKS.md: \"{title}\""));
+        }
+    }
     if archived > 0 {
         notes.push(format!("archived {archived} pending item(s) about {}", t.id));
     }
