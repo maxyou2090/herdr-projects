@@ -301,6 +301,7 @@ impl FakeCore {
                 fail("not_found", &format!("no terminal {id}"))
             }
             ("send", [id, text @ ..]) => {
+                let text = text.strip_prefix(&["--"]).unwrap_or(text);
                 let Some(mut term) = self.find_mut(id) else {
                     return fail("not_found", &format!("no terminal {id}"));
                 };
@@ -323,7 +324,7 @@ impl FakeCore {
                 ok(serde_json::json!({"status": term.status, "turn": term.turn, "started": term.status.is_some()}).to_string())
             }
             ("keys", [id, keys @ ..]) => {
-                let _ = keys;
+                let _ = keys.strip_prefix(&["--"]).unwrap_or(keys);
                 match self.find(id) {
                     Some(term) => ok(serde_json::json!({"status": term.status, "turn": term.turn}).to_string()),
                     None => fail("not_found", &format!("no terminal {id}")),

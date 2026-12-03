@@ -230,6 +230,7 @@ pub fn tab_of(runner: &dyn Runner, terminal: &str) -> Option<String> {
 /// after the reply, so both the close and the rename retry briefly.
 pub fn retry(mut attempt: impl FnMut() -> bool) -> bool {
     for _ in 0..30 {
+        forget();
         if attempt() {
             return true;
         }
@@ -407,5 +408,32 @@ mod tests {
         assert_eq!(runner.count("status"), 1);
         assert_eq!(runner.count("herdr-app ls"), 1);
         assert!(!cooling());
+    }
+
+    #[test]
+    fn retry_invalidates_held_ls_before_each_attempt() {
+        cool_until(None);
+        let calls = std::cell::Cell::new(0usize);
+        struct SequencedRunner(std::cell::Cell<usize>);
+        impl Runner for SequencedRunner {
+            fn run(&self, _cmd: &Cmd) -> anyhow::Result<Output> {
+                let n = self.0.get() + 1;
+                self.0.set(n);
+                if n == 1 {
+                    Ok(ok(r#"{"spaces":[{"id":"sp1","name":"Demo","tabs":[]}]}"#))
+                } else {
+                    Ok(ok(r#"{"spaces":[{"id":"sp1","name":"Demo","tabs":[{"id":"tb1","name":"1","terminals":[{"terminal":"t9"}]}]}]}"#))
+                }
+            }
+            fn run_foreground(&self, _cmd: &Cmd, _poll: &mut dyn FnMut() -> bool) -> anyhow::Result<Option<i32>> {
+                Ok(Some(0))
+            }
+        }
+        let runner = SequencedRunner(calls);
+        begin();
+        let found = retry(|| tab_of(&runner, "t9").is_some());
+        end();
+        assert!(found, "retry must invalidate HELD.ls so the second attempt sees the new tab");
+        assert_eq!(runner.0.get(), 2);
     }
 }

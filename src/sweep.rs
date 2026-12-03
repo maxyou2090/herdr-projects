@@ -22,7 +22,7 @@ pub enum Orphan {
     /// `thread` is the resolved thread that still owns it, if any: its files
     /// are copied home again, completely, before the worktree may go.
     Worktree { repo: String, path: String, pane: Option<String>, branch: String, thread: Option<String> },
-    Branch { repo: String, branch: String },
+    Branch { repo: String, branch: String, tip: String },
     Tab { id: String, tab: String },
     /// A resolved worktree thread's tab, still open on a worktree folder that is gone.
     Pane { id: String, pane: String },
@@ -114,19 +114,27 @@ pub fn find_with_cache<'a>(ctx: &'a Ctx, project: &Project, sessions: &mut threa
             if with_worktree.iter().any(|b| b == branch) {
                 continue;
             }
-            let merged = threads.iter().any(|t| {
+            let merged_tip = threads.iter().find_map(|t| {
                 let head_oid = if !t.pr_head_oid.is_empty() {
                     t.pr_head_oid.as_str()
                 } else {
                     state.prs.get(&t.id).map(|s| s.head_oid.as_str()).unwrap_or("")
                 };
-                t.branch == branch && t.status == Status::Resolved && t.pr_state.eq_ignore_ascii_case("merged")
-                    // Only when the local tip is what was merged.
+                if t.branch == branch
+                    && t.status == Status::Resolved
+                    && t.pr_state.eq_ignore_ascii_case("merged")
                     && !head_oid.is_empty()
-                    && git(ctx, repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_some_and(|tip| tip.trim() == head_oid)
+                {
+                    // Only when the local tip is what was merged.
+                    let tip = git(ctx, repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])?;
+                    let tip = tip.trim();
+                    (tip == head_oid).then(|| tip.to_string())
+                } else {
+                    None
+                }
             });
-            if merged {
-                orphans.push(Orphan::Branch { repo: repo.clone(), branch: branch.to_string() });
+            if let Some(tip) = merged_tip {
+                orphans.push(Orphan::Branch { repo: repo.clone(), branch: branch.to_string(), tip });
             }
         }
     }
@@ -188,20 +196,23 @@ fn remove<'a>(ctx: &'a Ctx, project: &Project, orphan: &Orphan, sessions: &mut t
             }
             // Re-verify under the project lock against fresh thread records
             // from disk so a concurrent `thread start` or `--reopen` cannot
-            // race between `find_with_cache` and worktree removal.
-            let _lock = project.lock()?;
-            let fresh = thread::list(project);
-            if let Some(active) = fresh
-                .iter()
-                .find(|t| t.status != Status::Resolved && (t.branch == *branch || t.worktree_path == *path))
+            // race between `find_with_cache` and worktree removal, then drop
+            // the lock BEFORE running external `hc` / `git` I/O.
             {
-                bail!("now owned by open thread {}", active.id);
-            }
-            if fresh
-                .iter()
-                .any(|t| (t.branch == *branch || t.worktree_path == *path) && t.kept_worktree)
-            {
-                bail!("marked --keep-worktree");
+                let _lock = project.lock()?;
+                let fresh = thread::list(project);
+                if let Some(active) = fresh
+                    .iter()
+                    .find(|t| t.status != Status::Resolved && (t.branch == *branch || t.worktree_path == *path))
+                {
+                    bail!("now owned by open thread {}", active.id);
+                }
+                if fresh
+                    .iter()
+                    .any(|t| (t.branch == *branch || t.worktree_path == *path) && t.kept_worktree)
+                {
+                    bail!("marked --keep-worktree");
+                }
             }
             // The shared `.agents` link must not count as work for either
             // non-forced removal, as in `threads::remove_worktree`.
@@ -213,11 +224,19 @@ fn remove<'a>(ctx: &'a Ctx, project: &Project, orphan: &Orphan, sessions: &mut t
             let _ = git(ctx, repo, &["worktree", "prune"]);
             Ok(())
         }
-        Orphan::Branch { repo, branch } => {
-            let _lock = project.lock()?;
-            let fresh = thread::list(project);
-            if let Some(active) = fresh.iter().find(|t| t.status != Status::Resolved && t.branch == *branch) {
-                bail!("now owned by open thread {}", active.id);
+        Orphan::Branch { repo, branch, tip } => {
+            {
+                let _lock = project.lock()?;
+                let fresh = thread::list(project);
+                if let Some(active) = fresh.iter().find(|t| t.status != Status::Resolved && t.branch == *branch) {
+                    bail!("now owned by open thread {}", active.id);
+                }
+            }
+            let current = git(ctx, repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+                .map(|s| s.trim().to_string())
+                .ok_or_else(|| anyhow::anyhow!("branch {branch} no longer exists"))?;
+            if current != *tip {
+                bail!("branch {branch} moved since listing (was {tip}, now {current})");
             }
             git(ctx, repo, &["branch", "-D", branch]).map(|_| ()).ok_or_else(|| anyhow::anyhow!("git refused to delete {branch}"))
         }
@@ -418,6 +437,7 @@ mod tests {
             orphans.contains(&Orphan::Branch {
                 repo: repo_str,
                 branch: "hp/demo/t-0001-merged".into(),
+                tip: "deadbeef1234567890".into(),
             }),
             "expected merged-PR branch orphan after state.prs prune: {orphans:?}"
         );
@@ -448,5 +468,90 @@ mod tests {
             remove(&ctx, &project, orphan, &mut sessions).unwrap();
         }
         assert!(!stale.exists(), "stale .brief.md must be deleted by sweep");
+    }
+
+    #[test]
+    fn remove_worktree_releases_project_lock_before_external_git_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let repo = dir.path().join("repo");
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        let project = crate::project::create(&root, "demo", vec![]).unwrap();
+        let lock_path = project.state_dir().join(".lock");
+
+        struct LockCheckRunner {
+            lock_path: PathBuf,
+            lock_was_free: std::cell::Cell<bool>,
+        }
+        impl crate::runner::Runner for LockCheckRunner {
+            fn run(&self, cmd: &Cmd) -> Result<crate::runner::Output> {
+                if cmd.program == "git" && cmd.args.iter().any(|a| a == "remove") {
+                    let file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .read(true)
+                        .write(true)
+                        .truncate(false)
+                        .open(&self.lock_path)?;
+                    if file.try_lock().is_ok() {
+                        self.lock_was_free.set(true);
+                    }
+                }
+                Ok(crate::runner::fake::ok(""))
+            }
+            fn run_foreground(&self, _cmd: &Cmd, _poll: &mut dyn FnMut() -> bool) -> Result<Option<i32>> {
+                Ok(Some(0))
+            }
+        }
+
+        let runner = LockCheckRunner {
+            lock_path,
+            lock_was_free: std::cell::Cell::new(false),
+        };
+        let env = crate::paths::Env::for_test(dir.path(), &[]);
+        let ctx = Ctx { env: &env, root, config_dir: dir.path().join("cfg"), runner: &runner, detached_ticker: false };
+        let mut sessions = threads::SessionCache::new();
+        let orphan = Orphan::Worktree {
+            repo: repo.to_string_lossy().into_owned(),
+            path: wt.to_string_lossy().into_owned(),
+            pane: None,
+            branch: "hp/demo/t-0001-done".into(),
+            thread: None,
+        };
+        remove(&ctx, &project, &orphan, &mut sessions).unwrap();
+        assert!(runner.lock_was_free.get(), "project.lock() must not be held during git worktree remove");
+    }
+
+    #[test]
+    fn remove_branch_bails_when_tip_moved_since_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let project = crate::project::create(&root, "demo", vec![]).unwrap();
+        let env = crate::paths::Env::for_test(dir.path(), &[]);
+
+        let runner = crate::runner::fake::FakeRunner::new();
+        runner.on("rev-parse --verify --quiet refs/heads/hp/demo/t-0001-merged", crate::runner::fake::ok("newcommit999\n"));
+        runner.on("branch -D", crate::runner::fake::ok(""));
+        let ctx = Ctx { env: &env, root: root.clone(), config_dir: dir.path().join("cfg"), runner: &runner, detached_ticker: false };
+        let mut sessions = threads::SessionCache::new();
+
+        let orphan = Orphan::Branch {
+            repo: "/tmp/repo".into(),
+            branch: "hp/demo/t-0001-merged".into(),
+            tip: "oldcommit111".into(),
+        };
+        let err = remove(&ctx, &project, &orphan, &mut sessions).unwrap_err();
+        assert!(err.to_string().contains("moved since listing"), "{err}");
+        assert_eq!(runner.count("branch -D"), 0, "must not delete branch whose tip moved");
+
+        // Matching tip proceeds to `git branch -D`.
+        let matching = Orphan::Branch {
+            repo: "/tmp/repo".into(),
+            branch: "hp/demo/t-0001-merged".into(),
+            tip: "newcommit999".into(),
+        };
+        remove(&ctx, &project, &matching, &mut sessions).unwrap();
+        assert_eq!(runner.count("branch -D"), 1);
     }
 }

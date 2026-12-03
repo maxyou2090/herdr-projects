@@ -189,10 +189,14 @@ impl Runner for RealRunner {
 
         // Readers and the writer run on their own threads so a full pipe in
         // either direction cannot deadlock against the deadline loop below.
-        let stdin_thread = child.stdin.take().zip(cmd.stdin.clone()).map(|(mut pipe, text)| {
-            std::thread::spawn(move || {
+        let stdin_done = child.stdin.take().zip(cmd.stdin.clone()).map(|(mut pipe, text)| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
                 let _ = pipe.write_all(text.as_bytes());
-            })
+                drop(pipe);
+                let _ = tx.send(());
+            });
+            (rx, handle)
         });
         let stdout_thread = child.stdout.take().map(read_all);
         let stderr_thread = child.stderr.take().map(read_all);
@@ -211,15 +215,21 @@ impl Runner for RealRunner {
             std::thread::sleep(poll_delay(started.elapsed()));
         };
 
-        if let Some(thread) = stdin_thread {
-            let _ = thread.join();
+        if let Some((rx, handle)) = stdin_done {
+            if rx.recv_timeout(PIPE_JOIN_GRACE).is_ok() {
+                let _ = handle.join();
+            } else {
+                kill_group(pgid, SIGKILL);
+                if rx.recv_timeout(Duration::from_secs(1)).is_ok() {
+                    let _ = handle.join();
+                }
+            }
         }
-        let pipe_deadline = Instant::now() + PIPE_JOIN_GRACE;
         let stdout = stdout_thread
-            .map(|reader| join_text_bounded(reader, pipe_deadline, pgid))
+            .map(|reader| join_text_bounded(reader, PIPE_JOIN_GRACE, pgid))
             .unwrap_or_default();
         let stderr = stderr_thread
-            .map(|reader| join_text_bounded(reader, pipe_deadline, pgid))
+            .map(|reader| join_text_bounded(reader, PIPE_JOIN_GRACE, pgid))
             .unwrap_or_default();
 
         Ok(Output {
@@ -315,29 +325,62 @@ struct PipeReader {
 fn read_all<R: Read + Send + 'static>(mut pipe: R) -> PipeReader {
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe.read_to_end(&mut buf);
-        let _ = tx.send(buf);
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
     });
     PipeReader { rx, handle }
 }
 
-fn join_text_bounded(reader: PipeReader, deadline: Instant, pgid: i32) -> String {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let bytes = match reader.rx.recv_timeout(remaining) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            // A grandchild outlived the child while still holding the pipe
-            // write-end open. Kill the process group so EOF arrives and the
-            // reader thread never hangs indefinitely.
-            kill_group(pgid, SIGKILL);
-            reader
-                .rx
-                .recv_timeout(Duration::from_secs(1))
-                .unwrap_or_default()
+fn join_text_bounded(reader: PipeReader, grace: Duration, pgid: i32) -> String {
+    let mut bytes = Vec::new();
+    let mut active_deadline = Instant::now() + grace;
+    let mut killed = false;
+    loop {
+        let remaining = active_deadline.saturating_duration_since(Instant::now());
+        match reader.rx.recv_timeout(remaining) {
+            Ok(chunk) => {
+                bytes.extend_from_slice(&chunk);
+                if killed && Instant::now() >= active_deadline {
+                    drop(reader.rx);
+                    drop(reader.handle);
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = reader.handle.join();
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if !killed {
+                    // A grandchild outlived the child while still holding the
+                    // pipe write-end open. Kill the process group so EOF
+                    // arrives.
+                    killed = true;
+                    kill_group(pgid, SIGKILL);
+                    active_deadline = Instant::now() + Duration::from_secs(1);
+                } else {
+                    // A `setsid()` grandchild still holds the pipe open even
+                    // after `SIGKILL` to the process group: detach the reader
+                    // thread instead of hanging forever, preserving all bytes
+                    // already read.
+                    drop(reader.rx);
+                    drop(reader.handle);
+                    break;
+                }
+            }
         }
-    };
-    let _ = reader.handle.join();
+    }
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -585,6 +628,36 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "reader join hung on grandchild after normal exit: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setsid_grandchild_holding_pipe_detaches_and_preserves_already_read_bytes() {
+        // Spawn a grandchild in its own session via python3 `os.setsid()` so
+        // `killpg(pgid, SIGKILL)` cannot reach it, while it keeps stdout open
+        // for 20s. `RealRunner::run` must NOT hang on `handle.join()` and must
+        // preserve the bytes written before the child exited.
+        let script = r#"python3 -c '
+import os, sys, time
+sys.stdout.write("partial-output\n")
+sys.stdout.flush()
+if os.fork() == 0:
+    os.setsid()
+    time.sleep(20)
+    os._exit(0)
+'"#;
+        let start = Instant::now();
+        let out = RealRunner
+            .run(&Cmd::new("sh", Duration::from_secs(10)).args(["-c", script]))
+            .unwrap();
+        assert!(!out.timed_out);
+        assert_eq!(out.code, Some(0));
+        assert_eq!(out.stdout, "partial-output\n");
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "join_text_bounded hung on setsid grandchild: {:?}",
             start.elapsed()
         );
     }

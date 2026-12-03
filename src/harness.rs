@@ -269,10 +269,13 @@ pub const SPECS: [HarnessSpec; 24] = [
     HarnessSpec::basic("muse"),
 ];
 
-/// Looks up a harness by canonical `kind` or any registered alias
-/// (e.g. `"antigravity"` -> `agy`'s spec).
+/// Looks up a harness by canonical `kind`, any registered alias
+/// (e.g. `"antigravity"` -> `agy`'s spec), or its executable name
+/// (e.g. `"cursor-agent"` -> `cursor`'s spec).
 pub fn spec(name: &str) -> Option<&'static HarnessSpec> {
-    SPECS.iter().find(|s| s.kind == name || s.aliases.contains(&name))
+    SPECS
+        .iter()
+        .find(|s| s.kind == name || s.aliases.contains(&name) || s.executable == Some(name))
 }
 
 /// Normalizes a harness's self-reported OSC 7501 `app` name or alias to `hp`'s

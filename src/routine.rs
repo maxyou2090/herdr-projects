@@ -23,15 +23,19 @@ pub fn parse_schedule(text: &str) -> Result<Schedule> {
     let text = text.trim();
     if let Some(rest) = text.strip_prefix("every ") {
         let rest = rest.trim();
-        let (digits, unit) = rest.split_at(rest.len().saturating_sub(1));
+        let Some((idx, unit)) = rest.char_indices().next_back() else {
+            bail!("bad schedule `{text}`");
+        };
+        let digits = &rest[..idx];
         let n: i64 = digits.parse().ok().filter(|n| *n > 0).with_context(|| format!("bad schedule `{text}`"))?;
-        let seconds = match unit {
-            "m" => 60,
-            "h" => 3600,
-            "d" => 86_400,
+        let seconds: i64 = match unit {
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
             _ => bail!("bad schedule `{text}`: use `every <N>m`, `<N>h` or `<N>d`"),
         };
-        return Ok(Schedule::Every(n * seconds));
+        let total = n.checked_mul(seconds).with_context(|| format!("bad schedule `{text}`: interval overflow"))?;
+        return Ok(Schedule::Every(total));
     }
     if let Some(rest) = text.strip_prefix("daily ") {
         let (h, m) = rest.trim().split_once(':').with_context(|| format!("bad schedule `{text}`"))?;
@@ -370,7 +374,24 @@ mod tests {
         assert_eq!(parse_schedule(" every 2h ").unwrap(), Schedule::Every(7200));
         assert_eq!(parse_schedule("every 1d").unwrap(), Schedule::Every(86_400));
         assert_eq!(parse_schedule("daily 07:30").unwrap(), Schedule::Daily(7, 30));
-        for bad in ["", "every", "every 0m", "every -1h", "every 5x", "every m", "daily 24:00", "daily 7", "daily 07:60", "hourly", "* * * * *"] {
+        for bad in [
+            "",
+            "every",
+            "every ",
+            "every 0m",
+            "every -1h",
+            "every 5x",
+            "every 5分",
+            "every 分",
+            "every 999999999999999999d",
+            "every 9223372036854775807m",
+            "every m",
+            "daily 24:00",
+            "daily 7",
+            "daily 07:60",
+            "hourly",
+            "* * * * *",
+        ] {
             assert!(parse_schedule(bad).is_err(), "{bad}");
         }
     }
