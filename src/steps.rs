@@ -115,6 +115,20 @@ pub const DONE_RETENTION_DAYS: u64 = 30;
 pub const TICK_STALE_SECS: i64 = 300;
 const DEFAULT_OUTAGE_SECS: i64 = 600;
 
+/// Prompt sent automatically to an interrupted thread or mid-turn coordinator
+/// once connectivity returns after a transient network error.
+pub const NETWORK_RESUME_PROMPT: &str = "Network is back. Please continue from where you were interrupted.";
+/// Maximum automatic network-error recovery prompts per interrupted turn.
+pub const NETWORK_RESUME_MAX_ATTEMPTS: u32 = 3;
+/// Exponential backoff in seconds before automatic network-error recovery
+/// attempts 1, 2, and 3 (once connectivity is confirmed online).
+pub const NETWORK_RESUME_BACKOFF_SECS: [i64; 3] = [15, 60, 180];
+/// Minimum interval between automatic `"0"` dismissals of `agy`'s CLI feedback
+/// survey banner on the same pane.
+pub const SURVEY_DISMISS_COOLDOWN_SECS: i64 = 60;
+/// Timeout for each TCP attempt in [`default_connectivity_probe`].
+const NET_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `.state/ticker.json`: what the ticker compared against last time.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
@@ -242,12 +256,37 @@ pub struct State {
     /// coordinator via a `thread-state` inbox item.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub queued_blocked: BTreeMap<String, String>,
+    /// `"thread:<id>"` or `"coord:<pane_id>"` -> retry/backoff state for
+    /// automatic recovery after transient network errors.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub network_resume: BTreeMap<String, NetworkResume>,
+    /// pane id -> UTC timestamp when the ticker last sent `"0"` to dismiss
+    /// `agy`'s CLI feedback survey banner on that pane.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub survey_dismissed_at: BTreeMap<String, String>,
     /// The default lane in force for this load. Not part of the file: the
     /// per-lane maps are keyed by lane id, and an empty lane argument reads as
     /// this one. `State::default()` (a test or a fresh ticker) falls back to
     /// [`crate::lanes::FALLBACK_ID`].
     #[serde(skip)]
     pub default_lane: String,
+}
+
+/// Retry tracking for one pane's transient network error recovery episode.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkResume {
+    /// `state_change_seq` last observed for this failure episode.
+    pub seq: u64,
+    /// UTC timestamp when the pane was first seen online in this error state
+    /// (for the initial 15s backoff), or when the last resume prompt was sent.
+    pub since: String,
+    /// Number of automatic resume prompts already sent in this episode (0..=3).
+    pub attempts: u32,
+    /// True while a resume prompt we just sent is in flight, so the agent
+    /// briefly entering `working` and returning to `error` continues counting
+    /// against the same 3-attempt cap instead of resetting.
+    pub in_flight: bool,
 }
 
 /// Retry tracking for one lane's current unseen-inbox batch: records the batch
@@ -1166,6 +1205,16 @@ pub struct StuckCheck {
     pub line: Option<String>,
 }
 
+/// Cached transient-network-error screen check for one `idle`/`done` thread
+/// pane at a specific `(state_change_seq, state)` pair so quiet idle threads do
+/// not trigger `hc read` every tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetScreenCheck {
+    pub seq: u64,
+    pub state: String,
+    pub is_network_error: bool,
+}
+
 /// Per-project throttle state for `spaces::close_empty`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpaceCheck {
@@ -1207,6 +1256,9 @@ pub struct Memory {
     /// `"{slug}\0{thread_id}"` -> last `stuck::retry_failure` screen check so
     /// idle panes are not re-read every 15s while `(state_change_seq, state)` is unchanged.
     pub stuck_screen: std::collections::HashMap<String, StuckCheck>,
+    /// `"{slug}\0{thread_id}"` -> last transient-network-error screen check for
+    /// quiet `idle`/`done` thread panes.
+    pub network_screen: std::collections::HashMap<String, NetScreenCheck>,
     /// project slug -> last `spaces::close_empty` check state.
     pub space_checks: std::collections::HashMap<String, SpaceCheck>,
     /// project slug -> last `inbox::prune_done` timestamp.
@@ -1225,6 +1277,7 @@ impl Memory {
             nudge_held: Default::default(),
             open_own_prs: Default::default(),
             stuck_screen: Default::default(),
+            network_screen: Default::default(),
             space_checks: Default::default(),
             last_inbox_prune: Default::default(),
         }
@@ -1657,7 +1710,23 @@ pub fn is_transient_held(reason: &str) -> bool {
 /// but never moved to `done` get one reminder once the oldest is
 /// `RE_NUDGE_AFTER_SECS` old, at most every `RE_NUDGE_EVERY_SECS`: an
 /// interrupted turn cannot strand them silently.
+#[cfg(test)]
 pub fn nudge(project: &Project, state: &mut State, settings: &Settings, herdr: &Core, lane: &str, coordinator_ready: Option<&crate::coordinator::LivePane>, now: jiff::Timestamp) -> Result<NudgeOutcome> {
+    let mut notes = Vec::new();
+    nudge_with_notes(project, state, settings, herdr, lane, coordinator_ready, now, &mut notes)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn nudge_with_notes(
+    project: &Project,
+    state: &mut State,
+    settings: &Settings,
+    herdr: &Core,
+    lane: &str,
+    coordinator_ready: Option<&crate::coordinator::LivePane>,
+    now: jiff::Timestamp,
+    notes: &mut Vec<String>,
+) -> Result<NudgeOutcome> {
     // Every lane has its own unseen set, seen set, delivered hash and input
     // box (§4.4). Without a registry `lane` is the single synthesized default
     // lane, so this is one run over the old files and the old slots.
@@ -1672,7 +1741,7 @@ pub fn nudge(project: &Project, state: &mut State, settings: &Settings, herdr: &
     let unseen: Vec<inbox::Item> = unhandled.iter().filter(|i| !seen.contains(&i.id)).cloned().collect();
     if unseen.is_empty() {
         state.nudge_retry.remove(&key);
-        return aged_renudge(state, settings, herdr, lane, coordinator_ready, &unhandled, now);
+        return aged_renudge(state, settings, herdr, lane, coordinator_ready, &unhandled, now, notes);
     }
     let hash = hash_ids(&unseen.iter().map(|i| i.id.clone()).collect());
     // A changed unseen batch resets any prior retry backoff.
@@ -1720,7 +1789,7 @@ pub fn nudge(project: &Project, state: &mut State, settings: &Settings, herdr: &
         forget_box(state, lane);
         return Ok(NudgeOutcome::Held(NO_COORDINATOR)); // not idle long enough: try again on a later tick
     };
-    if let Some(reason) = nudge_screen_hold(state, herdr, lane, pane, now)? {
+    if let Some(reason) = nudge_screen_hold(state, herdr, lane, pane, now, notes)? {
         return Ok(NudgeOutcome::Held(reason));
     }
     // `agent_blocked` and other errors are returned, logged by the caller,
@@ -1742,7 +1811,17 @@ pub fn nudge(project: &Project, state: &mut State, settings: &Settings, herdr: &
 
 /// The aged reminder: every unhandled item has been shown to a coordinator
 /// that never finished with it.
-fn aged_renudge(state: &mut State, settings: &Settings, herdr: &Core, lane: &str, coordinator_ready: Option<&crate::coordinator::LivePane>, unhandled: &[inbox::Item], now: jiff::Timestamp) -> Result<NudgeOutcome> {
+#[allow(clippy::too_many_arguments)]
+fn aged_renudge(
+    state: &mut State,
+    settings: &Settings,
+    herdr: &Core,
+    lane: &str,
+    coordinator_ready: Option<&crate::coordinator::LivePane>,
+    unhandled: &[inbox::Item],
+    now: jiff::Timestamp,
+    notes: &mut Vec<String>,
+) -> Result<NudgeOutcome> {
     let quiet: Vec<inbox::Item> = unhandled.iter().filter(|i| RE_NUDGE_KINDS.contains(&i.kind.as_str())).cloned().collect();
     if quiet.is_empty() || !settings.nudge {
         forget_box(state, lane);
@@ -1763,7 +1842,7 @@ fn aged_renudge(state: &mut State, settings: &Settings, herdr: &Core, lane: &str
         forget_box(state, lane);
         return Ok(NudgeOutcome::Held(NO_COORDINATOR));
     };
-    if let Some(reason) = nudge_screen_hold(state, herdr, lane, pane, now)? {
+    if let Some(reason) = nudge_screen_hold(state, herdr, lane, pane, now, notes)? {
         return Ok(NudgeOutcome::Held(reason));
     }
     herdr.agent_prompt(&pane.pane_id, &nudge_text(&quiet))?;
@@ -1832,6 +1911,10 @@ impl State {
         self.idle_noted.retain(|id, _| open_ids.contains(id));
         self.error_seen.retain(|id, _| open_ids.contains(id));
         self.nopr_steady.retain(|id, _| open_ids.contains(id));
+        self.network_resume.retain(|key, _| match key.strip_prefix("thread:") {
+            Some(id) => open_ids.contains(id),
+            None => true,
+        });
     }
 }
 
@@ -1904,6 +1987,7 @@ fn nudge_screen_hold(
     lane: &str,
     pane: &crate::coordinator::LivePane,
     now: jiff::Timestamp,
+    notes: &mut Vec<String>,
 ) -> Result<Option<&'static str>> {
     let screen = herdr.agent_screen(&pane.pane_id).map_err(|error| anyhow::anyhow!("{error}"))?;
     if pane.agent_status == "working"
@@ -1913,9 +1997,356 @@ fn nudge_screen_hold(
         return Ok(Some(NO_COORDINATOR));
     }
     if !box_quiet_on_screen(state, lane, pane, &screen, now) {
+        if maybe_dismiss_agy_survey(state, herdr, &pane.pane_id, &pane.agent, &screen, now)? {
+            notes.push(format!("coordinator {lane}: dismissed agy feedback survey on pane {}", pane.pane_id));
+        }
         return Ok(Some(BOX_NOT_QUIET));
     }
     Ok(None)
+}
+
+/// If `pane_id` is an `agy` pane showing its CLI feedback survey banner and the
+/// per-pane cooldown ([`SURVEY_DISMISS_COOLDOWN_SECS`]) has elapsed, sends key
+/// `"0"` to skip it and records the dismissal timestamp in `state`.
+pub fn maybe_dismiss_agy_survey(
+    state: &mut State,
+    herdr: &Core,
+    pane_id: &str,
+    kind: &str,
+    screen: &str,
+    now: jiff::Timestamp,
+) -> Result<bool> {
+    if crate::harness::canonical_kind(kind) != "agy"
+        || !crate::prompt_box::is_agy_feedback_survey(screen)
+    {
+        return Ok(false);
+    }
+    if state
+        .survey_dismissed_at
+        .get(pane_id)
+        .is_some_and(|at| thread::seconds_since(at, now) < SURVEY_DISMISS_COOLDOWN_SECS)
+    {
+        return Ok(false);
+    }
+    herdr
+        .agent_send_keys(pane_id, &[String::from("0")])
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    state.survey_dismissed_at.insert(pane_id.to_string(), now.to_string());
+    Ok(true)
+}
+
+/// Default lightweight connectivity probe (zero LLM API calls): attempts a
+/// TCP connect to `1.1.1.1:443`, falling back to `googleapis.com:443` with a
+/// 2s timeout.
+pub fn default_connectivity_probe() -> bool {
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+    if TcpStream::connect_timeout(&SocketAddr::from(([1, 1, 1, 1], 443)), NET_PROBE_TIMEOUT).is_ok() {
+        return true;
+    }
+    if let Ok(mut addrs) = ("googleapis.com", 443).to_socket_addrs()
+        && let Some(addr) = addrs.next()
+        && TcpStream::connect_timeout(&addr, NET_PROBE_TIMEOUT).is_ok()
+    {
+        return true;
+    }
+    false
+}
+
+/// Per-ticker-round cached connectivity probe: runs lazily at most once per
+/// round across all projects, only when a pane has a pending network-error
+/// auto-resume candidate.
+pub struct NetProbe<'a> {
+    probe: &'a dyn Fn() -> bool,
+    cached: Option<bool>,
+}
+
+impl<'a> NetProbe<'a> {
+    pub fn new(probe: &'a dyn Fn() -> bool) -> Self {
+        Self { probe, cached: None }
+    }
+
+    pub fn default_probe() -> Self {
+        Self::new(&default_connectivity_probe)
+    }
+
+    pub fn is_online(&mut self) -> bool {
+        if let Some(online) = self.cached {
+            return online;
+        }
+        let online = (self.probe)();
+        self.cached = Some(online);
+        online
+    }
+}
+
+/// What one pass of [`auto_resume_network`] did: log lines for `.ticker.log`
+/// and any non-fatal per-pane errors.
+#[derive(Debug, Default)]
+pub struct AutoResumeOutcome {
+    pub notes: Vec<String>,
+    pub errors: Vec<anyhow::Error>,
+}
+
+/// Automatically resumes open threads and mid-turn coordinators interrupted by
+/// a transient network error once connectivity returns (`PROJECT.md`'s
+/// `auto_resume_network`, default `true`).
+///
+/// - Never triggers on quota/429/auth/billing/context-limit errors.
+/// - Never types over a user draft (`Draft::Typed`) or an unknown screen
+///   (`Draft::Unknown`, except dismissing `agy`'s CLI feedback survey banner
+///   with `"0"` so the prompt box is restored on the next tick).
+/// - Uses exponential backoff (`15s -> 60s -> 180s`) once online, capped at
+///   [`NETWORK_RESUME_MAX_ATTEMPTS`] (3) retries per interrupted turn.
+/// - When offline: neither increments retry count nor sends anything.
+#[allow(clippy::too_many_arguments)]
+pub fn auto_resume_network(
+    project: &Project,
+    state: &mut State,
+    settings: &Settings,
+    herdr: &Core,
+    threads: &[Thread],
+    coordinators: &[crate::coordinator::LivePane],
+    agents: &[crate::core::Agent],
+    panes: &[crate::core::Pane],
+    memory: &mut Memory,
+    net_probe: &mut NetProbe<'_>,
+    now: jiff::Timestamp,
+) -> AutoResumeOutcome {
+    let mut out = AutoResumeOutcome::default();
+    // Prune stale per-pane dismissal timestamps and departed coordinator entries.
+    state
+        .survey_dismissed_at
+        .retain(|pane, _| panes.iter().any(|p| p.pane_id == *pane));
+    state.network_resume.retain(|key, _| match key.strip_prefix("coord:") {
+        Some(pane) => coordinators.iter().any(|c| c.pane_id == pane),
+        None => true,
+    });
+    if !settings.auto_resume_network {
+        return out;
+    }
+
+    // 1. Open threads in `error` (or `idle`/`done` with a visible transient
+    //    network error in `status.msg` or recent screen).
+    for t in threads {
+        if t.status != Status::Open || t.prompt_pending || t.pane_id.is_empty() {
+            continue;
+        }
+        if !panes.iter().any(|p| p.pane_id == t.pane_id) {
+            continue;
+        }
+        let Some(agent) = agents.iter().find(|a| thread::agent_matches(t, a)) else {
+            continue;
+        };
+        let key = format!("thread:{}", t.id);
+        let status = agent.agent_status.as_str();
+        let seq = agent.state_change_seq;
+        let kind = if !agent.agent.is_empty() { agent.agent.as_str() } else { t.agent.as_str() };
+        if status == "working" {
+            if state.network_resume.get(&key).is_some_and(|r| !r.in_flight) {
+                state.network_resume.remove(&key);
+            }
+            continue;
+        }
+        if !matches!(status, "error" | "idle" | "done") {
+            if let Some(entry) = state.network_resume.get_mut(&key) {
+                entry.in_flight = false;
+            }
+            continue;
+        }
+        if crate::stuck::is_excluded_network_error(&agent.agent_status_msg) {
+            state.network_resume.remove(&key);
+            continue;
+        }
+        if state
+            .network_resume
+            .get(&key)
+            .is_some_and(|r| r.attempts >= NETWORK_RESUME_MAX_ATTEMPTS && !r.in_flight && r.seq == seq)
+        {
+            continue;
+        }
+        let cache_key = format!("{}\0{}", project.slug, t.id);
+        if matches!(status, "idle" | "done")
+            && !state.network_resume.contains_key(&key)
+            && !crate::stuck::is_transient_network_error(&agent.agent_status_msg, "")
+            && memory
+                .network_screen
+                .get(&cache_key)
+                .is_some_and(|c| c.seq == seq && c.state == status && !c.is_network_error)
+        {
+            continue;
+        }
+        let screen = match herdr.agent_screen(&t.pane_id) {
+            Ok(screen) => screen,
+            Err(error) => {
+                out.errors.push(anyhow::anyhow!("{error}").context(format!("{}: auto-resume read {}", t.id, t.pane_id)));
+                continue;
+            }
+        };
+        let is_net_err = crate::stuck::is_transient_network_error(&agent.agent_status_msg, &screen);
+        if matches!(status, "idle" | "done") {
+            memory.network_screen.insert(
+                cache_key,
+                NetScreenCheck { seq, state: status.to_string(), is_network_error: is_net_err },
+            );
+        }
+        try_auto_resume_pane(
+            &key,
+            &t.id,
+            &t.pane_id,
+            kind,
+            seq,
+            is_net_err,
+            &screen,
+            state,
+            herdr,
+            net_probe,
+            now,
+            &mut out,
+        );
+    }
+
+    // 2. Coordinators in `error` with a transient network error and NO pending
+    //    inbox items (when inbox items are waiting, `nudge` handles delivery).
+    let split = crate::lanes::split_in_use(project);
+    let default_lane = crate::lanes::default_lane_id(project);
+    for pane in coordinators {
+        if split && pane.lane.is_empty() {
+            continue;
+        }
+        let key = format!("coord:{}", pane.pane_id);
+        if pane.agent_status == "working" {
+            if state.network_resume.get(&key).is_some_and(|r| !r.in_flight) {
+                state.network_resume.remove(&key);
+            }
+            continue;
+        }
+        if pane.agent_status != "error" {
+            state.network_resume.remove(&key);
+            continue;
+        }
+        let lane = if pane.lane.is_empty() { default_lane.as_str() } else { pane.lane.as_str() };
+        if !inbox::unhandled_in(project, lane).is_empty() {
+            continue;
+        }
+        if crate::stuck::is_excluded_network_error(&pane.agent_status_msg) {
+            state.network_resume.remove(&key);
+            continue;
+        }
+        if state
+            .network_resume
+            .get(&key)
+            .is_some_and(|r| r.attempts >= NETWORK_RESUME_MAX_ATTEMPTS && !r.in_flight && r.seq == pane.state_change_seq)
+        {
+            continue;
+        }
+        let screen = match herdr.agent_screen(&pane.pane_id) {
+            Ok(screen) => screen,
+            Err(error) => {
+                out.errors.push(anyhow::anyhow!("{error}").context(format!("coordinator {lane}: auto-resume read {}", pane.pane_id)));
+                continue;
+            }
+        };
+        let is_net_err = crate::stuck::is_transient_network_error(&pane.agent_status_msg, &screen);
+        let label = format!("coordinator {lane}");
+        try_auto_resume_pane(
+            &key,
+            &label,
+            &pane.pane_id,
+            &pane.agent,
+            pane.state_change_seq,
+            is_net_err,
+            &screen,
+            state,
+            herdr,
+            net_probe,
+            now,
+            &mut out,
+        );
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_auto_resume_pane(
+    key: &str,
+    label: &str,
+    pane_id: &str,
+    kind: &str,
+    seq: u64,
+    is_net_err: bool,
+    screen: &str,
+    state: &mut State,
+    herdr: &Core,
+    net_probe: &mut NetProbe<'_>,
+    now: jiff::Timestamp,
+    out: &mut AutoResumeOutcome,
+) {
+    if !is_net_err {
+        state.network_resume.remove(key);
+        return;
+    }
+    if let Some(entry) = state.network_resume.get_mut(key)
+        && entry.attempts >= NETWORK_RESUME_MAX_ATTEMPTS
+    {
+        entry.in_flight = false;
+        entry.seq = seq;
+        return;
+    }
+    match crate::prompt_box::check(kind, screen) {
+        crate::prompt_box::Draft::Typed => return,
+        crate::prompt_box::Draft::Unknown => {
+            match maybe_dismiss_agy_survey(state, herdr, pane_id, kind, screen, now) {
+                Ok(true) => out.notes.push(format!("{label}: dismissed agy feedback survey on pane {pane_id}")),
+                Ok(false) => {}
+                Err(error) => out.errors.push(error.context(format!("{label}: dismiss agy survey on {pane_id}"))),
+            }
+            return;
+        }
+        crate::prompt_box::Draft::Empty => {}
+    }
+    if !net_probe.is_online() {
+        if let Some(entry) = state.network_resume.get_mut(key) {
+            entry.in_flight = false;
+            entry.seq = seq;
+        }
+        return;
+    }
+    let Some(entry) = state.network_resume.get_mut(key) else {
+        state.network_resume.insert(
+            key.to_string(),
+            NetworkResume {
+                seq,
+                since: now.to_string(),
+                attempts: 0,
+                in_flight: false,
+            },
+        );
+        return;
+    };
+    if entry.in_flight {
+        entry.in_flight = false;
+        entry.seq = seq;
+    }
+    let backoff = NETWORK_RESUME_BACKOFF_SECS[entry.attempts as usize];
+    if thread::seconds_since(&entry.since, now) < backoff {
+        return;
+    }
+    match herdr.agent_prompt_started(pane_id, NETWORK_RESUME_PROMPT) {
+        Ok(started) => {
+            entry.attempts += 1;
+            entry.since = now.to_string();
+            entry.seq = seq;
+            entry.in_flight = started;
+            out.notes.push(format!(
+                "{label}: auto-resumed after transient network error on pane {pane_id} (attempt {}/{NETWORK_RESUME_MAX_ATTEMPTS}, started={started})",
+                entry.attempts
+            ));
+        }
+        Err(error) => {
+            out.errors.push(anyhow::anyhow!("{error}").context(format!("{label}: auto-resume {pane_id}")));
+        }
+    }
 }
 
 /// True once the pane's input box has been seen empty on this tick and on an
@@ -6057,6 +6488,340 @@ mod tests {
             items.iter().any(|i| i.kind == "config-error" && i.subject == "closed-target" && i.event == "closed lane"),
             "expected closed-lane config-error warning: {items:?}"
         );
+    }
+
+    const T20C_NETWORK_ERROR_SCREEN: &str = "\
+⚠ There was a network issue connecting to the server, please try again.
+Error ID: fda4d8bc-5638-4d31-8ab2-c9d8196b2598-96
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium
+";
+
+    const T1P0_SURVEY_SCREEN: &str = "\
+ How's the CLI experience so far? Help us improve:
+ [1] Good  [2] Fine  [3] Bad  [0] Skip
+
+? for shortcuts    auto · Gemini 4 Neon · medium
+";
+
+    const AGY_EMPTY_SCREEN: &str = "\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium
+";
+
+    #[test]
+    fn net_probe_is_lazy_and_cached_per_round() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let probe_fn = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        let mut probe = NetProbe::new(&probe_fn);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "probe must not run before asked");
+        assert!(probe.is_online());
+        assert!(probe.is_online());
+        assert!(probe.is_online());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "probe must run at most once per round");
+    }
+
+    #[test]
+    fn auto_resume_network_thread_offline_backoff_3_retry_cap_and_reset() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+        core.terminal("t20c", &dir, &[("hp_agent", "hpt-demo-1"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        let pane_id = "t20c".to_string();
+        core.set_status_msg(&pane_id, "error", "There was a network issue connecting to the server, please try again.");
+        core.set_screen(&pane_id, T20C_NETWORK_ERROR_SCREEN);
+        core.set_turn(&pane_id, 10);
+
+        let t = thread::allocate(&project, |t| {
+            t.title = "Network work".into();
+            t.status = Status::Open;
+            t.pane_id = pane_id.clone();
+            t.cwd = dir.clone();
+            t.agent = "agy".into();
+            t.agent_name = "hpt-demo-1".into();
+            t.prompt_pending = false;
+        })
+        .unwrap();
+
+        let hc = Core::new("hc", "", &core);
+        let settings = Settings::default();
+        let mut state = State::default();
+        let env = crate::paths::Env::for_test(root.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.path().to_path_buf(), config_dir: root.path().join("cfg"), runner: &core, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+
+        // 1. Offline: does NOT increment retry count and does NOT send anything.
+        let (agents, panes) = hc.lists().unwrap();
+        let offline_calls = AtomicUsize::new(0);
+        let offline_fn = || {
+            offline_calls.fetch_add(1, Ordering::SeqCst);
+            false
+        };
+        let mut offline_probe = NetProbe::new(&offline_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[], &agents, &panes, &mut memory, &mut offline_probe, at("2026-12-03T10:00:00Z"));
+        assert!(out.notes.is_empty() && out.errors.is_empty(), "{out:?}");
+        assert_eq!(offline_calls.load(Ordering::SeqCst), 1);
+        assert!(!state.network_resume.contains_key("thread:t-0001"), "offline must not record retry");
+        assert!(!core.calls.borrow().iter().any(|c| c.contains(&format!("send {pane_id}"))));
+
+        // 2. Online at T=0s: starts 15s initial backoff; does not send yet.
+        let online_fn = || true;
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:01:00Z"));
+        assert!(out.notes.is_empty(), "{out:?}");
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 0);
+
+        // 3. Online at T+15s: sends attempt 1.
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:01:15Z"));
+        assert_eq!(out.notes.len(), 1, "{out:?}");
+        assert!(out.notes[0].contains("attempt 1/3"), "{out:?}");
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 1);
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains(NETWORK_RESUME_PROMPT)).count(), 1);
+
+        // Agent briefly works (in_flight=true) then errors again on seq 12 -> must NOT reset attempts.
+        core.set_status(&pane_id, "working");
+        core.set_turn(&pane_id, 11);
+        let (agents, panes) = hc.lists().unwrap();
+        let mut probe = NetProbe::new(&online_fn);
+        auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:01:20Z"));
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 1);
+
+        core.set_status_msg(&pane_id, "error", "There was a network issue connecting to the server, please try again.");
+        core.set_turn(&pane_id, 12);
+        let (agents, panes) = hc.lists().unwrap();
+        // T+45s (only 30s since attempt 1 < 60s): waits.
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:01:45Z"));
+        assert!(out.notes.is_empty());
+        // T+75s (60s since attempt 1): sends attempt 2.
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:02:15Z"));
+        assert!(out.notes.iter().any(|n| n.contains("attempt 2/3")), "{out:?}");
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 2);
+
+        // Fails again on seq 14 -> waits 180s -> sends attempt 3.
+        core.set_status_msg(&pane_id, "error", "There was a network issue connecting to the server, please try again.");
+        core.set_turn(&pane_id, 14);
+        let (agents, panes) = hc.lists().unwrap();
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:05:15Z"));
+        assert!(out.notes.iter().any(|n| n.contains("attempt 3/3")), "{out:?}");
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 3);
+
+        // Fails again on seq 16 -> cap reached: stops retrying and does not probe after recording seq.
+        core.set_status_msg(&pane_id, "error", "There was a network issue connecting to the server, please try again.");
+        core.set_turn(&pane_id, 16);
+        let (agents, panes) = hc.lists().unwrap();
+        let probe_after_cap = AtomicUsize::new(0);
+        let count_fn = || {
+            probe_after_cap.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        let mut probe = NetProbe::new(&count_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:20:00Z"));
+        assert!(out.notes.is_empty(), "must stop after 3 attempts: {out:?}");
+        assert_eq!(probe_after_cap.load(Ordering::SeqCst), 0, "must not probe once cap is reached");
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains(NETWORK_RESUME_PROMPT)).count(), 3);
+
+        // User starts a new turn (working while in_flight=false) -> resets counter.
+        core.set_status(&pane_id, "working");
+        core.set_turn(&pane_id, 17);
+        let (agents, panes) = hc.lists().unwrap();
+        let mut probe = NetProbe::new(&online_fn);
+        auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:21:00Z"));
+        assert!(!state.network_resume.contains_key("thread:t-0001"), "new turn must reset retry counter");
+
+        // Closed thread pruning removes thread entries while keeping coordinator entries.
+        state.network_resume.insert("thread:t-0001".into(), NetworkResume::default());
+        state.network_resume.insert("coord:c1".into(), NetworkResume::default());
+        state.prune_closed_threads(&BTreeSet::new());
+        assert!(!state.network_resume.contains_key("thread:t-0001"));
+        assert!(state.network_resume.contains_key("coord:c1"));
+    }
+
+    #[test]
+    fn auto_resume_network_skips_quota_draft_disabled_and_resumes_mid_turn_coordinator() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+
+        // Thread 1: 429 quota error -> strictly excluded, zero probe calls.
+        core.terminal("p-quota", &dir, &[("hp_agent", "hpt-demo-1"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        let p_quota = "p-quota".to_string();
+        core.set_status_msg(&p_quota, "error", "429 Too Many Requests: insufficient_quota");
+        core.set_screen(&p_quota, AGY_EMPTY_SCREEN);
+
+        // Thread 2: transient network error, but user is typing a draft -> skipped.
+        core.terminal("p-draft", &dir, &[("hp_agent", "hpt-demo-2"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        let p_draft = "p-draft".to_string();
+        core.set_status_msg(&p_draft, "error", "There was a network issue connecting to the server, please try again.");
+        core.set_screen(&p_draft, "────────────────────────────────────────────────────────────\n> half typed\n────────────────────────────────────────────────────────────\n");
+
+        // Coordinator: transient network error, NO pending inbox items -> auto-resumes!
+        core.terminal("p-coord", &dir, &[("hp_agent", "hpc-demo-1"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        let p_coord = "p-coord".to_string();
+        core.set_status_msg(&p_coord, "error", "There was a network issue connecting to the server, please try again.");
+        core.set_screen(&p_coord, T20C_NETWORK_ERROR_SCREEN);
+        core.set_turn(&p_coord, 5);
+
+        let t1 = thread::allocate(&project, |t| {
+            t.title = "Quota".into();
+            t.status = Status::Open;
+            t.pane_id = p_quota.clone();
+            t.cwd = dir.clone();
+            t.agent = "agy".into();
+            t.agent_name = "hpt-demo-1".into();
+            t.prompt_pending = false;
+        })
+        .unwrap();
+        let t2 = thread::allocate(&project, |t| {
+            t.title = "Draft".into();
+            t.status = Status::Open;
+            t.pane_id = p_draft.clone();
+            t.cwd = dir.clone();
+            t.agent = "agy".into();
+            t.agent_name = "hpt-demo-2".into();
+            t.prompt_pending = false;
+        })
+        .unwrap();
+
+        let coord = crate::coordinator::LivePane {
+            pane_id: p_coord.clone(),
+            agent: "agy".into(),
+            agent_status: "error".into(),
+            agent_status_msg: "There was a network issue connecting to the server, please try again.".into(),
+            state_change_seq: 5,
+            pair_since: "2026-12-03T10:00:00Z".into(),
+            ..Default::default()
+        };
+
+        let hc = Core::new("hc", "", &core);
+        let (agents, panes) = hc.lists().unwrap();
+        let env = crate::paths::Env::for_test(root.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.path().to_path_buf(), config_dir: root.path().join("cfg"), runner: &core, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+
+        // Disabled via setting: does nothing and never probes.
+        let mut disabled = Settings::default();
+        disabled.auto_resume_network = false;
+        let probe_calls = AtomicUsize::new(0);
+        let probe_fn = || {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        let mut state = State::default();
+        let mut probe = NetProbe::new(&probe_fn);
+        auto_resume_network(&project, &mut state, &disabled, &hc, &[t1.clone(), t2.clone()], &[coord.clone()], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:00Z"));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+
+        // Enabled: quota & draft skipped; coordinator starts 15s backoff then resumes.
+        let enabled = Settings::default();
+        let mut probe = NetProbe::new(&probe_fn);
+        auto_resume_network(&project, &mut state, &enabled, &hc, &[t1.clone(), t2.clone()], &[coord.clone()], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:00Z"));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1, "only coordinator triggered the probe");
+        assert!(!state.network_resume.contains_key("thread:t-0001"));
+        assert!(!state.network_resume.contains_key("thread:t-0002"));
+        let coord_key = format!("coord:{p_coord}");
+        assert!(state.network_resume.contains_key(&coord_key));
+
+        let mut probe = NetProbe::new(&probe_fn);
+        let out = auto_resume_network(&project, &mut state, &enabled, &hc, &[t1.clone(), t2.clone()], &[coord.clone()], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:15Z"));
+        assert!(out.notes.iter().any(|n| n.contains("coordinator") && n.contains("attempt 1/3")), "{out:?}");
+        assert!(core.calls.borrow().iter().any(|c| c.contains(&format!("send {p_coord}")) && c.contains(NETWORK_RESUME_PROMPT)));
+        assert!(!core.calls.borrow().iter().any(|c| c.contains(&format!("send {p_quota}"))));
+        assert!(!core.calls.borrow().iter().any(|c| c.contains(&format!("send {p_draft}"))));
+
+        // If coordinator has pending inbox items, auto_resume_network leaves it to `nudge`.
+        inbox::write(&project, "thread-state", "t-0001", "new report", "summary", "").unwrap();
+        state.network_resume.clear();
+        let mut probe = NetProbe::new(&probe_fn);
+        auto_resume_network(&project, &mut state, &enabled, &hc, &[], &[coord], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:05:00Z"));
+        assert!(!state.network_resume.contains_key(&coord_key));
+    }
+
+    #[test]
+    fn agy_survey_banner_is_dismissed_with_cooldown_during_nudge_and_auto_resume() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+
+        core.terminal("t1p0", &dir, &[("hp_agent", "hpc-demo-1"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        core.set_status("t1p0", "idle");
+        core.set_screen("t1p0", T1P0_SURVEY_SCREEN);
+
+        inbox::write(&project, "thread-state", "t-0001", "new report", "summary", "").unwrap();
+        let pane = crate::coordinator::LivePane {
+            pane_id: "t1p0".into(),
+            agent: "agy".into(),
+            agent_status: "idle".into(),
+            pair_since: "2026-12-03T10:00:00Z".into(),
+            ..Default::default()
+        };
+        let hc = Core::new("hc", "", &core);
+        let settings = Settings::default();
+        let mut state = State::default();
+        let mut notes = Vec::new();
+
+        // First tick with survey banner: holds with BOX_NOT_QUIET and sends key "0" once.
+        let outcome = nudge_with_notes(&project, &mut state, &settings, &hc, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-12-03T10:01:00Z"), &mut notes).unwrap();
+        assert_eq!(outcome, NudgeOutcome::Held(BOX_NOT_QUIET));
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("dismissed agy feedback survey on pane t1p0"), "{notes:?}");
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains("keys t1p0 -- 0")).count(), 1);
+
+        // 15s later (inside 60s cooldown): does NOT spam key "0" again.
+        notes.clear();
+        let outcome = nudge_with_notes(&project, &mut state, &settings, &hc, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-12-03T10:01:15Z"), &mut notes).unwrap();
+        assert_eq!(outcome, NudgeOutcome::Held(BOX_NOT_QUIET));
+        assert!(notes.is_empty());
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains("keys t1p0 -- 0")).count(), 1);
+
+        // Once the prompt box is restored, nudge delivers normally after NUDGE_QUIET_SECS.
+        core.set_screen("t1p0", AGY_EMPTY_SCREEN);
+        let outcome = nudge_with_notes(&project, &mut state, &settings, &hc, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-12-03T10:01:30Z"), &mut notes).unwrap();
+        assert_eq!(outcome, NudgeOutcome::Held(BOX_NOT_QUIET));
+        let outcome = nudge_with_notes(&project, &mut state, &settings, &hc, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-12-03T10:01:40Z"), &mut notes).unwrap();
+        assert_eq!(outcome, NudgeOutcome::Delivered);
+
+        // Auto-resume on an open `agy` thread blocked by the survey banner also sends "0".
+        core.terminal("t-surv", &dir, &[("hp_agent", "hpt-demo-2"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        let surv_pane = "t-surv".to_string();
+        core.set_status_msg(&surv_pane, "error", "There was a network issue connecting to the server, please try again.");
+        core.set_screen(&surv_pane, T1P0_SURVEY_SCREEN);
+        let t = thread::allocate(&project, |t| {
+            t.title = "Survey thread".into();
+            t.status = Status::Open;
+            t.pane_id = surv_pane.clone();
+            t.cwd = dir.clone();
+            t.agent = "agy".into();
+            t.agent_name = "hpt-demo-2".into();
+            t.prompt_pending = false;
+        })
+        .unwrap();
+        let (agents, panes) = hc.lists().unwrap();
+        let env = crate::paths::Env::for_test(root.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.path().to_path_buf(), config_dir: root.path().join("cfg"), runner: &core, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+        let online_fn = || true;
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:02:00Z"));
+        assert!(out.notes.iter().any(|n| n.contains(&format!("dismissed agy feedback survey on pane {surv_pane}"))), "{out:?}");
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains(&format!("keys {surv_pane} -- 0"))).count(), 1);
     }
 }
 

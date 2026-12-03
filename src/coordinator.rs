@@ -2281,8 +2281,8 @@ fn digest_for_with_options_at(ctx: &Ctx, project: &Project, prefix: &str, option
             let _ = writeln!(out, "Name: {}", project.display_name());
             let _ = writeln!(
                 out,
-                "Settings: coordinator_profile={} thread_profile={} auto_resolve_days={} auto_resolve_nopr={} nudge={} coordinator_turn_limit={}",
-                settings.coordinator_profile, settings.thread_profile, settings.auto_resolve_days, settings.auto_resolve_nopr, settings.nudge, settings.coordinator_turn_limit
+                "Settings: coordinator_profile={} thread_profile={} auto_resolve_days={} auto_resolve_nopr={} nudge={} auto_resume_network={} coordinator_turn_limit={}",
+                settings.coordinator_profile, settings.thread_profile, settings.auto_resolve_days, settings.auto_resolve_nopr, settings.nudge, settings.auto_resume_network, settings.coordinator_turn_limit
             );
             // The baseline the coordinator is told about, so it does not write
             // `--base` from memory (or forget it) when starting a thread.
