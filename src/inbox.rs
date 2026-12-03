@@ -38,6 +38,10 @@ pub struct Item {
     /// Original inbox item id this handoff replies to; empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub in_reply_to: String,
+    /// Referenced thread id for `handoff` items (`hp lane send --about-thread`);
+    /// empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thread: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,13 +95,14 @@ pub fn write(project: &Project, kind: &str, subject: &str, event: &str, summary:
 /// default lane, which is what every project-level event (`session`, `space`,
 /// `outage`, `routine`, `rename`, `config-error`) writes.
 pub fn write_in(project: &Project, lane: &str, kind: &str, subject: &str, event: &str, summary: &str, body: &str) -> Result<String> {
-    write_item(project, lane, kind, subject, event, summary, body, "", "", "")
+    write_item(project, lane, kind, subject, event, summary, body, "", "", "", "")
 }
 
 /// Writes an asynchronous `handoff` inbox item to a target lane (empty means
 /// the default lane), carrying sender `from_project` / `from_lane` metadata.
 /// Offline-safe: persisted directly to disk and nudged by the ticker once the
 /// target coordinator is idle.
+#[cfg(test)]
 pub fn write_handoff(
     project: &Project,
     lane: &str,
@@ -111,6 +116,7 @@ pub fn write_handoff(
 
 /// Writes an asynchronous `handoff` inbox item with an optional `in_reply_to`
 /// original item id.
+#[cfg(test)]
 pub fn write_handoff_with_reply(
     project: &Project,
     lane: &str,
@@ -118,6 +124,25 @@ pub fn write_handoff_with_reply(
     from_project: &str,
     from_lane: &str,
     in_reply_to: &str,
+    body: &str,
+) -> Result<String> {
+    let lock = project.lock()?;
+    write_handoff_locked(project, &lock, lane, subject, from_project, from_lane, in_reply_to, "", body)
+}
+
+/// Writes an asynchronous `handoff` inbox item while the caller already holds
+/// `project.lock()`, so lane validation and inbox write happen atomically
+/// against a concurrent `lane close`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_handoff_locked(
+    project: &Project,
+    lock: &project::ProjectLock,
+    lane: &str,
+    subject: &str,
+    from_project: &str,
+    from_lane: &str,
+    in_reply_to: &str,
+    thread: &str,
     body: &str,
 ) -> Result<String> {
     let first_line = body
@@ -132,15 +157,23 @@ pub fn write_handoff_with_reply(
     } else {
         first_line.to_string()
     };
+    let thread = thread.trim();
     let origin = match (from_project.trim(), from_lane.trim()) {
         ("", "") => String::new(),
-        (proj, "") => format!("from {proj}: "),
-        ("", flane) => format!("from {flane}: "),
-        (proj, flane) => format!("from {proj}/{flane}: "),
+        (proj, "") => format!("from {proj}"),
+        ("", flane) => format!("from {flane}"),
+        (proj, flane) => format!("from {proj}/{flane}"),
     };
-    let summary = format!("{origin}{preview}");
-    write_item(
+    let prefix = match (origin.is_empty(), thread.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("{origin}: "),
+        (true, false) => format!("(about {thread}): "),
+        (false, false) => format!("{origin} (about {thread}): "),
+    };
+    let summary = format!("{prefix}{preview}");
+    write_item_locked(
         project,
+        lock,
         lane,
         "handoff",
         subject,
@@ -150,6 +183,7 @@ pub fn write_handoff_with_reply(
         from_project.trim(),
         from_lane.trim(),
         in_reply_to.trim(),
+        thread,
     )
 }
 
@@ -165,8 +199,40 @@ fn write_item(
     from_project: &str,
     from_lane: &str,
     in_reply_to: &str,
+    thread: &str,
 ) -> Result<String> {
-    let _lock = project.lock()?;
+    let lock = project.lock()?;
+    write_item_locked(
+        project,
+        &lock,
+        lane,
+        kind,
+        subject,
+        event,
+        summary,
+        body,
+        from_project,
+        from_lane,
+        in_reply_to,
+        thread,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_item_locked(
+    project: &Project,
+    _lock: &project::ProjectLock,
+    lane: &str,
+    kind: &str,
+    subject: &str,
+    event: &str,
+    summary: &str,
+    body: &str,
+    from_project: &str,
+    from_lane: &str,
+    in_reply_to: &str,
+    thread: &str,
+) -> Result<String> {
     let counter_path = project.state_dir().join("inbox-counter.json");
     let n: u64 = project::read_json::<u64>(&counter_path).unwrap_or(0) + 1;
     project::write_json(&counter_path, &n)?;
@@ -185,6 +251,7 @@ fn write_item(
         from_project: from_project.to_string(),
         from_lane: from_lane.to_string(),
         in_reply_to: in_reply_to.to_string(),
+        thread: thread.to_string(),
     };
     let mut text = format!("+++\n{}+++\n", toml::to_string(&item)?);
     if !body.is_empty() {
@@ -450,6 +517,9 @@ pub fn show_text(item: &Item, status: ItemStatus) -> String {
     if !item.in_reply_to.is_empty() {
         let _ = writeln!(out, "in_reply_to: {}", item.in_reply_to);
     }
+    if !item.thread.is_empty() {
+        let _ = writeln!(out, "thread: {}", item.thread);
+    }
     if !item.summary.is_empty() {
         let _ = writeln!(out, "summary: {}", item.summary);
     }
@@ -472,6 +542,7 @@ pub fn show_json(item: &Item, status: ItemStatus) -> serde_json::Value {
         "from_project": item.from_project,
         "from_lane": item.from_lane,
         "in_reply_to": item.in_reply_to,
+        "thread": item.thread,
         "summary": item.summary,
         "body": item.body,
     })

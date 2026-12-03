@@ -210,7 +210,12 @@ enum Command {
     },
     /// List what a project left behind (orphan worktrees, merged branches, tabs, old folders) and remove it
     Sweep {
-        slug: String,
+        /// The project to sweep (omit with --all)
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        slug: Option<String>,
+        /// Sweep every project under --root
+        #[arg(long, conflicts_with = "slug")]
+        all: bool,
         /// Only list
         #[arg(long)]
         dry_run: bool,
@@ -455,6 +460,9 @@ enum LaneCommand {
         /// Inline message body text
         #[arg(long, value_name = "TEXT", conflicts_with = "text_file", required_unless_present = "text_file")]
         text: Option<String>,
+        /// Thread id this handoff concerns (attached as `thread` metadata on the inbox item)
+        #[arg(long, value_name = "THREAD_ID")]
+        about_thread: Option<String>,
     },
 }
 
@@ -568,6 +576,12 @@ enum ThreadCommand {
         slug: String,
         #[arg(long)]
         json: bool,
+        /// Show only threads belonging to this lane (by id, name or label)
+        #[arg(long, value_name = "LANE", conflicts_with = "all_lanes")]
+        lane: Option<String>,
+        /// Show threads across all lanes (default)
+        #[arg(long, conflicts_with = "lane")]
+        all_lanes: bool,
     },
     /// Show one thread's record, group, note and Next list
     Show {
@@ -1145,13 +1159,13 @@ pub fn run() -> Result<()> {
                 let project = lanes::project_for_command(&ctx, &lane, project.as_deref())?;
                 lanes::lane_open(&ctx, &project, &lane)
             }
-            LaneCommand::Send { project, lane, subject, text_file, text } => {
+            LaneCommand::Send { project, lane, subject, text_file, text, about_thread } => {
                 let body = match (text_file.as_deref(), text) {
                     (Some(file), _) => read_text(file)?,
                     (None, Some(inline)) => inline,
                     (None, None) => bail!("pass --text-file <file> or --text <text>"),
                 };
-                let sent = coordinator::send_handoff(&ctx, &project, lane.as_deref(), &subject, &body)?;
+                let sent = coordinator::send_handoff(&ctx, &project, lane.as_deref(), &subject, &body, about_thread.as_deref())?;
                 if sent.lane.is_empty() {
                     println!("queued handoff {} in `{project}` (default lane)", sent.id);
                 } else {
@@ -1223,7 +1237,7 @@ pub fn run() -> Result<()> {
                 println!("{}", serde_json::json!({ "id": thread.id, "kind": thread.kind, "pane_id": thread.pane_id, "prompt_pending": thread.prompt_pending }));
                 Ok(())
             }
-            ThreadCommand::List { slug, json } => threads::print_list(&ctx, &slug, json),
+            ThreadCommand::List { slug, json, lane, all_lanes } => threads::print_list(&ctx, &slug, json, lane.as_deref(), all_lanes),
             ThreadCommand::Show { slug, id, json } => threads::print_show(&ctx, &slug, &id, json),
             ThreadCommand::Audit { slug, json } => crate::audit::run(&ctx, slug.as_deref(), json),
             ThreadCommand::Ack { slug, id } => threads::ack(&ctx, &slug, &id),
@@ -1231,7 +1245,13 @@ pub fn run() -> Result<()> {
                 threads::resolve(&ctx, &slug, &id, &ResolveArgs { reopen, keep_worktree, skip_copy, discard_uncopied })
             }
         },
-        Command::Sweep { slug, dry_run, yes } => crate::sweep::run(&ctx, &slug, dry_run, yes),
+        Command::Sweep { slug, all, dry_run, yes } => {
+            if all {
+                crate::sweep::run_all(&ctx, dry_run, yes)
+            } else {
+                crate::sweep::run(&ctx, slug.as_deref().unwrap_or(""), dry_run, yes)
+            }
+        }
         Command::Set { slug, key, value } => crate::settings::set(&ctx, &slug, &key, &value),
         Command::OpenFile { path } => crate::settings::open_file(&ctx, &path),
         Command::OpenUrl { url } => {
@@ -1418,13 +1438,19 @@ mod tests {
         assert!(matches!(
             send.command,
             Command::Lane {
-                command: LaneCommand::Send { ref project, ref lane, ref subject, ref text_file, ref text }
-            } if project == "demo" && lane.as_deref() == Some("books") && subject == "api" && text_file.as_deref() == Some("-") && text.is_none()
+                command: LaneCommand::Send { ref project, ref lane, ref subject, ref text_file, ref text, ref about_thread }
+            } if project == "demo" && lane.as_deref() == Some("books") && subject == "api" && text_file.as_deref() == Some("-") && text.is_none() && about_thread.is_none()
         ));
         assert!(Cli::try_parse_from([
-            "hp", "lane", "send", "demo", "--subject", "api", "--text", "hello",
+            "hp", "lane", "send", "demo", "--subject", "api", "--text", "hello", "--about-thread", "t-0012",
         ])
         .is_ok());
+        assert!(Cli::try_parse_from(["hp", "thread", "list", "demo", "--lane", "c-2"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "thread", "list", "demo", "--all-lanes"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "thread", "list", "demo", "--lane", "c-2", "--all-lanes"]).is_err());
+        assert!(Cli::try_parse_from(["hp", "sweep", "--all", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "sweep", "demo", "--all"]).is_err());
+        assert!(Cli::try_parse_from(["hp", "sweep"]).is_err());
         assert!(Cli::try_parse_from([
             "hp", "lane", "send", "demo", "--subject", "api", "--text", "hello", "--text-file", "-",
         ])

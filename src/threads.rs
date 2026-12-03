@@ -1087,7 +1087,14 @@ pub fn resolve(ctx: &Ctx, slug: &str, id: &str, args: &ResolveArgs) -> Result<()
             .unwrap_or(&resolved.pr_head_oid)
             .to_string(),
     });
-    let notes = cleaned.notes;
+    let mut notes = cleaned.notes;
+    // Clean resolve (not Failed, no stray agent): best-effort auto-tick any
+    // unchecked TASKS.md item linked to this thread (`· <id>`).
+    if record.status == Status::Open && cleaned.stray.is_none() {
+        for title in crate::tasks::done_by_thread(&project, id).unwrap_or_default() {
+            notes.push(format!("ticked TASKS.md: \"{title}\""));
+        }
+    }
     // A resolved thread's earlier events are done with: archiving them keeps
     // the inbox about what still needs someone (little-world, 2026-11-13:
     // 26 of 27 unhandled items pointed at resolved threads).
@@ -1671,9 +1678,35 @@ pub fn row_json(project: &Project, row: &Row) -> serde_json::Value {
     value
 }
 
-pub fn print_list(ctx: &Ctx, slug: &str, json: bool) -> Result<()> {
+pub fn list_rows(ctx: &Ctx, project: &Project, lane: Option<&str>, all_lanes: bool) -> Result<Vec<Row>> {
+    let mut rows = rows(ctx, project);
+    if all_lanes {
+        return Ok(rows);
+    }
+    if let Some(handle) = lane {
+        if let Some(registry) = crate::lanes::Registry::load(project) {
+            let found = registry
+                .find(handle)
+                .with_context(|| format!("no lane `{handle}` in `{}`; `hp lane list {}` shows its lanes", project.slug, project.slug))?;
+            let default_lane = registry
+                .default_lane()
+                .map(|l| l.id.clone())
+                .unwrap_or_else(|| crate::lanes::FALLBACK_ID.to_string());
+            let scope = crate::lanes::Scope {
+                lane: found.id.clone(),
+                default_lane,
+            };
+            rows.retain(|r| scope.admits(&r.thread.lane));
+        } else if handle != crate::lanes::FALLBACK_ID && handle != crate::lanes::DEFAULT_NAME {
+            bail!("no lane `{handle}` in `{}`; `{}` has no lanes yet", project.slug, project.slug);
+        }
+    }
+    Ok(rows)
+}
+
+pub fn print_list(ctx: &Ctx, slug: &str, json: bool, lane: Option<&str>, all_lanes: bool) -> Result<()> {
     let project = Project::load(&ctx.root, slug)?;
-    let rows = rows(ctx, &project);
+    let rows = list_rows(ctx, &project, lane, all_lanes)?;
     if json {
         let values: Vec<serde_json::Value> = rows.iter().map(|r| row_json(&project, r)).collect();
         println!("{}", serde_json::to_string_pretty(&values)?);
