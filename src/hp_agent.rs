@@ -32,6 +32,7 @@ mod agent_state;
 #[allow(dead_code)]
 #[path = "harness.rs"]
 mod harness;
+#[allow(dead_code)]
 #[path = "prompt_box.rs"]
 mod prompt_box;
 #[path = "sigpipe.rs"]

@@ -340,14 +340,36 @@ pub fn ready_for_nudge(status: &str) -> bool {
 
 pub fn nudge_target<'a>(project: &Project, panes: &'a [LivePane], now: jiff::Timestamp) -> BTreeMap<String, &'a LivePane> {
     let idle = |p: &&LivePane| ready_for_nudge(&p.agent_status) && crate::thread::seconds_since(&p.pair_since, now) >= NUDGE_IDLE_SECS;
+    select_nudge_panes(project, panes, idle)
+}
+
+/// Fallback nudge candidates for `agy` coordinators reporting `working`: `agy`
+/// keeps emitting OSC 7501 `working` while a built-in background timer runs,
+/// even after the turn has ended. Callers only inspect the screen of these
+/// candidates when inbox items are actually waiting, so idle ticks cost zero
+/// screen reads.
+pub fn nudge_agy_timer_candidates<'a>(project: &Project, panes: &'a [LivePane], now: jiff::Timestamp) -> BTreeMap<String, &'a LivePane> {
+    let working_agy = |p: &&LivePane| {
+        p.agent_status == "working"
+            && crate::harness::canonical_kind(&p.agent) == "agy"
+            && crate::thread::seconds_since(&p.pair_since, now) >= NUDGE_IDLE_SECS
+    };
+    select_nudge_panes(project, panes, working_agy)
+}
+
+fn select_nudge_panes<'a>(
+    project: &Project,
+    panes: &'a [LivePane],
+    pred: impl Fn(&&LivePane) -> bool,
+) -> BTreeMap<String, &'a LivePane> {
     let mut out: BTreeMap<String, &'a LivePane> = BTreeMap::new();
     if !crate::lanes::split_in_use(project) {
-        if let Some(pane) = panes.iter().filter(idle).max_by_key(|p| p.state_change_seq) {
+        if let Some(pane) = panes.iter().filter(&pred).max_by_key(|p| p.state_change_seq) {
             out.insert(crate::lanes::default_lane_id(project), pane);
         }
         return out;
     }
-    for pane in panes.iter().filter(idle).filter(|p| !p.lane.is_empty()) {
+    for pane in panes.iter().filter(&pred).filter(|p| !p.lane.is_empty()) {
         match out.get(pane.lane.as_str()) {
             Some(best) if best.state_change_seq > pane.state_change_seq => {}
             _ => {

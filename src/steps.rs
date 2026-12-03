@@ -619,6 +619,13 @@ pub fn interrupt_long_turns(project: &Project, state: &mut State, settings: &Set
                 continue;
             }
         };
+        // An idle `agy` coordinator with a running background timer keeps
+        // reporting OSC 7501 `working` on an unchanged prompt screen; do not
+        // interrupt it or let its idle screen count as stuck.
+        if crate::harness::canonical_kind(&pane.agent) == "agy" && crate::prompt_box::is_agy_idle_with_background_timer(&screen) {
+            state.screens.remove(&pane.pane_id);
+            continue;
+        }
         let (unchanged_secs, repeated) = {
             let watch = watch_screen(state, pane, &screen, now);
             (crate::thread::seconds_since(&watch.since, now), repeated_command(watch, now))
@@ -1661,8 +1668,8 @@ pub fn nudge(project: &Project, state: &mut State, settings: &Settings, herdr: &
         forget_box(state, lane);
         return Ok(NudgeOutcome::Held(NO_COORDINATOR)); // not idle long enough: try again on a later tick
     };
-    if !box_quiet(state, herdr, lane, pane, now)? {
-        return Ok(NudgeOutcome::Held(BOX_NOT_QUIET));
+    if let Some(reason) = nudge_screen_hold(state, herdr, lane, pane, now)? {
+        return Ok(NudgeOutcome::Held(reason));
     }
     // `agent_blocked` and other errors are returned, logged by the caller,
     // and the nudge is retried on a later tick.
@@ -1704,8 +1711,8 @@ fn aged_renudge(state: &mut State, settings: &Settings, herdr: &Core, lane: &str
         forget_box(state, lane);
         return Ok(NudgeOutcome::Held(NO_COORDINATOR));
     };
-    if !box_quiet(state, herdr, lane, pane, now)? {
-        return Ok(NudgeOutcome::Held(BOX_NOT_QUIET));
+    if let Some(reason) = nudge_screen_hold(state, herdr, lane, pane, now)? {
+        return Ok(NudgeOutcome::Held(reason));
     }
     herdr.agent_prompt(&pane.pane_id, &nudge_text(&quiet))?;
     let key = state.key(lane).to_string();
@@ -1830,24 +1837,52 @@ fn forget_box(state: &mut State, lane: &str) {
     state.box_empty_since.remove(&key);
 }
 
+/// Checks the coordinator's screen before sending a nudge. Returns `Ok(None)`
+/// when the pane is ready to receive the nudge, or `Ok(Some(reason))` when the
+/// nudge must hold.
+///
+/// For an `agy` pane reporting `working`, this first verifies that the screen
+/// actually shows an idle prompt with a running background timer; otherwise it
+/// holds with [`NO_COORDINATOR`] rather than [`BOX_NOT_QUIET`]. In all cases
+/// the screen is read at most once per tick and only when inbox items are
+/// waiting.
+fn nudge_screen_hold(
+    state: &mut State,
+    herdr: &Core,
+    lane: &str,
+    pane: &crate::coordinator::LivePane,
+    now: jiff::Timestamp,
+) -> Result<Option<&'static str>> {
+    let screen = herdr.agent_screen(&pane.pane_id).map_err(|error| anyhow::anyhow!("{error}"))?;
+    if pane.agent_status == "working"
+        && (crate::harness::canonical_kind(&pane.agent) != "agy" || !crate::prompt_box::is_agy_idle_with_background_timer(&screen))
+    {
+        forget_box(state, lane);
+        return Ok(Some(NO_COORDINATOR));
+    }
+    if !box_quiet_on_screen(state, lane, pane, &screen, now) {
+        return Ok(Some(BOX_NOT_QUIET));
+    }
+    Ok(None)
+}
+
 /// True once the pane's input box has been seen empty on this tick and on an
 /// earlier one at least `NUDGE_QUIET_SECS` before, with nothing typed seen in
 /// between. A box that holds text, or that the screen does not show, starts
 /// the wait over.
-fn box_quiet(state: &mut State, herdr: &Core, lane: &str, pane: &crate::coordinator::LivePane, now: jiff::Timestamp) -> Result<bool> {
-    let screen = herdr.agent_screen(&pane.pane_id).map_err(|error| anyhow::anyhow!("{error}"))?;
-    if crate::prompt_box::check(&pane.agent, &screen) != crate::prompt_box::Draft::Empty {
+fn box_quiet_on_screen(state: &mut State, lane: &str, pane: &crate::coordinator::LivePane, screen: &str, now: jiff::Timestamp) -> bool {
+    if crate::prompt_box::check(&pane.agent, screen) != crate::prompt_box::Draft::Empty {
         forget_box(state, lane);
-        return Ok(false);
+        return false;
     }
     let key = state.key(lane).to_string();
     let empty_since = state.box_empty_since.get(&key).cloned().unwrap_or_default();
     if state.box_pane.get(&key).map(String::as_str) != Some(pane.pane_id.as_str()) || empty_since.is_empty() {
         state.box_pane.insert(key.clone(), pane.pane_id.clone());
         state.box_empty_since.insert(key, now.to_string());
-        return Ok(false);
+        return false;
     }
-    Ok(thread::seconds_since(&empty_since, now) >= NUDGE_QUIET_SECS)
+    thread::seconds_since(&empty_since, now) >= NUDGE_QUIET_SECS
 }
 
 /// §7: one `lane` item per open lane that has live threads and **no live
@@ -4276,6 +4311,88 @@ mod tests {
         );
         assert_eq!(runner.count("send w1:p1"), 1);
         assert_eq!(state.nudged.len(), 1, "the announcement is spent: {:?}", state.nudged);
+    }
+
+    #[test]
+    fn working_agy_coordinator_with_background_timer_is_nudged_and_not_interrupted() {
+        let t1r1_idle_timer = "\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+  ● [10:37:37] 1h 30m timer running
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks
+";
+        let t1r1_active_timer = "\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+  ● [10:37:37] 1h 30m timer running
+────────────────────────────────────────────────────────────
+? for shortcuts · Esc to cancel    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks
+";
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "rexa", vec![]).unwrap();
+        let pane_id = "t1r1";
+        let agy_working = crate::coordinator::LivePane {
+            pane_id: pane_id.into(),
+            agent: "agy".into(),
+            agent_status: "working".into(),
+            pair_since: "2026-10-08T14:00:00Z".into(),
+            state_change_seq: 7,
+            ..Default::default()
+        };
+
+        // 1. No pending inbox items => zero screen reads even when a working agy candidate is passed.
+        let runner = FakeRunner::new();
+        let herdr = Core::new("herdr", "sock", &runner);
+        let mut state = State::default();
+        assert_eq!(
+            nudge(&project, &mut state, &Settings::default(), &herdr, crate::lanes::FALLBACK_ID, Some(&agy_working), at("2026-10-08T14:10:00Z")).unwrap(),
+            NudgeOutcome::Quiet
+        );
+        assert_eq!(runner.count("read t1r1"), 0, "no screen read when inbox is empty");
+
+        // 2. Pending inbox item + actively working agy (Esc to cancel) => Held(NO_COORDINATOR).
+        unseen_item(&project, "20261008T140000Z-thread-state-t-0001-1", "2026-10-08T14:00:00Z");
+        let active_runner = FakeRunner::new();
+        active_runner.on("read t1r1", ok(&serde_json::json!({ "text": t1r1_active_timer }).to_string()));
+        let active_hc = Core::new("herdr", "sock", &active_runner);
+        let mut active_state = State::default();
+        assert_eq!(
+            nudge(&project, &mut active_state, &Settings::default(), &active_hc, crate::lanes::FALLBACK_ID, Some(&agy_working), at("2026-10-08T14:10:00Z")).unwrap(),
+            NudgeOutcome::Held(NO_COORDINATOR)
+        );
+        assert_eq!(active_runner.count("send t1r1"), 0);
+
+        // 3. Pending inbox item + idle agy with background timer => quiet wait then Delivered.
+        let idle_runner = FakeRunner::new();
+        idle_runner.on("read t1r1", ok(&serde_json::json!({ "text": t1r1_idle_timer }).to_string()));
+        idle_runner.on("send t1r1", ok("{}"));
+        let idle_hc = Core::new("herdr", "sock", &idle_runner);
+        let mut idle_state = State::default();
+        assert_eq!(
+            nudge(&project, &mut idle_state, &Settings::default(), &idle_hc, crate::lanes::FALLBACK_ID, Some(&agy_working), at("2026-10-08T14:10:00Z")).unwrap(),
+            NudgeOutcome::Held(BOX_NOT_QUIET)
+        );
+        assert_eq!(
+            nudge(&project, &mut idle_state, &Settings::default(), &idle_hc, crate::lanes::FALLBACK_ID, Some(&agy_working), at("2026-10-08T14:10:10Z")).unwrap(),
+            NudgeOutcome::Delivered
+        );
+        assert_eq!(idle_runner.count("send t1r1"), 1);
+
+        // 4. interrupt_long_turns skips hc interrupt for idle-with-timer agy even after 15m unchanged.
+        let core = crate::fake_hc::FakeCore::new();
+        core.terminal(pane_id, &project.canonical_dir().to_string_lossy(), &[("hp_agent", "hpc-rexa"), ("hp_kind", "agy")]);
+        core.set_status(pane_id, "working");
+        core.set_turn(pane_id, 7);
+        core.set_screen(pane_id, t1r1_idle_timer);
+        let hc = crate::core::Core::new("hc", "", &core);
+        let mut turn_state = turn_started_at(pane_id, "2026-10-08T14:00:00Z");
+        let stops1 = interrupt_long_turns(&project, &mut turn_state, &Settings::default(), &hc, std::slice::from_ref(&agy_working), at("2026-10-08T14:00:15Z"));
+        let stops2 = interrupt_long_turns(&project, &mut turn_state, &Settings::default(), &hc, std::slice::from_ref(&agy_working), at("2026-10-08T14:15:00Z"));
+        assert!(stops1.stopped.is_empty() && stops2.stopped.is_empty(), "idle agy timer must not be interrupted");
+        assert!(!core.calls.borrow().iter().any(|c| c.contains(" interrupt ")), "no interrupt sent: {:?}", core.calls.borrow());
     }
 
     /// A box holding someone's draft stops the nudge however long the

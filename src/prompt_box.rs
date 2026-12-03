@@ -159,14 +159,27 @@ fn is_labelled_rule(line: &[char]) -> bool {
     dashes >= 10 && t.starts_with("──") && t.split('─').filter(|s| !s.trim().is_empty()).count() <= 1
 }
 
+/// Returns `(at, end)` for an `agy` input box: `lines[at - 1]` is the top
+/// horizontal rule, `lines[at]` starts with `>`, and `lines[end]` is the
+/// closing horizontal rule.
+fn agy_box_bounds(lines: &[Line]) -> Option<(usize, usize)> {
+    let at = lines
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(i, l)| trimmed_starts(l, ">") && *i > 0 && is_rule(&lines[*i - 1]))
+        .map(|(i, _)| i)?;
+    let end = (at + 1..lines.len()).find(|&i| is_rule(&lines[i]))?;
+    Some((at, end))
+}
+
 /// The input box's lines, or `None` when it is not on the screen.
 fn input_box(kind: &str, lines: &[Line]) -> Option<Vec<Line>> {
     let last = |pred: &dyn Fn(usize, &[char]) -> bool| lines.iter().enumerate().rev().find(|(i, l)| pred(*i, l)).map(|(i, _)| i);
     match crate::harness::canonical_kind(kind) {
         // `>` right under a horizontal rule, continued until the closing rule.
         "agy" => {
-            let at = last(&|i, l| trimmed_starts(l, ">") && i > 0 && is_rule(&lines[i - 1]))?;
-            let end = (at + 1..lines.len()).find(|&i| is_rule(&lines[i]))?;
+            let (at, end) = agy_box_bounds(lines)?;
             let first = after(&lines[at], '>')?;
             if end == at + 1 && is_agy_placeholder(&first, &lines[at - 1], lines.get(end + 1)) {
                 return Some(Vec::new());
@@ -275,6 +288,77 @@ pub fn knows(kind: &str) -> bool {
 /// The screen's plain text, styling dropped.
 pub fn plain(screen: &str) -> String {
     strip(screen).iter().map(|line| text(line)).collect::<Vec<_>>().join("\n")
+}
+
+/// True when `screen` shows an `agy` pane that has finished its turn and is
+/// sitting idle at its bordered `>` prompt box while a built-in background
+/// timer (`schedule` tool) is still running.
+///
+/// `agy` keeps emitting OSC 7501 `state=working` for the lifetime of a
+/// background timer even after the turn ends. This conservative check lets `hp`
+/// distinguish that idle-with-timer state from a real active turn:
+///
+/// 1. The bordered `agy` input box (`─` / `>` / `─`) is present on screen
+///    (`Empty` or `Typed`, never `Unknown`), AND
+/// 2. The bottom region below the box shows both the idle `? for shortcuts`
+///    footer and an unambiguous background timer line (e.g. `timer running`),
+///    AND
+/// 3. No active turn, streaming, or tool-execution indicator (`Esc to cancel`,
+///    braille spinner, or `Thinking` / `Working...` status line) is visible in
+///    the bottom region or immediately above the input box.
+pub fn is_agy_idle_with_background_timer(screen: &str) -> bool {
+    let lines = strip(screen);
+    let Some((at, end)) = agy_box_bounds(&lines) else {
+        return false;
+    };
+    let bottom = &lines[end + 1..];
+    if !bottom.iter().any(|l| trimmed_starts(l, "? for shortcuts")) {
+        return false;
+    }
+    if !bottom.iter().any(|l| is_agy_background_timer_line(l)) {
+        return false;
+    }
+    if bottom.iter().any(|l| is_agy_active_turn_line(l)) {
+        return false;
+    }
+    let top = at - 1;
+    let above_active = lines[..top]
+        .iter()
+        .rev()
+        .filter(|l| !text(l).trim().is_empty())
+        .take(6)
+        .any(|l| is_agy_active_turn_line(l));
+    !above_active
+}
+
+fn is_agy_background_timer_line(line: &[char]) -> bool {
+    let raw = text(line);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("? for shortcuts") {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("timer running") || (trimmed.starts_with('●') && lower.contains("cron"))
+}
+
+fn is_agy_active_turn_line(line: &[char]) -> bool {
+    const BRAILLE_SPINNERS: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    if line.iter().any(|c| BRAILLE_SPINNERS.contains(c)) {
+        return true;
+    }
+    let raw = text(line);
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("esc to cancel") {
+        return true;
+    }
+    let status = raw.trim_start_matches(|c: char| c.is_whitespace() || (!c.is_alphanumeric() && c != '/'));
+    let status_lower = status.to_ascii_lowercase();
+    status_lower == "thinking"
+        || status_lower.starts_with("thinking...")
+        || status_lower.starts_with("thinking…")
+        || status_lower.starts_with("thinking (")
+        || status_lower.starts_with("working...")
+        || status_lower.starts_with("working…")
 }
 
 #[cfg(test)]
@@ -589,5 +673,83 @@ mod tests {
         // One typed character is text.
         let rule = "─".repeat(40);
         assert_eq!(check("pi", &format!("{rule}\n\u{1b}[7mx\u{1b}[0m   \n{rule}\n")), Draft::Typed);
+    }
+
+    #[test]
+    fn agy_background_timer_detector_matches_idle_t1r1_capture_and_rejects_active_turns() {
+        // Exact captured bottom of `hc read t1r1` while `agy` reported `working`
+        // due to a built-in `schedule` background timer.
+        let t1r1_idle_timer = "\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+  ● [10:37:37] 1h 30m timer running
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks
+";
+        assert_eq!(check("agy", t1r1_idle_timer), Draft::Empty);
+        assert!(is_agy_idle_with_background_timer(t1r1_idle_timer));
+
+        // Idle with a timer and a draft in the prompt box is still idle (not on a long turn);
+        // nudge's `box_quiet` separately guards against typing over the draft.
+        let t1r1_draft_timer = "\
+────────────────────────────────────────────────────────────
+> half typed message
+────────────────────────────────────────────────────────────
+  ● [10:37:37] 1h 30m timer running
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks
+";
+        assert_eq!(check("agy", t1r1_draft_timer), Draft::Typed);
+        assert!(is_agy_idle_with_background_timer(t1r1_draft_timer));
+
+        // Normal completed transcript above the box (even mentioning "thinking") stays true.
+        let t1r1_with_transcript = format!("Done. I finished thinking about the timer.\n\n{t1r1_idle_timer}");
+        assert!(is_agy_idle_with_background_timer(&t1r1_with_transcript));
+
+        // Actively working with a timer (`Esc to cancel` in footer or above box) => false.
+        let working_esc_footer = "\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+  ● [10:37:37] 1h 30m timer running
+────────────────────────────────────────────────────────────
+? for shortcuts · Esc to cancel    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks
+";
+        assert!(!is_agy_idle_with_background_timer(working_esc_footer));
+
+        let working_esc_above = format!("Running tool (Esc to cancel)\n{t1r1_idle_timer}");
+        assert!(!is_agy_idle_with_background_timer(&working_esc_above));
+
+        // Active Thinking / spinner above the input box => false.
+        let working_thinking = format!("Thinking...\n{t1r1_idle_timer}");
+        assert!(!is_agy_idle_with_background_timer(&working_thinking));
+
+        let working_spinner = format!("⠋ Reading src/steps.rs\n{t1r1_idle_timer}");
+        assert!(!is_agy_idle_with_background_timer(&working_spinner));
+
+        // Normal idle screen with no background timer => false.
+        assert!(!is_agy_idle_with_background_timer(&fixture("real-agy-idle.txt")));
+
+        // Normal working screen with no timer and no prompt box => false.
+        assert!(!is_agy_idle_with_background_timer("⠋ Running cargo test\nEsc to cancel\n"));
+
+        // Transcript text mentioning "timer running" above a normal idle box => false.
+        let transcript_only = format!(
+            "The user saw `1h 30m timer running` earlier.\n{}",
+            fixture("real-agy-idle.txt")
+        );
+        assert!(!is_agy_idle_with_background_timer(&transcript_only));
+
+        // Missing `? for shortcuts` footer => false.
+        let no_shortcuts = "\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+  ● [10:37:37] 1h 30m timer running
+────────────────────────────────────────────────────────────
+auto · Gemini 4 Neon · medium · 1 task(s) · /tasks
+";
+        assert!(!is_agy_idle_with_background_timer(no_shortcuts));
     }
 }

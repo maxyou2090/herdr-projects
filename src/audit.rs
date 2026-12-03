@@ -204,7 +204,7 @@ fn coordinator_finding_for_lane(
         }],
         // Only a coordinator that is still there can be in a turn that runs
         // long: the two shapes above have no live turn to time.
-        _ => long_turn_finding(project, &record.pane_id, lane, now),
+        _ => long_turn_finding(project, &record.pane_id, lane, agents, hc, now),
     }
 }
 
@@ -215,13 +215,25 @@ fn coordinator_finding_for_lane(
 /// never recorded this pane — a stopped ticker, a fresh project, or a
 /// coordinator it has not yet seen working — rather than calling an unmeasured
 /// turn short.
-fn long_turn_finding(project: &Project, pane: &str, lane: String, now: jiff::Timestamp) -> Vec<Finding> {
+fn long_turn_finding(project: &Project, pane: &str, lane: String, agents: &[Agent], hc: &Core, now: jiff::Timestamp) -> Vec<Finding> {
     let Some(clock) = crate::steps::turn_clock(&crate::steps::load_state(project), pane, now) else {
         return Vec::new();
     };
     let Some(secs) = clock.working_secs.filter(|secs| *secs >= COORDINATOR_LONG_TURN_SECS) else {
         return Vec::new();
     };
+    // An idle `agy` coordinator with a running background timer keeps reporting
+    // OSC 7501 `working`; suppress the false `coordinator-long-turn` finding.
+    let is_agy_working = agents.iter().any(|a| {
+        a.pane_id == pane
+            && a.agent_status == "working"
+            && crate::harness::canonical_kind(&a.agent) == "agy"
+    });
+    if is_agy_working
+        && hc.agent_screen(pane).ok().is_some_and(|screen| crate::prompt_box::is_agy_idle_with_background_timer(&screen))
+    {
+        return Vec::new();
+    }
     vec![Finding {
         kind: COORDINATOR_LONG_TURN,
         thread: String::new(),
@@ -630,6 +642,65 @@ mod tests {
         assert!(
             found.iter().all(|f| f.kind != COORDINATOR_LONG_TURN),
             "no turn was ever recorded: {found:#?}"
+        );
+    }
+
+    #[test]
+    fn audit_suppresses_coordinator_long_turn_for_agy_idle_with_background_timer() {
+        let t1r1_idle_timer = "\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+  ● [10:37:37] 1h 30m timer running
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks
+";
+        let t1r1_active_timer = "\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+  ● [10:37:37] 1h 30m timer running
+────────────────────────────────────────────────────────────
+? for shortcuts · Esc to cancel    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks
+";
+        let world = World::new();
+        let project = world.project("rexa");
+        let pane = "t1r1";
+        project
+            .update_coordinator(|c| {
+                c.pane_id = pane.into();
+                c.agent_name = "hpc-rexa".into();
+            })
+            .unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        world.fake.terminal(pane, &dir, &[("hp_agent", "hpc-rexa"), ("hp_kind", "agy"), ("hp_project", "rexa")]);
+        world.fake.set_status(pane, "working");
+        let herdr = world.herdr();
+        let now = jiff::Timestamp::now();
+        let mut state = crate::steps::State::default();
+        crate::steps::track_coordinator_turns(
+            &mut state,
+            &[(pane.to_string(), true)],
+            &[pane.to_string()],
+            now.checked_sub(jiff::SignedDuration::from_secs(24 * 60 + 8)).unwrap(),
+        );
+        crate::steps::save_state(&project, &state).unwrap();
+
+        // Idle at prompt with running background timer => false positive suppressed.
+        world.fake.set_screen(pane, t1r1_idle_timer);
+        let found = findings(&project, &herdr);
+        assert!(
+            found.iter().all(|f| f.kind != COORDINATOR_LONG_TURN),
+            "idle agy with background timer must not emit coordinator-long-turn: {found:#?}"
+        );
+
+        // Actively working with timer (`Esc to cancel`) => still emits coordinator-long-turn.
+        world.fake.set_screen(pane, t1r1_active_timer);
+        let found = findings(&project, &herdr);
+        assert_eq!(
+            found.iter().filter(|f| f.kind == COORDINATOR_LONG_TURN).count(),
+            1,
+            "actively working agy must still emit coordinator-long-turn: {found:#?}"
         );
     }
 

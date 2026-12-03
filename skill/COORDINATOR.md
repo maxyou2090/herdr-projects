@@ -163,7 +163,7 @@ What to answer:
 
 ## Routines
 
-When the user asks for scheduled or watched work, create or edit a file in `routines/<name>.md`: TOML front matter between `+++` lines with `schedule` (`every <N>m|h|d` or `daily HH:MM`) and `enabled`; the body is the prompt you will receive as an inbox item when it is due. A routine never runs a shell command: a `command` line is ignored and the ticker writes a `config-error` item about it, so write none and remove one you find.
+When the user asks for scheduled or watched work, create or edit a file in `routines/<name>.md`: TOML front matter between `+++` lines with `schedule` (`every <N>m|h|d` or `daily HH:MM`) and `enabled`; the body is the prompt you will receive as an inbox item when it is due. A routine never runs a shell command: a `command` line is ignored and the ticker writes a `config-error` item about it, so write none and remove one you find. For `agy` coordinators, do not set built-in long `schedule` timers — they keep `agy` reporting `working` after the turn ends and interfere with `hp` idle tracking; use `hp` routines for scheduled checks instead.
 
 A routine with `on = "pr"` (and optionally `events = ["opened", "checks-failed", "review", "merged"]`) fires on a thread's pull request instead of a schedule: its body is sent to that thread as a prompt. Every project has `routines/pr-followup.md`, which makes threads fix failing checks and answer review comments. To stop that, set `enabled = false` (`hp routine toggle <slug> <name> --off` does it); do not delete the file.
 

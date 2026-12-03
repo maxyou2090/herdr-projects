@@ -2357,11 +2357,14 @@ fn tick_cheap_body(
     if let Ok((settings, _)) = project.read_project_md() {
         let now = jiff::Timestamp::now();
         let targets = coordinator::nudge_target(project, &coordinators, now);
+        let agy_timer_targets = coordinator::nudge_agy_timer_candidates(project, &coordinators, now);
         for lane in crate::lanes::routes(project) {
             // A lane with no idle coordinator gets no target, which is a held
             // reason rather than a delivery — an `Ambiguous` pane never has a
-            // lane here, so it is never nudged.
-            let target = targets.get(&lane).copied();
+            // lane here, so it is never nudged. If an `agy` coordinator is
+            // reporting `working`, `steps::nudge` only reads its screen when
+            // inbox items are actually waiting to check for a background timer.
+            let target = targets.get(&lane).or_else(|| agy_timer_targets.get(&lane)).copied();
             match steps::nudge(project, state, &settings, &herdr, &lane, target, now) {
                 Ok(steps::NudgeOutcome::Delivered) | Ok(steps::NudgeOutcome::Quiet) => state.released(&lane),
                 Ok(steps::NudgeOutcome::Held(why)) => {
