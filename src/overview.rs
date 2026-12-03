@@ -310,8 +310,119 @@ pub fn needs_you_text(ctx: &Ctx, slugs: &[String]) -> Result<String> {
     Ok(out)
 }
 
-pub fn run(ctx: &Ctx, slug: Option<&str>, all: bool, wait: bool, needs_you: bool) -> Result<()> {
+/// Structured JSON summary for `hp overview --json`: projects, threads,
+/// thread group counts, unhandled inbox items, and lanes. Read-only.
+pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_json::Value> {
+    let mut sessions = threads::SessionCache::new();
+    let mut projects_json = Vec::new();
+    for slug in slugs {
+        let project = Project::load(&ctx.root, slug)?;
+        let view = sessions.for_project(ctx, &project);
+        let all_rows = threads::rows_with_view(&project, view);
+        let mut visible_rows: Vec<Row> = all_rows
+            .into_iter()
+            .filter(|r| crate::lanes::thread_visible(&project, &r.thread.lane))
+            .filter(|r| !needs_you || crate::labels::needs_you(r.group))
+            .collect();
+        visible_rows.sort_by_key(|r| (r.group.rank(), r.thread.id.clone()));
+
+        let inbox_items = crate::inbox::unhandled(&project);
+        if needs_you && visible_rows.is_empty() && inbox_items.is_empty() {
+            continue;
+        }
+
+        let mut counts: std::collections::BTreeMap<u8, (&'static str, &'static str, usize)> = std::collections::BTreeMap::new();
+        for row in &visible_rows {
+            let entry = counts.entry(row.group.rank()).or_insert((row.group.token(), row.group.label(), 0));
+            entry.2 += 1;
+        }
+
+        let live_coords = crate::coordinator::live(&project);
+        let lanes_json: Vec<serde_json::Value> = if let Some(reg) = crate::lanes::Registry::load(&project) {
+            reg.lanes
+                .iter()
+                .map(|lane| {
+                    let live_pane = live_coords
+                        .iter()
+                        .find(|c| c.lane == lane.id)
+                        .map(|c| c.pane_id.as_str())
+                        .unwrap_or("");
+                    serde_json::json!({
+                        "id": lane.id,
+                        "name": lane.name,
+                        "label": lane.label,
+                        "status": if lane.is_open() { "open" } else { "closed" },
+                        "default": lane.id == reg.default,
+                        "coordinator_pane": live_pane,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let threads_json: Vec<serde_json::Value> = visible_rows
+            .iter()
+            .map(|row| {
+                let t = &row.thread;
+                serde_json::json!({
+                    "id": t.id,
+                    "title": t.title,
+                    "group": row.group.token(),
+                    "group_label": row.group.label(),
+                    "note": row.note,
+                    "lane": t.lane,
+                    "branch": t.branch,
+                    "kind": t.kind,
+                    "pane_id": t.pane_id,
+                    "queued": t.is_queued(),
+                })
+            })
+            .collect();
+
+        let thread_counts: Vec<serde_json::Value> = counts
+            .into_values()
+            .map(|(token, label, count)| serde_json::json!({ "token": token, "label": label, "count": count }))
+            .collect();
+
+        let inbox_json: Vec<serde_json::Value> = inbox_items
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "id": item.id,
+                    "kind": item.kind,
+                    "subject": item.subject,
+                    "lane": item.lane,
+                    "created": item.created,
+                    "summary": item.summary,
+                    "from_project": item.from_project,
+                    "from_lane": item.from_lane,
+                })
+            })
+            .collect();
+
+        projects_json.push(serde_json::json!({
+            "slug": project.slug,
+            "name": project.display_name(),
+            "folder": project.dir().to_string_lossy(),
+            "lanes": lanes_json,
+            "threads": threads_json,
+            "thread_counts": thread_counts,
+            "inbox": {
+                "unhandled": inbox_json.len(),
+                "items": inbox_json,
+            },
+        }));
+    }
+    Ok(serde_json::json!({ "projects": projects_json }))
+}
+
+pub fn run(ctx: &Ctx, slug: Option<&str>, all: bool, wait: bool, needs_you: bool, json: bool) -> Result<()> {
     let slugs = chosen_slugs(ctx, slug, all, needs_you)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&json_value(ctx, &slugs, needs_you)?)?);
+        return Ok(());
+    }
     if slugs.is_empty() {
         match all || needs_you {
             true => println!("there are no projects in {}", ctx.root.display()),
@@ -593,5 +704,37 @@ mod tests {
         assert_eq!(chosen_slugs(&ctx, None, true, false).unwrap(), vec!["alpha".to_string(), "beta".to_string()], "--all lists every project anyway");
         assert_eq!(chosen_slugs(&ctx, None, false, true).unwrap(), vec!["alpha".to_string(), "beta".to_string()], "so does --needs-you, from anywhere");
         assert_eq!(chosen_slugs(&ctx, Some("beta"), false, false).unwrap(), vec!["beta".to_string()], "a project named outright is still printed alone");
+    }
+
+    #[test]
+    fn overview_json_outputs_structured_projects_lanes_threads_and_inbox() {
+        let world = World::new();
+        let alpha = world.project("alpha");
+        let _quiet = world.project("quiet");
+        crate::lanes::Registry::ensure_written(&alpha).unwrap();
+        let mut reg = crate::lanes::Registry::load(&alpha).unwrap();
+        reg.create("ops", "Ops");
+        reg.save(&alpha).unwrap();
+
+        let waiting = thread_record(&alpha, "Waiting task", Group::WaitingOnYou, 120);
+        let _resolved = thread_record(&alpha, "Resolved task", Group::Resolved, 30);
+        crate::inbox::write(&alpha, "pr", "t-0001", "merged", "PR merged", "").unwrap();
+
+        let ctx = world.ctx("");
+        let before = snapshot(&alpha);
+        let full = json_value(&ctx, &["alpha".to_string(), "quiet".to_string()], false).unwrap();
+        assert_eq!(full["projects"].as_array().unwrap().len(), 2);
+        let a = &full["projects"][0];
+        assert_eq!(a["slug"], "alpha");
+        assert_eq!(a["lanes"].as_array().unwrap().len(), 2);
+        assert_eq!(a["threads"].as_array().unwrap().len(), 2);
+        assert_eq!(a["inbox"]["unhandled"], 1);
+
+        // With needs_you=true, only alpha is included and only the waiting thread appears.
+        let filtered = json_value(&ctx, &["alpha".to_string(), "quiet".to_string()], true).unwrap();
+        assert_eq!(filtered["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["projects"][0]["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["projects"][0]["threads"][0]["id"], waiting);
+        assert_eq!(snapshot(&alpha), before, "overview --json must be read-only");
     }
 }

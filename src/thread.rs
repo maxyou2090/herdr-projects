@@ -710,7 +710,7 @@ fn trim_memory_index_line(line: &str, max_bytes: usize) -> String {
     format!("{cut}{ellipsis}")
 }
 
-fn trim_memory_index(index: &str, memory_md_path: &str) -> String {
+pub(crate) fn trim_memory_index(index: &str, memory_md_path: &str) -> String {
     let trimmed = index.trim();
     if trimmed.is_empty() {
         return String::new();
