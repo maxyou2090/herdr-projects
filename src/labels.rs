@@ -22,6 +22,7 @@ pub fn word(group: Group) -> &'static str {
         Group::ReadyForReview => "review",
         Group::Working => "working",
         Group::Landing => "landing",
+        Group::Queued => "queued",
         Group::Idle => "idle",
         Group::Resolved => "resolved",
     }
@@ -60,6 +61,7 @@ pub fn state_line(group: Group, thread: &Thread, live: &Live, now: jiff::Timesta
                 (since >= QUIET_SECS && !thread.prompt_pending).then(|| format!("{}m quiet", since / 60))
             }
         },
+        Group::Queued => (!thread.after.is_empty()).then(|| format!("after {}", thread.after.join(", "))),
         Group::Idle | Group::Resolved => None,
     };
     match fact {

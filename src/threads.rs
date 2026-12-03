@@ -252,10 +252,11 @@ pub fn start(ctx: &Ctx, slug: &str, args: StartArgs) -> Result<Thread> {
 
     let profile = thread_profile(ctx, &project, args.profile.as_deref())?;
     let kind = placement(args.kind, !repo.is_empty())?;
-    if kind == Kind::Checkout && !args.force {
-        check_checkout_conflict(&project, &repo)?;
-    }
     let after = thread::validate_after(&project, "", &args.after)?;
+    if kind == Kind::Checkout && !args.force {
+        let ancestors = thread::after_ancestors(&project, &after);
+        check_checkout_conflict(&project, &repo, None, &ancestors)?;
+    }
     // The ref the worktree starts from: `--base`, else the repository's own
     // `base`, else the project's `base` (`hp set <project> base <ref>`). Checked
     // here, before the record or the worktree exist: a project that names a ref
@@ -284,19 +285,14 @@ pub fn start(ctx: &Ctx, slug: &str, args: StartArgs) -> Result<Thread> {
         project::write_atomic(&thread::task_path(&project, &id), args.task.as_bytes())?;
     }
 
-    // If any `--after` upstream is not yet resolved, stage the brief and leave
-    // the thread queued without opening a terminal; the ticker places and
+    // If any `--after` upstream is not yet resolved, leave the thread queued
+    // without opening a terminal; the ticker generates `brief.md`, places, and
     // launches it once all upstream threads resolve cleanly.
     if !after.is_empty() && thread::upstream_status(&project, &after) != thread::UpstreamStatus::Ready {
-        let brief = thread::brief_for(&project, &record, &args.task, false)?;
-        {
-            let _lock = project.lock()?;
-            project::write_atomic(&thread::queued_brief_path(&project, &id), brief.as_bytes())?;
-        }
         return thread::update(&project, &id, |t| {
             t.status = Status::Open;
             t.prompt_pending = true;
-            t.last_group = Group::Idle.token().to_string();
+            t.last_group = Group::Queued.token().to_string();
         });
     }
 
@@ -314,9 +310,15 @@ pub fn start(ctx: &Ctx, slug: &str, args: StartArgs) -> Result<Thread> {
     }
 }
 
-/// Refuses starting a second active `Kind::Checkout` thread on the same
-/// repository unless `--force` is passed.
-pub(crate) fn check_checkout_conflict(project: &Project, repo: &str) -> Result<()> {
+/// Refuses starting or restarting a second active `Kind::Checkout` thread on
+/// the same repository unless `--force` is passed (or the active checkout is an
+/// upstream `--after` ancestor that will resolve before this thread is placed).
+pub(crate) fn check_checkout_conflict(
+    project: &Project,
+    repo: &str,
+    self_id: Option<&str>,
+    exempt_ids: &std::collections::BTreeSet<String>,
+) -> Result<()> {
     if repo.is_empty() {
         return Ok(());
     }
@@ -324,6 +326,9 @@ pub(crate) fn check_checkout_conflict(project: &Project, repo: &str) -> Result<(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| repo.to_string());
     if let Some(existing) = thread::list(project).into_iter().find(|t| {
+        if self_id.is_some_and(|id| t.id == id) || exempt_ids.contains(&t.id) {
+            return false;
+        }
         matches!(t.status, Status::Open | Status::Starting)
             && t.kind == Kind::Checkout
             && (t.repo == repo
@@ -341,12 +346,18 @@ pub(crate) fn check_checkout_conflict(project: &Project, repo: &str) -> Result<(
     Ok(())
 }
 
+/// Removes any legacy staged `threads/<id>.brief.md` file left behind by an
+/// older binary.
+fn remove_legacy_queued_brief(project: &Project, id: &str) {
+    let _ = std::fs::remove_file(project.dir().join("threads").join(format!("{id}.brief.md")));
+}
+
 /// Places a queued `--after` thread once all upstream dependencies are resolved:
 /// creates its worktree/tab, writes `brief.md` with `# Upstream reports`, and
 /// hands it to the ticker's agent launch step.
 pub fn place_queued(ctx: &Ctx, project: &Project, view: &SessionView, id: &str) -> Result<Thread> {
     let placed = place_and_brief(ctx, project, view, id, false)?;
-    let _ = std::fs::remove_file(thread::queued_brief_path(project, id));
+    remove_legacy_queued_brief(project, id);
     Ok(placed)
 }
 
@@ -649,6 +660,13 @@ pub fn restart_plan(thread: &Thread, live: &Live, branch_exists: bool, now: jiff
     if thread.status == Status::Resolved {
         bail!("{} is resolved; `thread resolve --reopen` first", thread.id);
     }
+    if thread.is_queued() {
+        bail!(
+            "{} is queued after {}; nothing to restart — wait for upstream to resolve, or run `thread unqueue` to launch now or cancel",
+            thread.id,
+            thread.after.join(", ")
+        );
+    }
     if thread.status == Status::Starting && thread::seconds_since(&thread.updated, now) < thread::STARTING_TIMEOUT_SECS {
         bail!("{} is still starting", thread.id);
     }
@@ -698,6 +716,9 @@ pub fn restart(ctx: &Ctx, slug: &str, id: &str, profile: Option<&str>) -> Result
         git(ctx.runner, &record.repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")], GIT_TIMEOUT).is_ok()
     };
     let plan = restart_plan(&record, &live, branch_exists, now)?;
+    if record.kind == Kind::Checkout {
+        check_checkout_conflict(&project, &record.repo, Some(&record.id), &std::collections::BTreeSet::new())?;
+    }
 
     // This atomic state transition is the launch barrier. The ticker claims a launch
     // under the same project lock and re-reads the record before invoking Herdr.
@@ -1004,12 +1025,21 @@ pub fn resolve(ctx: &Ctx, slug: &str, id: &str, args: &ResolveArgs) -> Result<()
         if record.status != Status::Resolved {
             bail!("{id} is not resolved");
         }
+        let requeued = !record.after.is_empty() && record.pane_id.is_empty();
         thread::update(&project, id, |t| {
             t.status = Status::Open;
             t.resolved_reason.clear();
             t.stray_agent.clear();
+            if !t.after.is_empty() && t.pane_id.is_empty() {
+                t.prompt_pending = true;
+                t.last_group = Group::Queued.token().to_string();
+            }
         })?;
-        println!("{id} is open again. Nothing was started; `thread restart {slug} {id}` brings its agent back.");
+        if requeued {
+            println!("{id} is queued again (waiting on {}); the ticker will place and launch it once upstream resolves.", record.after.join(", "));
+        } else {
+            println!("{id} is open again. Nothing was started; `thread restart {slug} {id}` brings its agent back.");
+        }
         return Ok(());
     }
     if record.status == Status::Resolved {
@@ -1045,6 +1075,7 @@ pub fn resolve(ctx: &Ctx, slug: &str, id: &str, args: &ResolveArgs) -> Result<()
         t.stray_agent.clear();
         t.prompt_pending = false;
     })?;
+    remove_legacy_queued_brief(&project, id);
     let cleaned = clean(ctx, &project, &resolved, &Clean {
         keep_worktree: args.keep_worktree,
         copy_complete: copy_complete || args.discard_uncopied,
@@ -1512,17 +1543,71 @@ pub fn rows(ctx: &Ctx, project: &Project) -> Vec<Row> {
     rows_with_view(project, session_view(ctx, project).as_ref())
 }
 
+/// `thread unqueue <slug> <id> [--cancel]`: drops `--after` dependencies on a
+/// queued thread (placing it right away when the session is reachable, or
+/// queuing it for immediate ticker placement), or cancels it cleanly before a
+/// terminal is ever opened.
+pub fn unqueue(ctx: &Ctx, slug: &str, id: &str, cancel: bool) -> Result<Thread> {
+    let project = Project::load(&ctx.root, slug)?;
+    let record = thread::load(&project, id)?;
+    if !record.is_queued() {
+        bail!("{id} is not queued");
+    }
+    if cancel {
+        let started = project::now();
+        let cancelled = {
+            let _lock = project.lock()?;
+            let current = thread::load(&project, id)?;
+            if !current.is_queued() {
+                bail!("{id} is no longer queued");
+            }
+            thread::update_locked(&project, id, |t| {
+                t.status = Status::Resolved;
+                t.resolved_reason = "cancelled while queued".into();
+                t.prompt_pending = false;
+                t.last_group = Group::Resolved.token().to_string();
+            })?
+        };
+        remove_legacy_queued_brief(&project, id);
+        let _ = crate::inbox::done_for_thread(&project, id, &started);
+        return Ok(cancelled);
+    }
+
+    let unqueued = {
+        let _lock = project.lock()?;
+        let current = thread::load(&project, id)?;
+        if !current.is_queued() {
+            bail!("{id} is no longer queued");
+        }
+        thread::update_locked(&project, id, |t| {
+            t.after.clear();
+            t.prompt_pending = true;
+            t.last_group = Group::Working.token().to_string();
+        })?
+    };
+
+    if let Some(view) = session_view(ctx, &project) {
+        match thread::claim_queued_placement(&project, id)? {
+            thread::QueuedClaim::Claimed(_) => {
+                return place_queued(ctx, &project, &view, id);
+            }
+            thread::QueuedClaim::CheckoutBusy { .. } | thread::QueuedClaim::Skipped => {}
+        }
+    }
+    Ok(unqueued)
+}
+
 /// The same rows from a session view the caller already has, so one digest
 /// costs one pair of Herdr lists rather than two.
 pub fn rows_with_view(project: &Project, view: Option<&SessionView>) -> Vec<Row> {
     let now = jiff::Timestamp::now();
-    thread::list(project)
-        .into_iter()
-        .map(|t| row(&t, &project.root, view, now))
+    let all = thread::list(project);
+    all.iter()
+        .map(|t| row(t, &all, &project.root, view, now))
         .collect()
 }
 
-fn row(t: &Thread, root: &Path, view: Option<&SessionView>, now: jiff::Timestamp) -> Row {
+fn row(t: &Thread, all_threads: &[Thread], root: &Path, view: Option<&SessionView>, now: jiff::Timestamp) -> Row {
     // Before the first poll a thread that is waiting for its launch is Working.
     let recorded = Group::from_token(&t.last_group).unwrap_or(if t.prompt_pending { Group::Working } else { Group::Idle });
     if t.status == Status::Resolved {
@@ -1547,8 +1632,8 @@ fn row(t: &Thread, root: &Path, view: Option<&SessionView>, now: jiff::Timestamp
         };
         return Row { thread: t.clone(), group: Group::Resolved, note };
     }
-    if let Some(note) = t.queued_note() {
-        return Row { thread: t.clone(), group: Group::Idle, note };
+    if let Some(note) = t.queued_note_with(all_threads, now) {
+        return Row { thread: t.clone(), group: Group::Queued, note };
     }
     let Some(view) = view else {
         // Records are still printed; panes are not treated as gone.
@@ -1604,7 +1689,8 @@ pub fn print_show(ctx: &Ctx, slug: &str, id: &str, json: bool) -> Result<()> {
     let project = Project::load(&ctx.root, slug)?;
     let record = thread::load(&project, id)?;
     let view = session_view(ctx, &project);
-    let row = row(&record, &project.root, view.as_ref(), jiff::Timestamp::now());
+    let all = thread::list(&project);
+    let row = row(&record, &all, &project.root, view.as_ref(), jiff::Timestamp::now());
     if json {
         println!("{}", serde_json::to_string_pretty(&row_json(&project, &row))?);
         return Ok(());
@@ -2888,7 +2974,7 @@ mod coordinator_caller_tests {
             }],
             panes: vec![pane.clone()],
         };
-        let got = row(&thread, root.path(), Some(&view_with_msg), now);
+        let got = row(&thread, &[], root.path(), Some(&view_with_msg), now);
         assert_eq!(got.group, Group::WaitingOnYou);
         assert_eq!(got.note, "error: 429 quota exceeded");
 
@@ -2907,7 +2993,7 @@ mod coordinator_caller_tests {
             }],
             panes: vec![pane],
         };
-        let got_blank = row(&thread, root.path(), Some(&view_blank_msg), now);
+        let got_blank = row(&thread, &[], root.path(), Some(&view_blank_msg), now);
         assert_eq!(got_blank.note, "error");
     }
 
@@ -2955,9 +3041,9 @@ mod coordinator_caller_tests {
             after: vec!["t-0001".into()],
             ..Thread::default()
         };
-        let r = row(&queued, root.path(), None, now);
-        assert_eq!(r.group, Group::Idle);
-        assert_eq!(r.note, "queued after t-0001");
+        let r = row(&queued, &[], root.path(), None, now);
+        assert_eq!(r.group, Group::Queued);
+        assert_eq!(r.note, "queued after t-0001 (missing)");
     }
 
     #[test]
@@ -2973,13 +3059,113 @@ mod coordinator_caller_tests {
             t.repo = repo_str.clone();
         })
         .unwrap();
-        let err = check_checkout_conflict(&project, &repo_str).unwrap_err();
+        let empty = std::collections::BTreeSet::new();
+        let err = check_checkout_conflict(&project, &repo_str, None, &empty).unwrap_err();
         assert!(err.to_string().contains(&active.id), "{err}");
         assert!(err.to_string().contains("--force"), "{err}");
 
         // Once resolved, a new checkout thread on the same repo is allowed.
         thread::update(&project, &active.id, |t| t.status = Status::Resolved).unwrap();
-        assert!(check_checkout_conflict(&project, &repo_str).is_ok());
+        assert!(check_checkout_conflict(&project, &repo_str, None, &empty).is_ok());
+    }
+
+    #[test]
+    fn checkout_conflict_exempts_after_ancestors_and_self_id() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let repo_str = std::fs::canonicalize(repo.path()).unwrap().to_string_lossy().into_owned();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let first = thread::allocate(&project, |t| {
+            t.title = "First checkout".into();
+            t.kind = Kind::Checkout;
+            t.status = Status::Open;
+            t.repo = repo_str.clone();
+        })
+        .unwrap();
+        let ancestors = thread::after_ancestors(&project, std::slice::from_ref(&first.id));
+        assert!(check_checkout_conflict(&project, &repo_str, None, &ancestors).is_ok());
+        assert!(check_checkout_conflict(&project, &repo_str, Some(&first.id), &std::collections::BTreeSet::new()).is_ok());
+
+        // An unrelated second checkout is still rejected even when `first` is an ancestor.
+        let other = thread::allocate(&project, |t| {
+            t.title = "Unrelated checkout".into();
+            t.kind = Kind::Checkout;
+            t.status = Status::Open;
+            t.repo = repo_str.clone();
+        })
+        .unwrap();
+        let err = check_checkout_conflict(&project, &repo_str, None, &ancestors).unwrap_err();
+        assert!(err.to_string().contains(&other.id), "{err}");
+    }
+
+    #[test]
+    fn restart_plan_refuses_queued_thread() {
+        let now: jiff::Timestamp = "2026-12-01T12:00:00Z".parse().unwrap();
+        let queued = Thread {
+            id: "t-0002".into(),
+            kind: Kind::Local,
+            status: Status::Open,
+            prompt_pending: true,
+            after: vec!["t-0001".into()],
+            ..Thread::default()
+        };
+        let err = restart_plan(&queued, &Live::default(), false, now).unwrap_err();
+        assert!(err.to_string().contains("queued after t-0001"), "{err}");
+        assert!(err.to_string().contains("thread unqueue"), "{err}");
+    }
+
+    #[test]
+    fn resolve_reopen_and_unqueue_manage_queued_threads_cleanly() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        let upstream = thread::allocate(&project, |t| {
+            t.title = "Up".into();
+            t.status = Status::Open;
+        })
+        .unwrap();
+        let q1 = thread::allocate(&project, |t| {
+            t.title = "Queued 1".into();
+            t.status = Status::Open;
+            t.prompt_pending = true;
+            t.after = vec![upstream.id.clone()];
+            t.last_group = Group::Queued.token().into();
+        })
+        .unwrap();
+        let legacy_brief = project.dir().join("threads").join(format!("{}.brief.md", q1.id));
+        std::fs::write(&legacy_brief, "stale").unwrap();
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let runner = crate::runner::fake::FakeRunner::new();
+        let ctx = Ctx { env: &env, root: root.clone(), config_dir: home.path().join("cfg"), runner: &runner, detached_ticker: false };
+
+        // Resolve cleans legacy .brief.md; reopen restores prompt_pending = true & Group::Queued.
+        resolve(&ctx, "demo", &q1.id, &ResolveArgs { skip_copy: true, ..ResolveArgs::default() }).unwrap();
+        assert!(!legacy_brief.exists(), "resolve must delete legacy .brief.md");
+        resolve(&ctx, "demo", &q1.id, &ResolveArgs { reopen: true, ..ResolveArgs::default() }).unwrap();
+        let reopened = thread::load(&project, &q1.id).unwrap();
+        assert!(reopened.is_queued());
+        assert!(reopened.prompt_pending, "reopened queued thread must not stall with prompt_pending = false");
+        assert_eq!(reopened.last_group, Group::Queued.token());
+
+        // `unqueue` drops `--after` so it launches without waiting.
+        let unqueued = unqueue(&ctx, "demo", &q1.id, false).unwrap();
+        assert!(unqueued.after.is_empty());
+        assert!(unqueued.prompt_pending);
+        assert_eq!(unqueued.status, Status::Open);
+
+        // `unqueue --cancel` cancels a queued thread cleanly.
+        let q2 = thread::allocate(&project, |t| {
+            t.title = "Queued 2".into();
+            t.status = Status::Open;
+            t.prompt_pending = true;
+            t.after = vec![upstream.id.clone()];
+        })
+        .unwrap();
+        let cancelled = unqueue(&ctx, "demo", &q2.id, true).unwrap();
+        assert_eq!(cancelled.status, Status::Resolved);
+        assert_eq!(cancelled.resolved_reason, "cancelled while queued");
+        assert!(!cancelled.prompt_pending);
     }
 
     #[test]
