@@ -116,8 +116,8 @@ pub enum Resolved {
 }
 
 /// An explicit slug, else the project of the terminal this command runs in,
-/// else a numbered picker when on a terminal, else every project.
-pub fn resolve_slug(ctx: &Ctx, slug: Option<&str>) -> Result<Resolved> {
+/// else a numbered picker when `interactive` and on a terminal, else every project.
+pub fn resolve_slug_with(ctx: &Ctx, slug: Option<&str>, interactive: bool) -> Result<Resolved> {
     if let Some(slug) = slug {
         project::validate_slug(slug)?;
         return Ok(Resolved::Slug(slug.to_string()));
@@ -125,10 +125,17 @@ pub fn resolve_slug(ctx: &Ctx, slug: Option<&str>) -> Result<Resolved> {
     if let Some(slug) = resolve_slug_quiet(ctx) {
         return Ok(Resolved::Slug(slug));
     }
-    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+    if interactive && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         return pick(ctx).map(Resolved::Slug);
     }
     Ok(Resolved::All)
+}
+
+/// An explicit slug, else the project of the terminal this command runs in,
+/// else a numbered picker when on a terminal, else every project.
+#[cfg(test)]
+pub fn resolve_slug(ctx: &Ctx, slug: Option<&str>) -> Result<Resolved> {
+    resolve_slug_with(ctx, slug, true)
 }
 
 /// Every project in the root, in listing order.
@@ -228,11 +235,11 @@ pub fn render(project: &Project, rows: &[Row]) -> String {
 /// pane a person happens to run the command in (t-0069: `--all` used to be
 /// dropped whenever the pane named a project, so `hp overview --all` inside a
 /// project printed that one project).
-fn chosen_slugs(ctx: &Ctx, slug: Option<&str>, all: bool, needs_you: bool) -> Result<Vec<String>> {
+fn chosen_slugs(ctx: &Ctx, slug: Option<&str>, all: bool, needs_you: bool, interactive: bool) -> Result<Vec<String>> {
     if slug.is_none() && (all || needs_you) {
         return Ok(visible_slugs(ctx));
     }
-    Ok(match resolve_slug(ctx, slug)? {
+    Ok(match resolve_slug_with(ctx, slug, interactive)? {
         Resolved::Slug(slug) => vec![slug],
         Resolved::All => visible_slugs(ctx).into_iter().filter(|slug| Project::load(&ctx.root, slug).is_ok_and(|p| in_use(ctx, &p))).collect(),
     })
@@ -418,7 +425,7 @@ pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_
 }
 
 pub fn run(ctx: &Ctx, slug: Option<&str>, all: bool, wait: bool, needs_you: bool, json: bool) -> Result<()> {
-    let slugs = chosen_slugs(ctx, slug, all, needs_you)?;
+    let slugs = chosen_slugs(ctx, slug, all, needs_you, !json)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&json_value(ctx, &slugs, needs_you)?)?);
         return Ok(());
@@ -701,9 +708,18 @@ mod tests {
         let pane = world.core.terminal("hp-alpha", &world.dir(&alpha), &[(crate::labels::PROJECT_TOKEN, "alpha"), (L_WS, "ws-alpha")]);
         let ctx = world.ctx(&pane.address);
         assert_eq!(resolve_slug(&ctx, None).unwrap(), Resolved::Slug("alpha".into()), "the pane does name a project");
-        assert_eq!(chosen_slugs(&ctx, None, true, false).unwrap(), vec!["alpha".to_string(), "beta".to_string()], "--all lists every project anyway");
-        assert_eq!(chosen_slugs(&ctx, None, false, true).unwrap(), vec!["alpha".to_string(), "beta".to_string()], "so does --needs-you, from anywhere");
-        assert_eq!(chosen_slugs(&ctx, Some("beta"), false, false).unwrap(), vec!["beta".to_string()], "a project named outright is still printed alone");
+        assert_eq!(chosen_slugs(&ctx, None, true, false, true).unwrap(), vec!["alpha".to_string(), "beta".to_string()], "--all lists every project anyway");
+        assert_eq!(chosen_slugs(&ctx, None, false, true, true).unwrap(), vec!["alpha".to_string(), "beta".to_string()], "so does --needs-you, from anywhere");
+        assert_eq!(chosen_slugs(&ctx, Some("beta"), false, false, true).unwrap(), vec!["beta".to_string()], "a project named outright is still printed alone");
+    }
+
+    #[test]
+    fn resolve_slug_non_interactive_never_picks() {
+        let world = World::new();
+        let _alpha = world.project("alpha");
+        let _beta = world.project("beta");
+        let ctx = world.ctx("");
+        assert_eq!(resolve_slug_with(&ctx, None, false).unwrap(), Resolved::All);
     }
 
     #[test]
