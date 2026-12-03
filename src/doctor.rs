@@ -717,17 +717,7 @@ fn lanes_registry_line(project: &project::Project, fix: bool) -> Option<(Option<
         return Some((None, "no .state/lanes.json; `doctor --fix` initializes default lane c-1".into()));
     }
     match crate::lanes::Registry::ensure_written(project) {
-        Ok(true) => {
-            // Preserve pre-lane inbox-seen state under the default lane so seen
-            // items are not nudged a second time.
-            let old_seen = project.state_dir().join("inbox-seen.json");
-            let new_seen_dir = project.state_dir().join("inbox-seen");
-            let new_seen = new_seen_dir.join(format!("{}.json", crate::lanes::FALLBACK_ID));
-            if old_seen.is_file() && !new_seen.exists() {
-                let _ = std::fs::create_dir_all(&new_seen_dir).and_then(|()| std::fs::copy(&old_seen, &new_seen).map(|_| ()));
-            }
-            Some((Some(true), "fixed: initialized .state/lanes.json with default lane c-1".into()))
-        }
+        Ok(true) => Some((Some(true), "fixed: initialized .state/lanes.json with default lane c-1".into())),
         Ok(false) => None,
         Err(error) => Some((Some(false), format!("could not initialize .state/lanes.json ({error:#})"))),
     }

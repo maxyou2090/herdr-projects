@@ -1323,10 +1323,9 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
     timings.stage(ROUND, "progress_prune");
     sessions.prune_progress(&ctx.root);
     let any_reachable = !reachable.is_empty() || sessions.any_reachable();
-    let mut refreshed_view = false;
     for (project, seen) in &reachable {
         timings.stage(&project.slug, "slow");
-        for error in tick_slow(ctx, project, seen, memory, &mut thread_cache, &mut refreshed_view, log, timings) {
+        for error in tick_slow(ctx, project, seen, memory, &mut thread_cache, log, timings) {
             log.line(&format!("{}: {error:#}", project.slug));
         }
     }
@@ -1411,12 +1410,16 @@ fn brief_pass_in(ctx: &Ctx, log: &Log) -> bool {
             continue;
         };
         let pending = recent_pending_briefs(&project, now);
-        let Some(record) = project.coordinator().filter(|r| !pending.is_empty() && !r.socket.is_empty()) else {
+        if pending.is_empty() {
+            continue;
+        }
+        let Some(record) = project.coordinator() else {
             continue;
         };
-        let herdr = Core::new(ctx.env.hc_bin(), &record.socket, ctx.runner);
+        let key = crate::core::session_key(&record.socket);
+        let herdr = Core::new(ctx.env.hc_bin(), &key, ctx.runner);
         for t in &pending {
-            let Some(agents) = lists.entry(record.socket.clone()).or_insert_with(|| herdr.agent_list().ok()) else {
+            let Some(agents) = lists.entry(key.clone()).or_insert_with(|| herdr.agent_list().ok()) else {
                 continue;
             };
             let Some(agent) = agents.iter().find(|a| thread::agent_matches(t, a)) else {
@@ -1749,8 +1752,7 @@ pub fn tick_project_with(ctx: &Ctx, project: &Project, memory: &mut Memory) -> R
     match tick_cheap(ctx, project, &mut sessions, memory, &mut thread_cache, &mut timings)? {
         Some(seen) => {
             sessions.prune_progress(&ctx.root);
-            let mut refreshed_view = false;
-            match tick_slow(ctx, project, &seen, memory, &mut thread_cache, &mut refreshed_view, &Log::at(std::env::temp_dir().join("hp-test-tick.log")), &mut timings).into_iter().next() {
+            match tick_slow(ctx, project, &seen, memory, &mut thread_cache, &Log::at(std::env::temp_dir().join("hp-test-tick.log")), &mut timings).into_iter().next() {
                 Some(error) => Err(error),
                 None => Ok(true),
             }
@@ -2369,7 +2371,6 @@ fn tick_slow(
     seen: &Seen,
     memory: &mut Memory,
     thread_cache: &mut steps::ThreadCache,
-    refreshed_view: &mut bool,
     log: &Log,
     timings: &mut Timings,
 ) -> Vec<anyhow::Error> {
@@ -2512,10 +2513,7 @@ fn tick_slow(
         .map(|t| t.id.clone())
         .collect();
     if steps::should_check_empty_spaces(memory.space_checks.get(slug).copied(), open_ids.len(), now) {
-        if !*refreshed_view {
-            crate::core::view::refresh_if_older(VIEW_FRESH);
-            *refreshed_view = true;
-        }
+        crate::core::view::refresh_if_older(VIEW_FRESH);
         let outcome = crate::spaces::close_empty_with(ctx, project, &herdr, thread_cache);
         errors.extend(outcome.errors);
         memory.space_checks.insert(
@@ -4131,5 +4129,50 @@ mod tests {
         let brief = std::fs::read_to_string(Path::new(&placed.thread_dir).join("brief.md")).unwrap();
         assert!(brief.contains("# Upstream reports"), "{brief}");
         assert!(brief.contains(&format!("threads/{}.md", upstream.id)), "{brief}");
+    }
+
+    #[test]
+    fn brief_pass_handles_default_empty_socket_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        // Default herdr-core session uses `socket == ""`.
+        project
+            .update_coordinator(|c| {
+                c.socket = String::new();
+                c.cwd = project.canonical_dir().to_string_lossy().into_owned();
+            })
+            .unwrap();
+
+        thread::allocate(&project, |t| {
+            t.title = "Fast brief".into();
+            t.kind = thread::Kind::Local;
+            t.status = thread::Status::Open;
+            t.prompt_pending = true;
+            t.launch_attempts = 1;
+            t.pane_id = "p-thread".into();
+            t.agent_name = "hpt-demo-t-0001".into();
+        })
+        .unwrap();
+
+        let core = crate::fake_hc::FakeCore::new();
+        let env = Env::for_test(dir.path(), &[]);
+        let ctx = Ctx {
+            env: &env,
+            root,
+            config_dir: dir.path().join("cfg"),
+            runner: &core,
+            detached_ticker: false,
+        };
+        let log = Log::at(dir.path().join("ticker.log"));
+        // Even before the agent appears in `agent_list`, `brief_pass_in` must
+        // query the default session and report `waiting = true` (rather than
+        // skipping the project because `record.socket.is_empty()`).
+        assert!(brief_pass_in(&ctx, &log));
+        assert!(
+            core.calls.borrow().iter().any(|c| c.contains(" ls")),
+            "brief_pass_in must query default session when socket is empty: {:?}",
+            core.calls.borrow()
+        );
     }
 }
