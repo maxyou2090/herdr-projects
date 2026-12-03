@@ -400,6 +400,135 @@ pub fn compact_all(text: &str) -> String {
     out.join("\n")
 }
 
+/// Default byte budget for `## Tasks` in `hp context` (without `--full`).
+pub const CONTEXT_TASKS_BUDGET_BYTES: usize = 16 * 1024;
+const BUDGET_MAX_OPEN_PER_SECTION: usize = 20;
+const BUDGET_MAX_PROSE_PER_SECTION: usize = 4;
+
+/// `compact` bounded to `max_bytes` for `hp context` (without `--full`).
+/// Small files under `max_bytes` are returned unchanged. Larger files cap open
+/// tasks and non-task prose lines per `## ` section, and enforce the hard byte
+/// budget if still over, appending `_N more in TASKS.md (use hp context <slug> --full)_`.
+pub fn compact_budgeted(text: &str, slug: &str, max_bytes: usize) -> String {
+    let rendered = compact(text);
+    if rendered.len() <= max_bytes {
+        return rendered;
+    }
+    apply_tasks_budget(&rendered, slug, max_bytes)
+}
+
+/// `compact_for` bounded to `max_bytes` for `hp context` (without `--full`).
+pub fn compact_for_budgeted(text: &str, registry: &Registry, lane: &str, slug: &str, max_bytes: usize) -> String {
+    let rendered = compact_for(text, registry, lane);
+    if rendered.len() <= max_bytes {
+        return rendered;
+    }
+    apply_tasks_budget(&rendered, slug, max_bytes)
+}
+
+fn apply_tasks_budget(rendered: &str, slug: &str, max_bytes: usize) -> String {
+    let lines: Vec<&str> = rendered.lines().collect();
+    let mut stage1: Vec<String> = Vec::new();
+    let mut i = 0;
+
+    // Split into preamble (before first `## `) and each `## ` section.
+    while i < lines.len() {
+        let start = i;
+        if lines[i].starts_with("## ") {
+            stage1.push(lines[i].to_string());
+            i += 1;
+        }
+        let mut end = i;
+        while end < lines.len() && !lines[end].starts_with("## ") {
+            end += 1;
+        }
+        let chunk = &lines[i..end];
+        let mut open_kept = 0usize;
+        let mut prose_kept = 0usize;
+        let mut omitted = 0usize;
+        let mut j = 0;
+        let mut section_out: Vec<String> = Vec::new();
+        while j < chunk.len() {
+            let line = chunk[j];
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                if !section_out.is_empty() && section_out.last().is_some_and(|l| !l.trim().is_empty()) {
+                    section_out.push(String::new());
+                }
+                j += 1;
+                continue;
+            }
+            if is_task_line(line) {
+                let has_note = chunk
+                    .get(j + 1)
+                    .is_some_and(|next| next.starts_with("  ") && !is_task_line(next) && !next.trim().is_empty());
+                if open_kept < BUDGET_MAX_OPEN_PER_SECTION {
+                    open_kept += 1;
+                    section_out.push(line.to_string());
+                    if has_note {
+                        section_out.push(chunk[j + 1].to_string());
+                    }
+                } else {
+                    omitted += 1;
+                }
+                j += if has_note { 2 } else { 1 };
+                continue;
+            }
+            if trimmed.starts_with('_') && trimmed.ends_with(" done hidden_") {
+                section_out.push(line.to_string());
+                j += 1;
+                continue;
+            }
+            // Non-task prose line.
+            if prose_kept < BUDGET_MAX_PROSE_PER_SECTION {
+                prose_kept += 1;
+                section_out.push(line.to_string());
+            } else {
+                omitted += 1;
+            }
+            j += 1;
+        }
+        while section_out.last().is_some_and(|l| l.trim().is_empty()) {
+            section_out.pop();
+        }
+        if omitted > 0 {
+            section_out.push(format!("_{omitted} more in TASKS.md (use hp context {slug} --full)_"));
+        }
+        stage1.extend(section_out);
+        if end < lines.len() && (start < end) {
+            stage1.push(String::new());
+        }
+        i = end;
+    }
+
+    let joined = stage1.join("\n");
+    if joined.len() <= max_bytes {
+        return joined;
+    }
+
+    // Stage 2: enforce hard byte cap on line boundaries.
+    let total_lines = stage1.len();
+    let reserve = format!("\n_{total_lines} more in TASKS.md (use hp context {slug} --full)_").len();
+    let limit = max_bytes.saturating_sub(reserve);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for line in &stage1 {
+        let extra = if kept.is_empty() { line.len() } else { line.len() + 1 };
+        if used + extra > limit {
+            break;
+        }
+        kept.push(line.as_str());
+        used += extra;
+    }
+    let remaining = total_lines.saturating_sub(kept.len()).max(1);
+    let footer = format!("_{remaining} more in TASKS.md (use hp context {slug} --full)_");
+    if kept.is_empty() {
+        footer
+    } else {
+        format!("{}\n{footer}", kept.join("\n").trim_end())
+    }
+}
+
 /// `compact` for one lane's `hp context`: shared sections plus only that
 /// lane's own sections. Another lane's sections and every closed lane's
 /// sections are left out; the file itself is never changed, so a closed
@@ -683,6 +812,34 @@ pub fn done(project: &Project, title: &str, lane: Option<&str>) -> Result<String
             task.display_list(registry.as_ref())
         ))
     })
+}
+
+/// Returns titles of any unchecked `- [ ]` tasks in `TASKS.md` linked to
+/// `thread_id` (`· <thread_id>` or legacy `(owner → <thread_id>)`), read-only.
+pub fn open_titles_by_thread(project: &Project, thread_id: &str) -> Vec<String> {
+    let thread_id = thread_id.trim();
+    if !is_thread_id(thread_id) {
+        return Vec::new();
+    }
+    let path = project.dir().join("TASKS.md");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let document = Document::parse(&text);
+    let mut open = Vec::new();
+    for task in located_tasks(&document.lines, None) {
+        let line = &document.lines[task.start].text;
+        if checkbox_state(line) != Some(' ') {
+            continue;
+        }
+        let Some((_, title, _, Some(tid))) = task_line_parts(line) else {
+            continue;
+        };
+        if tid == thread_id {
+            open.push(title);
+        }
+    }
+    open
 }
 
 /// Auto-tick any unchecked `- [ ]` task in `TASKS.md` linked to `thread_id`
@@ -2836,5 +2993,25 @@ mod tests {
         // Literal `\n` expands and trailing blank lines are stripped.
         add(&project, "Backlog", "Good task", &AddOptions { owner: None, lane: None, notes: Some("line 1\\nline 2\\n\\n") }).unwrap();
         assert_eq!(read_tasks(&project), "# Tasks\n\n## Backlog\n- [ ] Good task\n  line 1\n  line 2\n");
+    }
+
+    #[test]
+    fn compact_budgeted_caps_large_tasks_md_to_budget_with_hint() {
+        let small = "# Tasks\n\n## Backlog\n- [ ] Small item\n";
+        assert_eq!(compact_budgeted(small, "demo", CONTEXT_TASKS_BUDGET_BYTES), compact(small));
+
+        let mut large = String::from("# Tasks\n\n## Backlog\n");
+        for i in 0..300 {
+            large.push_str(&format!("- [ ] Task number {i:03} with enough text to easily exceed sixteen kilobytes of output\n"));
+        }
+        let budgeted = compact_budgeted(&large, "demo", CONTEXT_TASKS_BUDGET_BYTES);
+        assert!(budgeted.len() <= CONTEXT_TASKS_BUDGET_BYTES, "len={}", budgeted.len());
+        assert!(
+            budgeted.contains("more in TASKS.md (use hp context demo --full)_"),
+            "{budgeted}"
+        );
+        // Full compact digest keeps every task.
+        let full = compact_all(&large);
+        assert!(full.contains("Task number 299"));
     }
 }

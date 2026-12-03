@@ -2105,10 +2105,11 @@ struct DigestOutput {
     shown_inbox: Vec<String>,
     scope: Option<crate::lanes::Scope>,
     memory_hash: Option<(String, String)>,
+    is_coordinator: bool,
 }
 
 const MEMORY_HASH_FILE: &str = "context-memory-hash.json";
-const MEMORY_HASH_TTL_SECS: i64 = 6 * 3600;
+const MEMORY_HASH_TTL_SECS: i64 = 3600;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct MemoryHashEntry {
@@ -2148,6 +2149,16 @@ fn record_memory_hash(project: &Project, key: &str, hash: &str, now: jiff::Times
     let _lock = project.lock()?;
     let path = project.state_dir().join(MEMORY_HASH_FILE);
     let mut map: BTreeMap<String, MemoryHashEntry> = project::read_json(&path).unwrap_or_default();
+    map.retain(|_, entry| {
+        entry
+            .recorded_at
+            .parse::<jiff::Timestamp>()
+            .ok()
+            .is_some_and(|recorded| {
+                let age = now.as_second() - recorded.as_second();
+                (0..MEMORY_HASH_TTL_SECS).contains(&age)
+            })
+    });
     map.insert(
         key.to_string(),
         MemoryHashEntry {
@@ -2164,7 +2175,8 @@ pub fn context(ctx: &Ctx, slug: &str, options: &ContextOptions) -> Result<()> {
     let now = jiff::Timestamp::now();
     let digest = digest_for_with_options_at(ctx, &project, &prefix, options, now)?;
     print!("{}", digest.text);
-    if !options.peek {
+    let effective_peek = options.peek || !digest.is_coordinator;
+    if !effective_peek {
         if options.includes(ContextSection::Inbox) {
             // Seen state is per lane (§4.3): a lane's context must not mark another
             // lane's items read. A project without a registry writes the old file.
@@ -2240,7 +2252,23 @@ fn digest_for_with_options_at(ctx: &Ctx, project: &Project, prefix: &str, option
         None => inbox::unhandled(project),
     };
     let mut items_cache: Option<Vec<inbox::Item>> = None;
+    let is_coordinator = !identity_view.this_pane.is_empty()
+        && identity_view.agents.iter().any(|agent| {
+            agent.pane_id == identity_view.this_pane
+                && match crate::lanes::resolve(&identity_view.registry, agent, &identity_view.home, &identity_view.slug) {
+                    crate::lanes::LaneResolution::Known { lane, .. } => {
+                        identity_view.registry.get(&lane).is_some_and(|l| l.is_open())
+                    }
+                    _ => false,
+                }
+        });
     out.push_str(&crate::lanes::identity_line(&identity_view));
+    if !options.peek && !is_coordinator {
+        let _ = writeln!(
+            out,
+            "Note: auto-peek (not a known coordinator pane of {slug}; inbox seen-state and memory hash left untouched)"
+        );
+    }
     // The coordinator's own turn, straight under who it is: the ticker timed
     // it, because nothing else watches the pane between turns. Only reads
     // inbox items when a turn clock actually exists for this pane.
@@ -2354,9 +2382,15 @@ fn digest_for_with_options_at(ctx: &Ctx, project: &Project, prefix: &str, option
         let tasks = match (&scope, options.full) {
             // §8: shared lists plus only this lane's lists. A project without a
             // registry has `scope == None` and keeps the old whole-file digest.
-            (Some(scope), false) => crate::tasks::compact_for(&task_text, &identity_view.registry, &scope.lane),
+            (Some(scope), false) => crate::tasks::compact_for_budgeted(
+                &task_text,
+                &identity_view.registry,
+                &scope.lane,
+                slug,
+                crate::tasks::CONTEXT_TASKS_BUDGET_BYTES,
+            ),
             (Some(scope), true) => crate::tasks::compact_all_for(&task_text, &identity_view.registry, &scope.lane),
-            (None, false) => crate::tasks::compact(&task_text),
+            (None, false) => crate::tasks::compact_budgeted(&task_text, slug, crate::tasks::CONTEXT_TASKS_BUDGET_BYTES),
             (None, true) => crate::tasks::compact_all(&task_text),
         };
         let _ = writeln!(out, "{}", if tasks.trim().is_empty() { "(none)" } else { tasks.trim() });
@@ -2385,13 +2419,17 @@ fn digest_for_with_options_at(ctx: &Ctx, project: &Project, prefix: &str, option
         };
         let key = memory_hash_key(&identity_view.this_pane, lane, session);
         let unchanged = !options.full
+            && options.sections.is_empty()
             && key
                 .as_deref()
                 .is_some_and(|k| saved_memory_hash(project, k, now).as_deref() == Some(hash.as_str()));
         if unchanged {
             let line_count = memory.lines().count();
             let kb = memory.len() as f64 / 1024.0;
-            let _ = writeln!(out, "Memory index: unchanged — {line_count} lines, {kb:.1} KB (hp context --full to print)");
+            let _ = writeln!(
+                out,
+                "Memory index: unchanged — {line_count} lines, {kb:.1} KB (if context was compacted, run hp context {slug} --full)"
+            );
             None
         } else if options.full {
             let _ = writeln!(out, "{}", memory.trim());
@@ -2418,7 +2456,7 @@ fn digest_for_with_options_at(ctx: &Ctx, project: &Project, prefix: &str, option
         }
     }
 
-    Ok(DigestOutput { text: out, shown_inbox, scope, memory_hash })
+    Ok(DigestOutput { text: out, shown_inbox, scope, memory_hash, is_coordinator })
 }
 
 /// The `This pane:` line: `working 12m41s on this turn · longest turn today
@@ -2609,7 +2647,7 @@ mod tests {
         // Second digest sees unchanged memory hash and prints the one-line summary.
         let second = digest_for_with_options(&pane_ctx, &project, "/bin/hp --root /r", &ContextOptions::default()).unwrap();
         assert!(second.text.contains("Memory index: unchanged — 3 lines,"), "{}", second.text);
-        assert!(second.text.contains("(hp context --full to print)"), "{}", second.text);
+        assert!(second.text.contains("(if context was compacted, run hp context demo --full)"), "{}", second.text);
         assert!(!second.text.contains("important detail"), "{}", second.text);
         assert!(second.memory_hash.is_none(), "unchanged digest must not refresh recorded_at");
 
@@ -4984,5 +5022,83 @@ mod default_line_tests {
         .unwrap();
         assert!(full.text.contains("Line 12:"), "--full must show full handoff body");
         assert!(full.text.contains("Topic 119"), "--full must show full MEMORY.md");
+    }
+
+    #[test]
+    fn context_auto_peeks_non_coordinator_prunes_stale_hashes_and_skips_fold_on_explicit_section() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(&root.path().join("root"), "demo", vec![]).unwrap();
+        let core = crate::fake_hc::FakeCore::new();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        std::fs::write(project.dir().join("MEMORY.md"), "# Memory\n\n- [Fact](memory/fact.md): keep me\n").unwrap();
+        let item_id = inbox::write(&project, "thread-state", "t-0001", "done", "thread finished", "").unwrap();
+
+        // 1. Thread pane (outside project home, no lane token) auto-peeks:
+        //    prints Note: auto-peek, does NOT mark inbox seen, does NOT record memory hash.
+        let thread_term = core.terminal(
+            "hp-demo-t-0001",
+            "/tmp/some-worktree",
+            &[("hp_agent", "hp-demo-t-0001"), ("hp_kind", "pi"), ("hp_project", "demo")],
+        );
+        let thread_env = crate::paths::Env::for_test(root.path(), &[("HC_TERMINAL_ID", thread_term.address.as_str())]);
+        let thread_ctx = Ctx {
+            env: &thread_env,
+            root: project.root.clone(),
+            config_dir: root.path().join("cfg"),
+            runner: &core,
+            detached_ticker: false,
+        };
+        let d = digest_for_with_options(&thread_ctx, &project, "hp", &ContextOptions::default()).unwrap();
+        assert!(!d.is_coordinator);
+        assert!(d.text.contains("Note: auto-peek"), "{}", d.text);
+        context(&thread_ctx, &project.slug, &ContextOptions::default()).unwrap();
+        assert!(!project.state_dir().join(MEMORY_HASH_FILE).exists(), "non-coordinator must not write memory hash");
+        assert!(inbox::seen_in(&project, "").is_empty(), "non-coordinator must not mark inbox seen");
+
+        // 2. Coordinator pane records memory hash, prunes expired entries, and
+        //    explicit `--section memory` skips `unchanged` folding.
+        let coord_term = core.terminal(
+            "hpc-demo",
+            &dir,
+            &[("hp_agent", "hpc-demo"), ("hp_kind", "pi"), ("hp_project", "demo"), ("hp_session", "s1")],
+        );
+        project
+            .update_coordinator(|c| {
+                c.pane_id = "hpc-demo".into();
+                c.agent_name = "hpc-demo".into();
+            })
+            .unwrap();
+        let coord_env = crate::paths::Env::for_test(root.path(), &[("HC_TERMINAL_ID", coord_term.address.as_str())]);
+        let coord_ctx = Ctx {
+            env: &coord_env,
+            root: project.root.clone(),
+            config_dir: root.path().join("cfg"),
+            runner: &core,
+            detached_ticker: false,
+        };
+        // Seed an expired entry in context-memory-hash.json.
+        let old = jiff::Timestamp::now()
+            .checked_sub(jiff::SignedDuration::from_secs(MEMORY_HASH_TTL_SECS + 60))
+            .unwrap();
+        record_memory_hash(&project, "stale:pane", "oldhash", old).unwrap();
+
+        context(&coord_ctx, &project.slug, &ContextOptions::default()).unwrap();
+        assert!(inbox::seen_in(&project, "").contains(&item_id), "coordinator must mark inbox seen");
+        let saved: BTreeMap<String, MemoryHashEntry> =
+            project::read_json(&project.state_dir().join(MEMORY_HASH_FILE)).unwrap();
+        assert!(!saved.contains_key("stale:pane"), "expired hash entry must be pruned on write: {saved:?}");
+
+        // Normal second call folds memory; explicit `--section memory` prints it!
+        let folded = digest_for_with_options(&coord_ctx, &project, "hp", &ContextOptions::default()).unwrap();
+        assert!(folded.text.contains("Memory index: unchanged"), "{}", folded.text);
+        let explicit = digest_for_with_options(
+            &coord_ctx,
+            &project,
+            "hp",
+            &ContextOptions { peek: false, full: false, sections: vec![ContextSection::Memory] },
+        )
+        .unwrap();
+        assert!(explicit.text.contains("keep me"), "{}", explicit.text);
+        assert!(!explicit.text.contains("Memory index: unchanged"), "{}", explicit.text);
     }
 }

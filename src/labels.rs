@@ -42,6 +42,7 @@ pub fn state_line(group: Group, thread: &Thread, live: &Live, now: jiff::Timesta
     let activity = live.self_report.as_ref().map(|r| r.activity.trim()).filter(|a| !a.is_empty());
     let pr = pr_number(&thread.pr).map(|n| format!("PR #{n}"));
     let fact = match group {
+        Group::WaitingOnYou if live.queued_blocked.is_some() => live.queued_blocked.clone(),
         Group::WaitingOnYou if !live.pane_exists => Some("pane closed".to_string()),
         Group::WaitingOnYou if thread.status == crate::thread::Status::Failed => Some("failed".to_string()),
         Group::WaitingOnYou if live.agent_state.as_deref() == Some("blocked") => Some("blocked".to_string()),
@@ -390,5 +391,12 @@ mod tests {
         assert_eq!(state_line(Group::WaitingOnYou, &thread, &with_msg, now), "needs you · error: FAILED_PRECONDITION (code 400)");
         let bare = Live { pane_exists: true, agent_state: Some("error".into()), ..Live::default() };
         assert_eq!(state_line(Group::WaitingOnYou, &thread, &bare, now), "needs you · error");
+
+        let blocked = Live {
+            pane_exists: false,
+            queued_blocked: Some("upstream t-0001 abandoned".into()),
+            ..Live::default()
+        };
+        assert_eq!(state_line(Group::WaitingOnYou, &thread, &blocked, now), "needs you · upstream t-0001 abandoned");
     }
 }

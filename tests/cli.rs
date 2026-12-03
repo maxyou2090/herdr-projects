@@ -76,7 +76,7 @@ fn context_prints_a_usable_prefix_in_a_scrubbed_environment() {
 }
 
 #[test]
-fn peek_records_nothing_and_context_records_seen_items() {
+fn peek_and_non_coordinator_shell_context_do_not_record_seen_items() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join("root");
     let root_arg = root.to_str().unwrap();
@@ -87,8 +87,13 @@ fn peek_records_nothing_and_context_records_seen_items() {
 
     assert!(hp(home.path(), &["--root", root_arg, "context", "demo", "--peek"]).status.success());
     assert!(!seen.exists());
-    assert!(hp(home.path(), &["--root", root_arg, "context", "demo"]).status.success());
-    assert!(std::fs::read_to_string(&seen).unwrap().contains("routine-r-1"));
+    // Outside a coordinator pane, `hp context` auto-peeks so scripts/thread
+    // agents never silently swallow coordinator nudges.
+    let out = hp(home.path(), &["--root", root_arg, "context", "demo"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Note: auto-peek"), "{stdout}");
+    assert!(!seen.exists());
 }
 
 #[test]

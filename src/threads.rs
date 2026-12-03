@@ -636,6 +636,7 @@ fn finish_placement(project: &Project, view: &SessionView, id: &str) -> Result<T
         t.error.clear();
         t.last_state.clear();
         t.last_state_change = project::now();
+        t.last_group = Group::Working.token().to_string();
     })?;
     report_thread_tokens(&view.herdr, &thread, &project.slug);
     Ok(thread)
@@ -1016,6 +1017,12 @@ pub struct ResolveArgs {
     pub skip_copy: bool,
     /// Remove the worktree even though the final copy was partial.
     pub discard_uncopied: bool,
+    /// Mark the thread as abandoned (`resolved_reason = "abandoned"`): blocks
+    /// downstream `--after` threads and never auto-ticks `TASKS.md`.
+    pub abandon: bool,
+    /// Mark the thread's work as delivered and auto-tick any unchecked
+    /// `TASKS.md` item linked to this thread.
+    pub done: bool,
 }
 
 pub fn resolve(ctx: &Ctx, slug: &str, id: &str, args: &ResolveArgs) -> Result<()> {
@@ -1045,6 +1052,9 @@ pub fn resolve(ctx: &Ctx, slug: &str, id: &str, args: &ResolveArgs) -> Result<()
     if record.status == Status::Resolved {
         bail!("{id} is already resolved; `sweep {slug}` cleans what is left of it");
     }
+    if args.abandon && args.done {
+        bail!("`--abandon` and `--done` cannot be used together");
+    }
     // The resolve starts here. Every item about this thread that already
     // exists is an event nobody can act on once it is resolved, so the end of
     // this function moves them to `inbox/done/`; what the resolve writes
@@ -1069,9 +1079,10 @@ pub fn resolve(ctx: &Ctx, slug: &str, id: &str, args: &ResolveArgs) -> Result<()
             }
         }
     }
+    let reason = if args.abandon { "abandoned" } else { "manual" };
     let resolved = thread::update(&project, id, |t| {
         t.status = Status::Resolved;
-        t.resolved_reason = "manual".into();
+        t.resolved_reason = reason.into();
         t.stray_agent.clear();
         t.prompt_pending = false;
     })?;
@@ -1088,11 +1099,23 @@ pub fn resolve(ctx: &Ctx, slug: &str, id: &str, args: &ResolveArgs) -> Result<()
             .to_string(),
     });
     let mut notes = cleaned.notes;
-    // Clean resolve (not Failed, no stray agent): best-effort auto-tick any
-    // unchecked TASKS.md item linked to this thread (`· <id>`).
-    if record.status == Status::Open && cleaned.stray.is_none() {
+    // On manual resolve, ONLY auto-tick linked TASKS.md items when the PR was
+    // merged or `--done` was explicitly passed, and never for queued, abandoned,
+    // non-Open, or stray-agent resolves. Otherwise remind about open tasks.
+    let should_tick_tasks = record.status == Status::Open
+        && !record.is_queued()
+        && !args.abandon
+        && cleaned.stray.is_none()
+        && (record.pr_state.eq_ignore_ascii_case("MERGED") || args.done);
+    if should_tick_tasks {
         for title in crate::tasks::done_by_thread(&project, id).unwrap_or_default() {
             notes.push(format!("ticked TASKS.md: \"{title}\""));
+        }
+    } else {
+        for title in crate::tasks::open_titles_by_thread(&project, id) {
+            notes.push(format!(
+                "task still open: \"{title}\" (run `hp task done {slug} \"{title}\"` if completed)"
+            ));
         }
     }
     // A resolved thread's earlier events are done with: archiving them keeps
@@ -1550,11 +1573,20 @@ pub fn rows(ctx: &Ctx, project: &Project) -> Vec<Row> {
     rows_with_view(project, session_view(ctx, project).as_ref())
 }
 
+/// Outcome of `thread unqueue`: the updated thread record plus any conflicting
+/// `Kind::Checkout` thread that deferred immediate placement.
+#[derive(Debug, Clone)]
+pub struct UnqueueResult {
+    pub thread: Thread,
+    pub conflict_id: Option<String>,
+    pub conflict_title: Option<String>,
+}
+
 /// `thread unqueue <slug> <id> [--cancel]`: drops `--after` dependencies on a
 /// queued thread (placing it right away when the session is reachable, or
 /// queuing it for immediate ticker placement), or cancels it cleanly before a
 /// terminal is ever opened.
-pub fn unqueue(ctx: &Ctx, slug: &str, id: &str, cancel: bool) -> Result<Thread> {
+pub fn unqueue(ctx: &Ctx, slug: &str, id: &str, cancel: bool) -> Result<UnqueueResult> {
     let project = Project::load(&ctx.root, slug)?;
     let record = thread::load(&project, id)?;
     if !record.is_queued() {
@@ -1577,7 +1609,7 @@ pub fn unqueue(ctx: &Ctx, slug: &str, id: &str, cancel: bool) -> Result<Thread> 
         };
         remove_legacy_queued_brief(&project, id);
         let _ = crate::inbox::done_for_thread(&project, id, &started);
-        return Ok(cancelled);
+        return Ok(UnqueueResult { thread: cancelled, conflict_id: None, conflict_title: None });
     }
 
     let unqueued = {
@@ -1595,13 +1627,31 @@ pub fn unqueue(ctx: &Ctx, slug: &str, id: &str, cancel: bool) -> Result<Thread> 
 
     if let Some(view) = session_view(ctx, &project) {
         match thread::claim_queued_placement(&project, id)? {
-            thread::QueuedClaim::Claimed(_) => {
-                return place_queued(ctx, &project, &view, id);
+            thread::QueuedClaim::Claimed(_) => match place_queued(ctx, &project, &view, id) {
+                Ok(placed) => return Ok(UnqueueResult { thread: placed, conflict_id: None, conflict_title: None }),
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    let _ = thread::update(&project, id, |t| {
+                        if t.status == Status::Starting {
+                            t.status = Status::Failed;
+                            t.prompt_pending = false;
+                            t.error = message.clone();
+                        }
+                    });
+                    return Err(err);
+                }
+            },
+            thread::QueuedClaim::CheckoutBusy { conflict_id, conflict_title } => {
+                return Ok(UnqueueResult {
+                    thread: unqueued,
+                    conflict_id: Some(conflict_id),
+                    conflict_title: Some(conflict_title),
+                });
             }
-            thread::QueuedClaim::CheckoutBusy { .. } | thread::QueuedClaim::Skipped => {}
+            thread::QueuedClaim::Skipped => {}
         }
     }
-    Ok(unqueued)
+    Ok(UnqueueResult { thread: unqueued, conflict_id: None, conflict_title: None })
 }
 
 /// The same rows from a session view the caller already has, so one digest
@@ -1639,8 +1689,22 @@ fn row(t: &Thread, all_threads: &[Thread], root: &Path, view: Option<&SessionVie
         };
         return Row { thread: t.clone(), group: Group::Resolved, note };
     }
-    if let Some(note) = t.queued_note_with(all_threads, now) {
-        return Row { thread: t.clone(), group: Group::Queued, note };
+    if let Some(mut note) = t.queued_note_with(all_threads, now) {
+        let upstream = thread::upstream_status_from(all_threads, &t.after);
+        let group = match &upstream {
+            thread::UpstreamStatus::Blocked(_) => Group::WaitingOnYou,
+            _ => Group::Queued,
+        };
+        if upstream == thread::UpstreamStatus::Ready
+            && let Some(conflict) = thread::checkout_conflict(t, all_threads)
+        {
+            if conflict.title.is_empty() {
+                note.push_str(&format!("; waiting on checkout {}", conflict.id));
+            } else {
+                note.push_str(&format!("; waiting on checkout {} (\"{}\")", conflict.id, conflict.title));
+            }
+        }
+        return Row { thread: t.clone(), group, note };
     }
     let Some(view) = view else {
         // Records are still printed; panes are not treated as gone.
@@ -1652,6 +1716,16 @@ fn row(t: &Thread, all_threads: &[Thread], root: &Path, view: Option<&SessionVie
     let group = thread::group(&fresh, &live, now);
     let note = if t.status == Status::Failed {
         format!("failed: {}", t.error)
+    } else if t.pane_id.is_empty() && t.prompt_pending {
+        if let Some(conflict) = thread::checkout_conflict(t, all_threads) {
+            if conflict.title.is_empty() {
+                format!("waiting on checkout {}", conflict.id)
+            } else {
+                format!("waiting on checkout {} (\"{}\")", conflict.id, conflict.title)
+            }
+        } else {
+            "waiting to place".to_string()
+        }
     } else if !live.pane_exists {
         "pane closed".to_string()
     } else if live.agent_state.as_deref() == Some("error") && !live.agent_status_msg.trim().is_empty() {
@@ -3097,6 +3171,12 @@ mod coordinator_caller_tests {
     fn queued_thread_row_shows_queued_after_note() {
         let root = tempfile::tempdir().unwrap();
         let now: jiff::Timestamp = "2026-12-01T12:00:00Z".parse().unwrap();
+        let upstream = Thread {
+            id: "t-0001".into(),
+            title: "Upstream".into(),
+            status: Status::Open,
+            ..Thread::default()
+        };
         let queued = Thread {
             id: "t-0002".into(),
             title: "Downstream".into(),
@@ -3105,9 +3185,177 @@ mod coordinator_caller_tests {
             after: vec!["t-0001".into()],
             ..Thread::default()
         };
-        let r = row(&queued, &[], root.path(), None, now);
-        assert_eq!(r.group, Group::Queued);
-        assert_eq!(r.note, "queued after t-0001 (missing)");
+        let waiting = row(&queued, &[upstream], root.path(), None, now);
+        assert_eq!(waiting.group, Group::Queued);
+        assert_eq!(waiting.note, "queued after t-0001 (open)");
+
+        // When upstream is missing/failed/cancelled/abandoned, row surfaces as WaitingOnYou.
+        let blocked = row(&queued, &[], root.path(), None, now);
+        assert_eq!(blocked.group, Group::WaitingOnYou);
+        assert_eq!(blocked.note, "queued after t-0001 (missing)");
+    }
+
+    #[test]
+    fn unqueue_place_error_marks_failed_and_checkout_busy_is_surfaced() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let repo_str = std::fs::canonicalize(repo.path()).unwrap().to_string_lossy().into_owned();
+        let now: jiff::Timestamp = "2026-12-01T12:00:00Z".parse().unwrap();
+
+        let core = crate::fake_hc::FakeCore::new();
+        let _coord = core.terminal("hpc-demo", &project.canonical_dir().to_string_lossy(), &[("hp_agent", "hpc-demo")]);
+        project
+            .update_coordinator(|c| {
+                c.pane_id = "hpc-demo".into();
+                c.agent_name = "hpc-demo".into();
+            })
+            .unwrap();
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.clone(), config_dir: home.path().join("cfg"), runner: &core, detached_ticker: false };
+
+        let upstream = thread::allocate(&project, |t| {
+            t.title = "Upstream".into();
+            t.status = Status::Open;
+        })
+        .unwrap();
+
+        // 1. unqueue place_queued error transitions Starting -> Failed instead of leaving Starting.
+        let bad = thread::allocate(&project, |t| {
+            t.title = "Bad repo".into();
+            t.kind = Kind::Worktree;
+            t.repo = "/nonexistent/repo/path/for/unqueue/test".into();
+            t.status = Status::Open;
+            t.prompt_pending = true;
+            t.after = vec![upstream.id.clone()];
+        })
+        .unwrap();
+        std::fs::write(thread::task_path(&project, &bad.id), "do work\n").unwrap();
+        assert!(unqueue(&ctx, "demo", &bad.id, false).is_err());
+        let failed = thread::load(&project, &bad.id).unwrap();
+        assert_eq!(failed.status, Status::Failed);
+        assert!(!failed.prompt_pending);
+        assert!(!failed.error.is_empty());
+
+        // 2. unqueue CheckoutBusy returns conflict_id/conflict_title and row surfaces it.
+        let active_checkout = thread::allocate(&project, |t| {
+            t.title = "Active checkout".into();
+            t.kind = Kind::Checkout;
+            t.repo = repo_str.clone();
+            t.status = Status::Open;
+            t.pane_id = "t1".into();
+        })
+        .unwrap();
+        let queued_checkout = thread::allocate(&project, |t| {
+            t.title = "Waiting checkout".into();
+            t.kind = Kind::Checkout;
+            t.repo = repo_str.clone();
+            t.status = Status::Open;
+            t.prompt_pending = true;
+            t.after = vec![upstream.id.clone()];
+        })
+        .unwrap();
+        let res = unqueue(&ctx, "demo", &queued_checkout.id, false).unwrap();
+        assert_eq!(res.conflict_id.as_deref(), Some(active_checkout.id.as_str()));
+        assert_eq!(res.conflict_title.as_deref(), Some("Active checkout"));
+
+        let view = session_view(&ctx, &project);
+        let all = thread::list(&project);
+        let busy_row = row(&res.thread, &all, &root, view.as_ref(), now);
+        assert!(busy_row.note.contains("waiting on checkout"), "{}", busy_row.note);
+        assert!(busy_row.note.contains(&active_checkout.id), "{}", busy_row.note);
+
+        // 3. Unplaced thread with prompt_pending (no checkout conflict) shows "waiting to place".
+        let unplaced = Thread {
+            id: "t-0099".into(),
+            status: Status::Open,
+            prompt_pending: true,
+            ..Thread::default()
+        };
+        let waiting_row = row(&unplaced, &[], &root, view.as_ref(), now);
+        assert_eq!(waiting_row.group, Group::Working);
+        assert_eq!(waiting_row.note, "waiting to place");
+    }
+
+    #[test]
+    fn resolve_abandon_and_safe_tasks_auto_tick() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let runner = crate::runner::fake::FakeRunner::new();
+        let ctx = Ctx { env: &env, root: root.clone(), config_dir: home.path().join("cfg"), runner: &runner, detached_ticker: false };
+
+        let t1 = thread::allocate(&project, |t| {
+            t.title = "Manual no done".into();
+            t.status = Status::Open;
+            t.pane_id = "t1".into();
+        })
+        .unwrap();
+        let t2 = thread::allocate(&project, |t| {
+            t.title = "Manual with done".into();
+            t.status = Status::Open;
+            t.pane_id = "t2".into();
+        })
+        .unwrap();
+        let t3 = thread::allocate(&project, |t| {
+            t.title = "Merged PR".into();
+            t.status = Status::Open;
+            t.pane_id = "t3".into();
+            t.pr_state = "MERGED".into();
+        })
+        .unwrap();
+        let t4 = thread::allocate(&project, |t| {
+            t.title = "Abandoned".into();
+            t.status = Status::Open;
+            t.pane_id = "t4".into();
+            t.pr_state = "MERGED".into();
+        })
+        .unwrap();
+        let t5 = thread::allocate(&project, |t| {
+            t.title = "Queued".into();
+            t.status = Status::Open;
+            t.prompt_pending = true;
+            t.after = vec![t1.id.clone()];
+        })
+        .unwrap();
+
+        let tasks_path = project.dir().join("TASKS.md");
+        std::fs::write(
+            &tasks_path,
+            format!(
+                "# Tasks\n\n## Backlog\n- [ ] Task 1 · {}\n- [ ] Task 2 · {}\n- [ ] Task 3 · {}\n- [ ] Task 4 · {}\n- [ ] Task 5 · {}\n",
+                t1.id, t2.id, t3.id, t4.id, t5.id
+            ),
+        )
+        .unwrap();
+
+        // 1. Plain resolve without --done or MERGED leaves Task 1 unchecked.
+        resolve(&ctx, "demo", &t1.id, &ResolveArgs { skip_copy: true, ..ResolveArgs::default() }).unwrap();
+        let md = std::fs::read_to_string(&tasks_path).unwrap();
+        assert!(md.contains(&format!("- [ ] Task 1 · {}", t1.id)), "{md}");
+
+        // 2. Resolve with --done ticks Task 2.
+        resolve(&ctx, "demo", &t2.id, &ResolveArgs { skip_copy: true, done: true, ..ResolveArgs::default() }).unwrap();
+        let md = std::fs::read_to_string(&tasks_path).unwrap();
+        assert!(md.contains(&format!("- [x] Task 2 · {}", t2.id)), "{md}");
+
+        // 3. Resolve with pr_state == MERGED ticks Task 3.
+        resolve(&ctx, "demo", &t3.id, &ResolveArgs { skip_copy: true, ..ResolveArgs::default() }).unwrap();
+        let md = std::fs::read_to_string(&tasks_path).unwrap();
+        assert!(md.contains(&format!("- [x] Task 3 · {}", t3.id)), "{md}");
+
+        // 4. Resolve with --abandon writes resolved_reason = "abandoned" and never ticks Task 4.
+        resolve(&ctx, "demo", &t4.id, &ResolveArgs { skip_copy: true, abandon: true, ..ResolveArgs::default() }).unwrap();
+        assert_eq!(thread::load(&project, &t4.id).unwrap().resolved_reason, "abandoned");
+        let md = std::fs::read_to_string(&tasks_path).unwrap();
+        assert!(md.contains(&format!("- [ ] Task 4 · {}", t4.id)), "{md}");
+
+        // 5. Resolve on a queued thread never ticks Task 5 even with --done.
+        resolve(&ctx, "demo", &t5.id, &ResolveArgs { skip_copy: true, done: true, ..ResolveArgs::default() }).unwrap();
+        let md = std::fs::read_to_string(&tasks_path).unwrap();
+        assert!(md.contains(&format!("- [ ] Task 5 · {}", t5.id)), "{md}");
     }
 
     #[test]
@@ -3213,7 +3461,7 @@ mod coordinator_caller_tests {
         assert_eq!(reopened.last_group, Group::Queued.token());
 
         // `unqueue` drops `--after` so it launches without waiting.
-        let unqueued = unqueue(&ctx, "demo", &q1.id, false).unwrap();
+        let unqueued = unqueue(&ctx, "demo", &q1.id, false).unwrap().thread;
         assert!(unqueued.after.is_empty());
         assert!(unqueued.prompt_pending);
         assert_eq!(unqueued.status, Status::Open);
@@ -3226,7 +3474,7 @@ mod coordinator_caller_tests {
             t.after = vec![upstream.id.clone()];
         })
         .unwrap();
-        let cancelled = unqueue(&ctx, "demo", &q2.id, true).unwrap();
+        let cancelled = unqueue(&ctx, "demo", &q2.id, true).unwrap().thread;
         assert_eq!(cancelled.status, Status::Resolved);
         assert_eq!(cancelled.resolved_reason, "cancelled while queued");
         assert!(!cancelled.prompt_pending);
