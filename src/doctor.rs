@@ -743,7 +743,6 @@ fn stale_sessions_line(
     fix: bool,
 ) -> Option<(Option<bool>, String)> {
     let mut problems: Vec<String> = Vec::new();
-    let mut stale_lanes: Vec<String> = Vec::new();
     if let Some(registry) = crate::lanes::Registry::load(project) {
         for lane in &registry.lanes {
             let target = profile_kind(config, &lane.profile).or_else(|| default_kind.map(str::to_string));
@@ -751,11 +750,9 @@ fn stale_sessions_line(
                 && let Some(reason) = stale_session_reason(&lane.agent_session, &lane.agent_session_kind, kind)
             {
                 problems.push(format!("lane `{}`: {reason}", lane.id));
-                stale_lanes.push(lane.id.clone());
             }
         }
     }
-    let mut stale_coordinator = false;
     if let Some(record) = project::read_json::<project::Coordinator>(&project.state_dir().join("coordinator.json")) {
         let target = profile_kind(config, &record.profile)
             .or_else(|| (!record.agent.is_empty()).then(|| crate::agents::canonical_kind(&record.agent).to_string()))
@@ -764,7 +761,6 @@ fn stale_sessions_line(
             && let Some(reason) = stale_session_reason(&record.agent_session, &record.agent_session_kind, kind)
         {
             problems.push(format!("coordinator.json: {reason}"));
-            stale_coordinator = true;
         }
     }
     if problems.is_empty() {
@@ -773,27 +769,54 @@ fn stale_sessions_line(
     if !fix {
         return Some((None, format!("{}; `doctor --fix` clears stale session ids", problems.join("; "))));
     }
-    if !stale_lanes.is_empty()
-        && let Err(error) = crate::lanes::Registry::update(project, |registry| {
-            for lane in &mut registry.lanes {
-                if stale_lanes.iter().any(|id| id == &lane.id) {
-                    lane.agent_session.clear();
-                    lane.agent_session_kind.clear();
-                }
+    // Re-read and re-verify both files under a single project lock so a valid
+    // session id refreshed by the ticker after the initial check is never
+    // clobbered, and `lanes.json` and `coordinator.json` stay in sync.
+    let _lock = match project.lock() {
+        Ok(lock) => lock,
+        Err(error) => {
+            return Some((Some(false), format!("could not lock project to clear stale sessions ({error:#}): {}", problems.join("; "))));
+        }
+    };
+    let mut cleared: Vec<String> = Vec::new();
+    if let Some(mut registry) = crate::lanes::Registry::load(project) {
+        let mut changed = false;
+        for lane in &mut registry.lanes {
+            let target = profile_kind(config, &lane.profile).or_else(|| default_kind.map(str::to_string));
+            if let Some(kind) = target.as_deref()
+                && let Some(reason) = stale_session_reason(&lane.agent_session, &lane.agent_session_kind, kind)
+            {
+                cleared.push(format!("lane `{}`: {reason}", lane.id));
+                lane.agent_session.clear();
+                lane.agent_session_kind.clear();
+                changed = true;
             }
-        })
-    {
-        return Some((Some(false), format!("could not clear stale lane sessions ({error:#}): {}", problems.join("; "))));
+        }
+        if changed && let Err(error) = registry.save(project) {
+            return Some((Some(false), format!("could not clear stale lane sessions ({error:#}): {}", cleared.join("; "))));
+        }
     }
-    if stale_coordinator
-        && let Err(error) = project.update_coordinator(|record| {
-            record.agent_session.clear();
-            record.agent_session_kind.clear();
-        })
-    {
-        return Some((Some(false), format!("could not clear stale coordinator session ({error:#}): {}", problems.join("; "))));
+    let coord_path = project.state_dir().join("coordinator.json");
+    if let Some(record) = project::read_json::<project::Coordinator>(&coord_path) {
+        let target = profile_kind(config, &record.profile)
+            .or_else(|| (!record.agent.is_empty()).then(|| crate::agents::canonical_kind(&record.agent).to_string()))
+            .or_else(|| default_kind.map(str::to_string));
+        if let Some(kind) = target.as_deref()
+            && let Some(reason) = stale_session_reason(&record.agent_session, &record.agent_session_kind, kind)
+        {
+            if let Err(error) = project.update_coordinator_locked(|current| {
+                current.agent_session.clear();
+                current.agent_session_kind.clear();
+            }) {
+                return Some((Some(false), format!("could not clear stale coordinator session ({error:#}): {reason}")));
+            }
+            cleared.push(format!("coordinator.json: {reason}"));
+        }
     }
-    Some((Some(true), format!("fixed: cleared stale session ids ({})", problems.join("; "))))
+    if cleared.is_empty() {
+        return None;
+    }
+    Some((Some(true), format!("fixed: cleared stale session ids ({})", cleared.join("; "))))
 }
 
 /// The coordinators of one project, as its `project <slug>` line names them:
@@ -1564,5 +1587,51 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:#?}");
         assert!(notes[0].starts_with("sweep (c-2): "), "{}", notes[0]);
         assert!(notes[0].contains("skipped: no coordinator (3 run(s))"), "{}", notes[0]);
+    }
+
+    #[test]
+    fn doctor_fix_re_verifies_stale_sessions_under_lock_and_preserves_valid_lanes() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project::create(dir.path(), "demo", vec![]).unwrap();
+        let valid_agy = "cdc0a506-f69e-4fa1-85e6-714da113562b";
+        let stale_pi = "01a1fc05-6265-740e-b957-dd416decd412";
+
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+        crate::lanes::Registry::update(&project, |reg| {
+            reg.lanes[0].profile = "agy".into();
+            reg.lanes[0].agent_session = stale_pi.into();
+            reg.lanes[0].agent_session_kind = "pi".into();
+            reg.lanes.push(crate::lanes::Lane {
+                id: "c-2".into(),
+                name: "valid".into(),
+                label: "valid".into(),
+                profile: "agy".into(),
+                agent_session: valid_agy.into(),
+                agent_session_kind: "agy".into(),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+        project
+            .update_coordinator(|c| {
+                c.profile = "agy".into();
+                c.agent = "agy".into();
+                c.agent_session = stale_pi.into();
+                c.agent_session_kind = "pi".into();
+            })
+            .unwrap();
+
+        let config = crate::profiles::Config::default();
+        let (mark, detail) = stale_sessions_line(&project, &config, Some("agy"), true).expect("stale c-1 and coordinator.json must be cleared");
+        assert_eq!(mark, Some(true));
+        assert!(detail.contains("lane `c-1`"), "{detail}");
+        assert!(detail.contains("coordinator.json"), "{detail}");
+
+        let reg = crate::lanes::Registry::load(&project).unwrap();
+        assert_eq!(reg.lanes[0].agent_session, "", "stale c-1 session cleared");
+        assert_eq!(reg.lanes[1].agent_session, valid_agy, "valid c-2 agy session preserved");
+        assert_eq!(reg.lanes[1].agent_session_kind, "agy");
+        let coord = project::read_json::<project::Coordinator>(&project.state_dir().join("coordinator.json")).unwrap();
+        assert_eq!(coord.agent_session, "", "stale coordinator.json session cleared");
     }
 }

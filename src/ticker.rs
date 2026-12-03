@@ -2285,6 +2285,7 @@ fn tick_cheap_body(
     // The coordinators: every agent in the project folder. Nothing is
     // launched or primed here; `open` starts them and AGENTS.md primes them.
     let previous = coordinator::live(project);
+    let baseline_registry = crate::lanes::Registry::load(project);
     let now_text = project::now();
     timings.stage(slug, "discover");
     let coordinators = coordinator::discover(project, &record, &previous, &agents, &now_text);
@@ -2293,9 +2294,9 @@ fn tick_cheap_body(
     }
     // §4.1 rule 2's hint: every open lane whose coordinator this tick resolved
     // gets its pane, native session and `last_active` refreshed, under the
-    // project lock and as a read-modify-write so another lane's concurrent
-    // update is never dropped.
-    crate::lanes::refresh_instances(project, &coordinators, &now_text)?;
+    // project lock and verified against the pre-discover baseline so a
+    // concurrent `open`, `lane assign`, or `doctor --fix` is never clobbered.
+    crate::lanes::refresh_instances_verified(project, &coordinators, baseline_registry.as_ref(), &now_text)?;
     let ambiguous = crate::lanes::ambiguous_panes(project, &record, &agents);
     // The primary pane's native session id, for a later resume by `open`.
     // `record` is the default lane's view, so a pane the resolver filed under
@@ -2311,8 +2312,18 @@ fn tick_cheap_body(
             || primary.agent != record.agent
             || (!primary.agent.is_empty() && record.agent_session_kind != primary.agent))
     {
+        let (sampled_pane, sampled_profile) = (record.pane_id.clone(), record.profile.clone());
         let (session_id, kind) = (primary.agent_session.clone(), primary.agent.clone());
         project.update_coordinator(|c| {
+            // Re-verify inside the project lock: if `open`, `lane assign`, or
+            // a profile switch rebound the default coordinator while this tick
+            // was running, discard this stale snapshot.
+            if c.pane_id != sampled_pane {
+                return;
+            }
+            if !sampled_profile.is_empty() && !c.profile.is_empty() && c.profile != sampled_profile {
+                return;
+            }
             c.agent_session = session_id;
             if !kind.is_empty() {
                 c.agent_session_kind = kind.clone();

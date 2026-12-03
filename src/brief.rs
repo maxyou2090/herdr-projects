@@ -220,3 +220,65 @@ fn give_up(project: &Project, t: &mut Thread, why: &str) -> Result<Outcome> {
 fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf29ce484222325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{Agent, Core, L_AGENT, L_KIND};
+
+    #[test]
+    fn brief_recovers_from_agy_error_state_when_composer_is_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = crate::project::create(dir.path(), "demo", vec![]).unwrap();
+        let fake = crate::fake_hc::FakeCore::new();
+        let term = fake.terminal("hp-demo-t1", dir.path().to_str().unwrap(), &[(L_AGENT, "t-0001"), (L_KIND, "agy")]);
+        fake.set_status(&term.name, "error");
+        let herdr = Core::new("hc", "", &fake);
+
+        let mut t = thread::allocate(&project, |t| {
+            t.pane_id = term.name.clone();
+            t.agent = "agy".into();
+            t.prompt_pending = true;
+        })
+        .unwrap();
+
+        let agent = Agent {
+            pane_id: term.name.clone(),
+            name: t.id.clone(),
+            agent: "agy".into(),
+            agent_status: "error".into(),
+            interactive_ready: true,
+            ..Default::default()
+        };
+
+        // 1. Error modal without composer on screen => Waiting (never types blindly).
+        fake.set_screen(&term.name, "API error: rate limited\n");
+        let out = deliver(&project, &herdr, &t, &agent, Sender::Manual).unwrap();
+        assert!(matches!(out, Outcome::Waiting(ref why) if why.contains("input box is not on screen")), "got {out:?}");
+        assert!(!fake.calls.borrow().iter().any(|c| c.contains(" send ")), "must not send without composer");
+
+        // 2. Trust screen while in error => TrustScreen.
+        fake.set_screen(&term.name, "Do you trust the contents of this project?\n\n> Yes, I trust this folder\n");
+        let out = deliver(&project, &herdr, &t, &agent, Sender::Manual).unwrap();
+        assert!(matches!(out, Outcome::TrustScreen(_)), "got {out:?}");
+
+        // 3. Empty agy composer visible while in error => delivers brief cleanly!
+        let rule = "─".repeat(60);
+        fake.set_screen(&term.name, &format!("⚠ Network error\n\n{rule}\n>\n{rule}\n? for shortcuts\n"));
+        let out = deliver(&project, &herdr, &t, &agent, Sender::Manual).unwrap();
+        assert_eq!(out, Outcome::Delivered);
+        assert!(fake.calls.borrow().iter().any(|c| c.contains(" send ")), "must send brief when composer is empty");
+
+        // 4. Retry when brief was left in the box while still in error => presses Enter.
+        t = thread::update(&project, &t.id, |r| {
+            r.brief_attempts = 1;
+            r.prompt_pending = true;
+        })
+        .unwrap();
+        let brief_line = marker(&project.slug, &t.id);
+        fake.set_screen(&term.name, &format!("{rule}\n> {brief_line}\n{rule}\n"));
+        let out = deliver(&project, &herdr, &t, &agent, Sender::Manual).unwrap();
+        assert!(matches!(out, Outcome::Waiting(ref why) if why.contains("pressed Enter")), "got {out:?}");
+        assert!(fake.calls.borrow().iter().any(|c| c.contains(" keys ") && c.contains("enter")));
+    }
+}

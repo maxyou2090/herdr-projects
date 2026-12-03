@@ -245,6 +245,10 @@ pub struct State {
     /// runaway turn running).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub interrupted_turns: BTreeMap<String, u64>,
+    /// coordinator pane id -> bounded retry counter when `hc interrupt`
+    /// returned `still_working` or `unknown` on the current turn.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interrupt_attempts: BTreeMap<String, InterruptAttempt>,
     /// coordinator pane id -> the last look the ticker took at that pane's
     /// screen ([`interrupt_long_turns`]): the fingerprint, when it started
     /// standing, and when each of this turn's commands ran. Written only for a
@@ -336,6 +340,19 @@ impl Turn {
     fn longest_today(&self, today: &str) -> i64 {
         if self.day == today { self.longest } else { 0 }
     }
+}
+
+/// Maximum unconfirmed `hc interrupt` (`still_working` / `unknown`) retries on
+/// a single coordinator turn before locking the turn against further attempts.
+const INTERRUPT_MAX_ATTEMPTS: u32 = 3;
+
+/// Per-pane retry counter when `hc interrupt` reports `still_working` or
+/// `unknown` on a stuck coordinator turn.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InterruptAttempt {
+    pub turn: u64,
+    pub count: u32,
 }
 
 /// The ticker's last look at one coordinator pane's screen: what the text
@@ -624,6 +641,7 @@ pub fn interrupt_long_turns(project: &Project, state: &mut State, settings: &Set
     // A pane that is gone keeps no record of a turn: its id can be reused by a
     // later coordinator, and that one's turns are its own.
     state.interrupted_turns.retain(|pane, _| coordinators.iter().any(|c| &c.pane_id == pane));
+    state.interrupt_attempts.retain(|pane, _| coordinators.iter().any(|c| &c.pane_id == pane));
     state.screens.retain(|pane, _| coordinators.iter().any(|c| &c.pane_id == pane));
     let split = crate::lanes::split_in_use(project);
     for pane in coordinators {
@@ -703,9 +721,35 @@ pub fn interrupt_long_turns(project: &Project, state: &mut State, settings: &Set
             continue;
         };
         match hc.interrupt(&pane.pane_id) {
-            Ok(()) => {
+            Ok(outcome) if outcome.confirmed_stopped() => {
                 state.interrupted_turns.insert(pane.pane_id.clone(), pane.state_change_seq);
+                state.interrupt_attempts.remove(&pane.pane_id);
                 stops.stopped.push(Interrupted { pane: pane.pane_id.clone(), secs, cause });
+            }
+            Ok(outcome) => {
+                // `still_working` or `unknown`: do not claim stopped or lock
+                // the turn after a single unconfirmed Escape. Retry up to
+                // `INTERRUPT_MAX_ATTEMPTS` times for the same turn, then stop
+                // retrying that turn so we never spam Escape indefinitely.
+                let label = match outcome {
+                    crate::core::InterruptOutcome::StillWorking => "still_working",
+                    _ => "unknown",
+                };
+                let attempts = state.interrupt_attempts.entry(pane.pane_id.clone()).or_default();
+                if attempts.turn != pane.state_change_seq {
+                    attempts.turn = pane.state_change_seq;
+                    attempts.count = 0;
+                }
+                attempts.count += 1;
+                if attempts.count >= INTERRUPT_MAX_ATTEMPTS {
+                    state.interrupted_turns.insert(pane.pane_id.clone(), pane.state_change_seq);
+                }
+                stops.errors.push(anyhow::anyhow!(
+                    "interrupt {} after {} reported `{label}` (attempt {}/{INTERRUPT_MAX_ATTEMPTS})",
+                    pane.pane_id,
+                    turn_text(secs),
+                    attempts.count
+                ));
             }
             // Recorded as a failure and retried on a later tick: the pane may
             // be at its last breath, and a stop that never happened must not
@@ -6822,6 +6866,63 @@ Error ID: fda4d8bc-5638-4d31-8ab2-c9d8196b2598-96
         let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:02:00Z"));
         assert!(out.notes.iter().any(|n| n.contains(&format!("dismissed agy feedback survey on pane {surv_pane}"))), "{out:?}");
         assert_eq!(core.calls.borrow().iter().filter(|c| c.contains(&format!("keys {surv_pane} -- 0"))).count(), 1);
+    }
+
+    #[test]
+    fn interrupt_long_turns_retries_still_working_up_to_cap_without_claiming_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let core = crate::fake_hc::FakeCore::new();
+        let term = core.terminal("hp-demo-1", project.dir().to_str().unwrap(), &[("hp_agent", "hpc-demo"), ("hp_kind", "agy")]);
+        core.set_status(&term.name, "working");
+        core.set_turn(&term.name, 7);
+        core.set_screen(&term.name, "waiting on network...\n");
+        core.set_interrupt_outcome(&term.name, Some("still_working"));
+        let hc = crate::core::Core::new("hc", "", &core);
+
+        let mut state = State::default();
+        state.coordinator_turns.insert(
+            term.name.clone(),
+            Turn { since: "2026-11-21T07:00:00Z".into(), longest: 0, day: "2026-11-21".into() },
+        );
+        let pane = crate::coordinator::LivePane {
+            pane_id: term.name.clone(),
+            agent: "agy".into(),
+            agent_status: "working".into(),
+            state_change_seq: 7,
+            pair_since: "2026-11-21T07:00:00Z".into(),
+            ..Default::default()
+        };
+        let settings = Settings::default();
+
+        // Prime screen watch, then advance past limit + stuck window.
+        let _ = interrupt_long_turns(&project, &mut state, &settings, &hc, std::slice::from_ref(&pane), at("2026-11-21T07:45:00Z"));
+
+        // Attempt 1: `still_working` -> NOT in `stopped`, NOT locked in `interrupted_turns`.
+        let s1 = interrupt_long_turns(&project, &mut state, &settings, &hc, std::slice::from_ref(&pane), at("2026-11-21T07:56:00Z"));
+        assert!(s1.stopped.is_empty(), "still_working must not claim stopped: {s1:?}");
+        assert_eq!(s1.errors.len(), 1);
+        assert!(s1.errors[0].to_string().contains("still_working"), "{:?}", s1.errors);
+        assert!(!state.interrupted_turns.contains_key(&term.name), "must not lock turn after 1st still_working");
+
+        // Attempt 2: still `still_working` -> retried, still not locked.
+        let s2 = interrupt_long_turns(&project, &mut state, &settings, &hc, std::slice::from_ref(&pane), at("2026-11-21T07:56:15Z"));
+        assert!(s2.stopped.is_empty());
+        assert_eq!(s2.errors.len(), 1);
+        assert!(!state.interrupted_turns.contains_key(&term.name), "must not lock turn after 2nd still_working");
+
+        // Attempt 3 (cap): still `still_working` -> locks turn so we stop spamming Escape.
+        let s3 = interrupt_long_turns(&project, &mut state, &settings, &hc, std::slice::from_ref(&pane), at("2026-11-21T07:56:30Z"));
+        assert!(s3.stopped.is_empty());
+        assert_eq!(s3.errors.len(), 1);
+        assert_eq!(state.interrupted_turns.get(&term.name), Some(&7), "cap locks the turn");
+
+        // Attempt 4: skipped because turn is now capped.
+        let before = core.calls.borrow().iter().filter(|c| c.contains(" interrupt ")).count();
+        let s4 = interrupt_long_turns(&project, &mut state, &settings, &hc, std::slice::from_ref(&pane), at("2026-11-21T07:56:45Z"));
+        assert!(s4.stopped.is_empty() && s4.errors.is_empty());
+        let after = core.calls.borrow().iter().filter(|c| c.contains(" interrupt ")).count();
+        assert_eq!(before, after, "capped turn must not send more interrupts");
     }
 }
 

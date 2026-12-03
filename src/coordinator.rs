@@ -1550,8 +1550,10 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
     if let Some((_, fresh_args)) = &fresh {
         args.extend(fresh_args.iter().cloned());
     }
-    if here.is_some() || reusable.is_some() {
-        let _ = herdr.clear_labels(&record.pane_id, &[crate::core::L_SESSION]);
+    if (here.is_some() || reusable.is_some())
+        && let Err(error) = herdr.clear_labels(&record.pane_id, &[crate::core::L_SESSION])
+    {
+        eprintln!("hp: warning: could not clear stale {} on {}: {error}", crate::core::L_SESSION, record.pane_id);
     }
     if here.is_some() {
         let _ = herdr.set_labels(
@@ -1850,6 +1852,28 @@ pub fn prompt_to(ctx: &Ctx, slug: &str, text: &str, lane: Option<&str>) -> Resul
         }
     };
     let target = target.with_context(|| missing)?;
+    let kind = if target.agent.is_empty() { record.agent.as_str() } else { target.agent.as_str() };
+    let screen = view.herdr.agent_screen(&target.pane_id).map_err(|error| anyhow::anyhow!("{error}"))?;
+    // Herdr may read a trust screen as idle; Enter there would accept it.
+    if let Some(phrase) = crate::trust_screen::detect(kind, &screen) {
+        let by_user = project.safety(&ctx.config_dir).map(|s| s.trust_screens == crate::safety::USER).unwrap_or(true);
+        bail!("{}", crate::safety::trust_refusal(&project.slug, &target.pane_id, phrase, by_user));
+    }
+    if crate::prompt_box::check(kind, &screen) == crate::prompt_box::Draft::Typed {
+        bail!(
+            "draft_in_box: coordinator pane {} holds text someone typed; not sending, so it is not merged into their prompt. Try again once it is empty",
+            target.pane_id
+        );
+    }
+    if target.agent_status == "error"
+        && crate::prompt_box::knows(kind)
+        && crate::prompt_box::check(kind, &screen) != crate::prompt_box::Draft::Empty
+    {
+        bail!(
+            "coordinator pane {} is in error and its input box is not ready for a prompt right now",
+            target.pane_id
+        );
+    }
     view.herdr.agent_prompt(&target.pane_id, text).map_err(|e| anyhow::anyhow!("{e}"))?;
     println!("sent to the coordinator in pane {} (agent was {})", target.pane_id, target.agent_status);
     Ok(())
@@ -5379,5 +5403,66 @@ mod default_line_tests {
         .unwrap();
         assert!(explicit.text.contains("keep me"), "{}", explicit.text);
         assert!(!explicit.text.contains("Memory index: unchanged"), "{}", explicit.text);
+    }
+
+    #[test]
+    fn coordinator_prompt_refuses_trust_screen_typed_draft_and_unready_error_box() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        let proj_dir = project.dir().to_string_lossy().into_owned();
+        let fake = crate::fake_hc::FakeCore::new();
+        let term = fake.terminal(
+            "hp-demo-1",
+            &proj_dir,
+            &[
+                (crate::core::L_AGENT, "hpc-demo"),
+                (crate::core::L_KIND, "agy"),
+                (crate::labels::PROJECT_TOKEN, "demo"),
+            ],
+        );
+        fake.set_status(&term.name, "idle");
+        project
+            .update_coordinator(|c| {
+                c.pane_id = term.name.clone();
+                c.agent_name = "hpc-demo".into();
+                c.agent = "agy".into();
+                c.cwd = proj_dir.clone();
+            })
+            .unwrap();
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let ctx = Ctx {
+            env: &env,
+            root,
+            config_dir: home.path().join("cfg"),
+            runner: &fake,
+            detached_ticker: false,
+        };
+
+        // 1. Trust screen reported as `idle` => refused, no `hc send`.
+        fake.set_screen(&term.name, "Do you trust the contents of this project?\n\n> Yes, I trust this folder\n");
+        let err = prompt(&ctx, "demo", "hello").unwrap_err().to_string();
+        assert!(err.contains("trust"), "must refuse trust screen: {err}");
+        assert!(!fake.calls.borrow().iter().any(|c| c.contains(" send ")));
+
+        // 2. Typed draft in `agy` input box => refused with `draft_in_box`.
+        let rule = "─".repeat(60);
+        fake.set_screen(&term.name, &format!("{rule}\n> half typed user draft\n{rule}\n"));
+        let err = prompt(&ctx, "demo", "hello").unwrap_err().to_string();
+        assert!(err.contains("draft_in_box"), "must refuse typed draft: {err}");
+        assert!(!fake.calls.borrow().iter().any(|c| c.contains(" send ")));
+
+        // 3. `error` state without an empty composer => refused.
+        fake.set_status(&term.name, "error");
+        fake.set_screen(&term.name, "API error modal\n");
+        let err = prompt(&ctx, "demo", "hello").unwrap_err().to_string();
+        assert!(err.contains("input box is not ready"), "must refuse unready error screen: {err}");
+        assert!(!fake.calls.borrow().iter().any(|c| c.contains(" send ")));
+
+        // 4. `error` state WITH an empty `agy` composer => sends cleanly.
+        fake.set_screen(&term.name, &format!("⚠ Network error\n\n{rule}\n>\n{rule}\n? for shortcuts\n"));
+        prompt(&ctx, "demo", "hello").unwrap();
+        assert!(fake.calls.borrow().iter().any(|c| c.contains(" send ") && c.contains("hello")));
     }
 }
