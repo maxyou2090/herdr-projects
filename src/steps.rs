@@ -318,6 +318,10 @@ pub struct Screen {
     pub hash: u64,
     /// When `hash` was first seen, UTC. Empty until the first tick records one.
     pub since: String,
+    /// When the screen was last read by [`interrupt_long_turns`], UTC. Used to
+    /// throttle screen reads before `limit - REPEAT_WINDOW_SECS`.
+    #[serde(default)]
+    pub last_read: String,
     /// core's `turn` this record belongs to. A different turn starts the record
     /// again: its fingerprint and its sightings are the previous turn's work.
     pub turn: u64,
@@ -517,6 +521,12 @@ pub const REPEAT_COMMANDS: u32 = 3;
 /// minutes is a coordinator coming back to a command it already used.
 pub const REPEAT_WINDOW_SECS: i64 = 180;
 
+/// Minimum interval between `hc read` calls for a working coordinator turn
+/// before it enters the final [`REPEAT_WINDOW_SECS`] before `limit`: avoids
+/// reading every coordinator screen every 15s during ordinary turns while still
+/// keeping the 10-minute stuck-screen baseline accurate.
+pub const SCREEN_THROTTLE_SECS: i64 = 150;
+
 /// How much of a command the log carries. A terminal line is wider than a log
 /// line, and a mongo pipeline can be hundreds of characters: enough to name the
 /// command, not enough to bury the rest of the tick.
@@ -606,6 +616,17 @@ pub fn interrupt_long_turns(project: &Project, state: &mut State, settings: &Set
         if secs < limit.saturating_sub(watch_lead) {
             continue;
         }
+        // Before the repeat-detection window (`limit - REPEAT_WINDOW_SECS`),
+        // throttle screen reads to every `SCREEN_THROTTLE_SECS` once this turn
+        // has its initial baseline, instead of reading every 15s tick.
+        if secs < limit.saturating_sub(REPEAT_WINDOW_SECS)
+            && let Some(prev) = state.screens.get(&pane.pane_id)
+            && prev.turn == pane.state_change_seq
+            && !prev.last_read.is_empty()
+            && crate::thread::seconds_since(&prev.last_read, now) < SCREEN_THROTTLE_SECS
+        {
+            continue;
+        }
         // Read before the limit is applied: "unchanged for ten minutes" only
         // means something if the screen was watched from the start of the
         // turn, and a pane first seen past its limit would be judged on a
@@ -686,9 +707,16 @@ fn watch_screen<'a>(state: &'a mut State, pane: &crate::coordinator::LivePane, s
             .into_iter()
             .map(|(key, (times, line, wait))| (key, Repeat { seen: times, sightings: Vec::new(), line, wait }))
             .collect();
-        *entry = Screen { hash, since: now.to_string(), turn: pane.state_change_seq, repeats };
+        *entry = Screen {
+            hash,
+            since: now.to_string(),
+            last_read: now.to_string(),
+            turn: pane.state_change_seq,
+            repeats,
+        };
         return entry;
     }
+    entry.last_read = now.to_string();
     if entry.hash != hash {
         entry.hash = hash;
         entry.since = now.to_string();
@@ -1345,15 +1373,39 @@ pub fn audit_items(
     let mut active_subjects: BTreeSet<(&str, String)> = BTreeSet::new();
     for finding in &run.found {
         let subject = finding.subject();
+        let is_coord_lost_finding = matches!(
+            finding.kind,
+            crate::audit::COORDINATOR_TERMINAL_FINISHED | crate::audit::COORDINATOR_LABELS_MISSING
+        );
         let is_non_default_coord = split
             && !finding.lane.is_empty()
             && finding.lane != default_lane
-            && matches!(
-                finding.kind,
-                crate::audit::COORDINATOR_TERMINAL_FINISHED | crate::audit::COORDINATOR_LABELS_MISSING
-            );
+            && is_coord_lost_finding;
         if is_non_default_coord && !lane_has_work(project, &finding.lane, &all_threads) {
             continue;
+        }
+        if is_coord_lost_finding {
+            let finding_lane = if finding.lane.is_empty() {
+                default_lane.as_str()
+            } else {
+                finding.lane.as_str()
+            };
+            let has_unhandled_coord_item = inbox::unhandled_in(project, &default_lane).iter().any(|item| {
+                item.kind == "coordinator"
+                    && if finding_lane == default_lane {
+                        item.summary.contains(&format!("Lane {finding_lane}'s"))
+                            || !item.summary.contains("--lane ")
+                    } else {
+                        item.summary.contains(&format!("--lane {finding_lane}"))
+                            || item.summary.contains(&format!("Lane {finding_lane}'s"))
+                    }
+            }) || (finding_lane != default_lane
+                && inbox::unhandled_in(project, finding_lane)
+                    .iter()
+                    .any(|item| item.kind == "coordinator"));
+            if state.coordinator_lost.contains_key(finding_lane) || has_unhandled_coord_item {
+                continue;
+            }
         }
         active_subjects.insert((finding.kind, subject.clone()));
         if state.audited.get(&subject).map(String::as_str) == Some(finding.kind) {
@@ -2397,28 +2449,32 @@ fn merged_thread_may_resolve(t: &Thread, seen: &str, now: jiff::Timestamp) -> bo
     reported_since || now.as_second() - seen.as_second() >= MERGE_GRACE_SECS
 }
 
+/// Short TTL for negative (disjoint/empty) `other_pr_open` cache entries so
+/// merge-grace windows do not fire `gh pr list` every 15s while still picking
+/// up newly opened follow-up PRs within a minute.
+const NEGATIVE_PR_TTL_SECS: i64 = 60;
+
 /// Whether a pull request the thread's report names, other than its tracked
 /// one, is open and was opened by the `gh` user. A `gh` failure counts as
-/// open: the next pass asks again. Results are cached per `(host, repo)` in
-/// `memory` for [`PR_INTERVAL_SECS`] so `resolve_merged` does not call
-/// `gh pr list` every 15s.
+/// open: the next pass asks again. Positive results are cached per `(host, repo)`
+/// in `memory` for [`PR_INTERVAL_SECS`], while negative results use a shorter
+/// [`NEGATIVE_PR_TTL_SECS`] TTL plus same-tick dedup so merge-grace windows do
+/// not fire `gh pr list` every 15s.
 fn other_pr_open(ctx: &Ctx, project: &Project, t: &Thread, mut memory: Option<&mut Memory>, now: jiff::Timestamp) -> bool {
     let report = std::fs::read_to_string(thread::home_report_path(project, &t.id)).unwrap_or_default();
     let host = pr::host_of(&t.origin);
     for (repo, named) in pr::report_refs(&report, &t.origin, &t.pr) {
         let key = (host.clone(), repo.clone());
         let open = if let Some(mem) = memory.as_deref_mut() {
-            // Positive cache hit (a named follow-up PR is already known open):
-            // return immediately without calling `gh pr list` every 15s.
-            // Negative (empty/disjoint) cache hits are bypassed before allowing
-            // auto-resolve so a newly opened follow-up PR is never missed.
-            let cached_open = mem
-                .open_own_prs
-                .get(&key)
-                .filter(|(fetched_at, _)| now.as_second() - fetched_at.as_second() < PR_INTERVAL_SECS)
-                .is_some_and(|(_, numbers)| !numbers.is_disjoint(&named));
-            if cached_open {
-                return true;
+            if let Some((fetched_at, numbers)) = mem.open_own_prs.get(&key) {
+                let age = now.as_second() - fetched_at.as_second();
+                let is_open = !numbers.is_disjoint(&named);
+                if is_open && age < PR_INTERVAL_SECS {
+                    return true;
+                }
+                if !is_open && (*fetched_at == now || age < NEGATIVE_PR_TTL_SECS) {
+                    continue;
+                }
             }
             match pr::open_own_numbers(ctx.runner, &repo, &host) {
                 Ok(numbers) => {
@@ -3187,7 +3243,7 @@ mod tests {
             "wait: sleep …; ssh …".to_string(),
             Repeat { seen: 4, sightings: vec![1_765_000_000, 1_765_000_040], line: "sleep 45; ssh build uptime".into(), wait: true },
         );
-        state.screens.insert(pane.clone(), Screen { hash: 42, since: "2026-11-20T09:00:00Z".into(), turn: 3, repeats: repeats.clone() });
+        state.screens.insert(pane.clone(), Screen { hash: 42, since: "2026-11-20T09:00:00Z".into(), turn: 3, repeats: repeats.clone(), ..Screen::default() });
         save_state(&project, &state).unwrap();
         let text = std::fs::read_to_string(project.state_dir().join("ticker.json")).unwrap();
         assert!(text.contains("screens"), "{text}");
@@ -4816,11 +4872,29 @@ mod tests {
         assert!(stops.stopped.is_empty());
         assert_eq!(core.calls.borrow().iter().filter(|c| c.contains(" read ")).count(), 1);
 
-        // With the default 10-minute limit, a screen stuck from the start of the
-        // turn (07:00) is stopped right at 07:10 (10m), not delayed to ~17m.
+        // With the default 10-minute limit, ticks before `limit - REPEAT_WINDOW_SECS`
+        // are throttled to `SCREEN_THROTTLE_SECS` (150s) instead of every 15s,
+        // while a screen stuck from the start of the turn (07:00) still stops at 10m.
+        let before_reads = core.calls.borrow().iter().filter(|c| c.contains(" read ")).count();
         let mut state_default = turn_started_at(pane, "2026-11-21T07:00:00Z");
         let stops = interrupt_long_turns(&project, &mut state_default, &Settings::default(), &hc, &panes, at("2026-11-21T07:00:15Z"));
         assert!(stops.stopped.is_empty());
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains(" read ")).count() - before_reads, 1);
+        // 15s and 120s later: still within SCREEN_THROTTLE_SECS (150s), so 0 extra reads.
+        let stops = interrupt_long_turns(&project, &mut state_default, &Settings::default(), &hc, &panes, at("2026-11-21T07:00:30Z"));
+        assert!(stops.stopped.is_empty());
+        let stops = interrupt_long_turns(&project, &mut state_default, &Settings::default(), &hc, &panes, at("2026-11-21T07:02:15Z"));
+        assert!(stops.stopped.is_empty());
+        assert_eq!(
+            core.calls.borrow().iter().filter(|c| c.contains(" read ")).count() - before_reads,
+            1,
+            "ticks inside SCREEN_THROTTLE_SECS must not re-read screen"
+        );
+        // At 150s after the baseline read: throttled window expires, performs 1 read.
+        let stops = interrupt_long_turns(&project, &mut state_default, &Settings::default(), &hc, &panes, at("2026-11-21T07:02:45Z"));
+        assert!(stops.stopped.is_empty());
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains(" read ")).count() - before_reads, 2);
+
         let stops = interrupt_long_turns(&project, &mut state_default, &Settings::default(), &hc, &panes, at("2026-11-21T07:10:15Z"));
         assert_eq!(stops.stopped.len(), 1, "stuck screen should stop at 10m limit");
         assert!(matches!(stops.stopped[0].cause, Cause::Stuck { unchanged_secs } if unchanged_secs >= SCREEN_STUCK_SECS));
@@ -4883,7 +4957,7 @@ mod tests {
     }
 
     #[test]
-    fn other_pr_open_bypasses_negative_cache_before_auto_resolve() {
+    fn other_pr_open_uses_short_negative_ttl_and_same_tick_dedup() {
         let root = tempfile::tempdir().unwrap();
         let project = project::create(root.path(), "demo", vec![]).unwrap();
         let env = crate::paths::Env::for_test(root.path(), &[]);
@@ -4905,9 +4979,16 @@ mod tests {
         assert!(!other_pr_open(&ctx, &project, &t, Some(&mut memory), t0));
         assert_eq!(runner.count("gh pr list"), 1);
 
-        // Even 15s later, a negative (empty) cache entry is bypassed before
-        // returning `false` so a newly opened follow-up PR is never missed.
+        // Same tick: deduplicated without calling `gh pr list` again.
+        assert!(!other_pr_open(&ctx, &project, &t, Some(&mut memory), t0));
+        assert_eq!(runner.count("gh pr list"), 1);
+
+        // 15s later (inside NEGATIVE_PR_TTL_SECS = 60): served from cache.
         assert!(!other_pr_open(&ctx, &project, &t, Some(&mut memory), at("2026-11-23T10:00:15Z")));
+        assert_eq!(runner.count("gh pr list"), 1);
+
+        // 60s later (NEGATIVE_PR_TTL_SECS elapsed): refreshes via `gh pr list`.
+        assert!(!other_pr_open(&ctx, &project, &t, Some(&mut memory), at("2026-11-23T10:01:00Z")));
         assert_eq!(runner.count("gh pr list"), 2);
     }
 
@@ -5878,6 +5959,70 @@ mod tests {
         let c1_items = inbox::unhandled_in(&project, "c-1");
         assert_eq!(c1_items.len(), 1, "{c1_items:?}");
         assert!(c1_items[0].summary.contains("--lane c-2"), "{}", c1_items[0].summary);
+    }
+
+    #[test]
+    fn audit_items_suppresses_duplicate_coordinator_lost_findings() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+        core.terminal("t1", &dir, &[("hp_agent", "hpc-demo-1"), ("hp_kind", "pi"), ("hp_project", "demo"), ("hp_lane", "c-1")]);
+        core.set_status("t1", "idle");
+
+        let registry = crate::lanes::Registry {
+            lanes: vec![
+                crate::lanes::Lane {
+                    id: "c-1".into(),
+                    name: "default".into(),
+                    label: "Demo".into(),
+                    status: crate::lanes::Status::Open,
+                    pane_id: "t1".into(),
+                    agent_name: "hpc-demo-1".into(),
+                    ..crate::lanes::Lane::default()
+                },
+                crate::lanes::Lane {
+                    id: "c-2".into(),
+                    name: "fix".into(),
+                    label: "Fix".into(),
+                    status: crate::lanes::Status::Open,
+                    pane_id: "t2-gone".into(),
+                    agent_name: "hpc-demo-2".into(),
+                    ..crate::lanes::Lane::default()
+                },
+            ],
+            default: "c-1".into(),
+            next: 3,
+        };
+        registry.save(&project).unwrap();
+        thread::allocate(&project, |t| {
+            t.title = "Active work".into();
+            t.status = Status::Open;
+            t.lane = "c-2".into();
+        })
+        .unwrap();
+
+        let hc = Core::new("hc", "", &core);
+        let agents = hc.agent_list().unwrap();
+        let panes = hc.pane_list().unwrap();
+
+        // 1. When c-2 is already in state.coordinator_lost, suppress thread-audit.
+        let mut state = State { last_audit: "2026-12-03T11:00:00Z".into(), ..State::default() };
+        state.coordinator_lost.insert("c-2".into(), "pane t2-gone disappeared".into());
+        let written = audit_items(&project, &mut state, &hc, "", at("2026-12-03T12:00:00Z"), &agents, &panes).unwrap();
+        assert!(written.is_empty(), "must suppress duplicate audit item when lane is in coordinator_lost: {written:?}");
+        assert!(inbox::unhandled_in(&project, "c-1").is_empty());
+
+        // 2. When state.coordinator_lost is empty but an unhandled kind="coordinator"
+        //    item already exists for c-2, suppress thread-audit as well.
+        state.coordinator_lost.clear();
+        let summary = lost_summary(&project, "c-2", "pane t2-gone disappeared");
+        inbox::write_in(&project, "c-1", "coordinator", &project.slug, "coordinator terminal gone", &summary, "").unwrap();
+        let written2 = audit_items(&project, &mut state, &hc, "", at("2026-12-03T13:00:00Z"), &agents, &panes).unwrap();
+        assert!(written2.is_empty(), "must suppress duplicate audit item when unhandled coordinator item exists: {written2:?}");
+        let c1_items = inbox::unhandled_in(&project, "c-1");
+        assert_eq!(c1_items.len(), 1);
+        assert_eq!(c1_items[0].kind, "coordinator");
     }
 
     #[test]

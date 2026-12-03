@@ -56,10 +56,11 @@ pub fn empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mut Thre
     let (Ok(workspaces), Ok(panes), Ok(agents)) = (herdr.workspace_list(), herdr.pane_list(), herdr.agent_list()) else {
         return Vec::new();
     };
-    // Always re-read thread records from disk **after** the three listings
-    // (using a fresh `ThreadCache`), so a placement that finished while they
-    // ran — or since an earlier tick stage — is seen rather than missed.
-    let mut fresh = ThreadCache::new();
+    // Re-read only the *current* project's thread records from disk **after**
+    // the three listings so a placement that finished while they ran — or since
+    // an earlier tick stage — is seen rather than missed, while reusing the
+    // caller's `ThreadCache` for all other projects to avoid O(P²) TOML rescans.
+    threads.invalidate(&project.slug);
     let mut in_use = Vec::new();
     // The panes of open threads, across every project: the project's thread
     // Space is shared by all of them, so a Space is "in use" when one of **their
@@ -72,7 +73,7 @@ pub fn empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mut Thre
         let Ok(other) = Project::load(&ctx.root, &slug) else {
             continue;
         };
-        for t in fresh.get(&other).iter().filter(|t| t.status != Status::Resolved) {
+        for t in threads.get(&other).iter().filter(|t| t.status != Status::Resolved) {
             if !t.workspace_id.is_empty() {
                 in_use.push(t.workspace_id.clone());
             }
@@ -210,11 +211,12 @@ pub fn close_empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mu
                 return CloseOutcome { closed: 0, errors };
             }
         };
-        // Use a fresh `ThreadCache` under `project.lock()` rather than reusing
-        // a potentially stale cache from `tick_cheap`, so a `thread start` that
-        // landed before we acquired the lock is never missed.
-        let mut fresh = ThreadCache::new();
-        for space in empty_with(ctx, project, herdr, &mut fresh) {
+        // Invalidate only the current project's cached threads under
+        // `project.lock()` so a `thread start` that landed before we acquired
+        // the lock is never missed, while reusing the caller's `ThreadCache`
+        // for all other projects.
+        threads.invalidate(&project.slug);
+        for space in empty_with(ctx, project, herdr, threads) {
             match close(herdr, &space) {
                 Ok(()) => {
                     forget(project, &space.id);
@@ -528,5 +530,73 @@ mod tests {
         let outcome = close_empty_with(&ctx, &project, &herdr, &mut stale_cache);
         assert_eq!(outcome.closed, 0, "must not close Space used by newly started thread on disk");
         assert!(app.spaces.borrow().iter().any(|(id, _)| id == &thread_space));
+    }
+
+    #[test]
+    fn empty_with_reuses_caller_cache_for_other_projects_and_refreshes_current_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let p1 = project::create(&root, "alpha", vec![]).unwrap();
+        let p2 = project::create(&root, "beta", vec![]).unwrap();
+        let home1 = p1.canonical_dir().to_string_lossy().into_owned();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        let sp_home = app.shown_space("alpha");
+        let sp_threads = app.shown_space("alpha Threads");
+        core.terminal("t-alpha", &home1, &[("hp_ws", sp_threads.as_str()), (L_WS_LABEL, "alpha Threads")]);
+        p1.update_coordinator(|c| {
+            c.socket = "fake-session".into();
+            c.workspace_id = sp_home.clone();
+            c.cwd = home1.clone();
+        })
+        .unwrap();
+
+        thread::allocate(&p1, |t| {
+            t.title = "Resolved".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Resolved;
+            t.workspace_id = sp_threads.clone();
+        })
+        .unwrap();
+        thread::allocate(&p2, |t| {
+            t.title = "Beta thread".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Open;
+            t.workspace_id = "sp-beta".into();
+        })
+        .unwrap();
+
+        // Prime caller cache with both projects.
+        let mut cache = ThreadCache::new();
+        assert_eq!(cache.get(&p1).len(), 1);
+        assert_eq!(cache.get(&p2).len(), 1);
+
+        // Add a second thread to `beta` on disk without invalidating `cache`,
+        // and add a new open thread to `alpha` on disk.
+        thread::allocate(&p2, |t| {
+            t.title = "Beta second".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Open;
+        })
+        .unwrap();
+        thread::allocate(&p1, |t| {
+            t.title = "Alpha new".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Open;
+            t.workspace_id = sp_threads.clone();
+            t.pane_id = "t-alpha".into();
+        })
+        .unwrap();
+
+        let env = crate::paths::Env::for_test(dir.path(), &[]);
+        let ctx = Ctx { env: &env, root, config_dir: dir.path().join("cfg"), runner: &app, detached_ticker: false };
+        let herdr = Core::new("hc", "", &app);
+        let found = empty_with(&ctx, &p1, &herdr, &mut cache);
+        assert!(found.is_empty(), "current project must be refreshed from disk");
+        // Current project cache now has 2 threads, while other project's cache
+        // entry was reused (still 1, not re-parsed from disk).
+        assert_eq!(cache.get(&p1).len(), 2);
+        assert_eq!(cache.get(&p2).len(), 1, "other projects must reuse caller ThreadCache instead of rescanning disk");
     }
 }

@@ -83,38 +83,63 @@ fn watch_kind(command: &str) -> Option<String> {
     Some(kind)
 }
 
+fn hc_bin() -> String {
+    std::env::var("HC_BIN")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "hc".to_string())
+}
+
 /// What core shows in terminal `terminal` now, or `None` when it cannot be
 /// read: no `hc` on `PATH`, no such terminal, a core that is not running,
 /// output that is not the JSON this asks for. A read that fails is not news, so
 /// the wrapper simply says nothing.
 fn screen(terminal: &str) -> Option<String> {
-    let mut child = Command::new("hc")
+    screen_with(&hc_bin(), terminal)
+}
+
+fn screen_with(hc: &str, terminal: &str) -> Option<String> {
+    let mut child = Command::new(hc)
         .args(["--json", "read", terminal])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Drain stdout concurrently on a reader thread so large screens (>16-64KB)
+    // never deadlock filling the OS pipe buffer before `try_wait` sees exit.
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
+        buf
+    });
     let mut waited = 0;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {}
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
         }
         if waited >= READ_TIMEOUT_MS {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = reader.join();
             return None;
         }
         std::thread::sleep(Duration::from_millis(50));
         waited += 50;
-    }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
+    };
+    let buf = reader.join().ok()?;
+    if !status.success() {
         return None;
     }
-    screen_text(&out.stdout)
+    screen_text(&buf)
 }
 
 /// The `text` of `hc --json read`'s answer — the pane's screen, styling
@@ -248,5 +273,24 @@ mod tests {
         assert_eq!(screen_text(b"no such terminal"), None);
         assert_eq!(screen_text(br#"{"error":{"kind":"not_found"}}"#), None);
         assert_eq!(screen_text(br#"{"text":null}"#), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn screen_drains_large_stdout_without_pipe_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake_hc = dir.path().join("fake-hc");
+        // Emit >128KB of JSON (> macOS 16KB/64KB pipe buffer) to verify
+        // concurrent stdout draining avoids pipe-buffer deadlock.
+        std::fs::write(
+            &fake_hc,
+            "#!/bin/sh\npython3 -c 'import json; print(json.dumps({\"text\": \"x\" * 150000}))'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let text = screen_with(fake_hc.to_str().unwrap(), "t1").expect("large screen should not deadlock");
+        assert_eq!(text.len(), 150_000);
     }
 }

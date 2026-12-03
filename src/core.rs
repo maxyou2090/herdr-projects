@@ -527,9 +527,18 @@ pub mod view {
     /// change, so the next `terminals()` sees them without another `hc get`.
     pub(super) fn relabel(session: &str, pane: &str, pairs: &[(&str, &str)]) {
         with(|view| {
-            if let Some(term) = view.terms.get_mut(&(session.to_string(), pane.to_string())) {
-                for (key, value) in pairs {
-                    term.labels.insert((*key).to_string(), (*value).to_string());
+            for ((s, key_pane), term) in view.terms.iter_mut() {
+                if s != session {
+                    continue;
+                }
+                if key_pane == pane || term.name.as_deref() == Some(pane) || term.address == pane {
+                    for (key, value) in pairs {
+                        if value.is_empty() {
+                            term.labels.remove(*key);
+                        } else {
+                            term.labels.insert((*key).to_string(), (*value).to_string());
+                        }
+                    }
                 }
             }
         });
@@ -1371,7 +1380,7 @@ impl<'a> Core<'a> {
     pub fn agent_start(&self, name: &str, kind: &str, pane: &str, agent_args: &[String]) -> Result<Agent, CoreError> {
         self.label(pane, &[(L_AGENT, name), (L_KIND, kind)])?;
         let line = agent_command(kind, agent_args);
-        self.json(&["send", pane, &line], AGENT_START_TIMEOUT)?;
+        self.json(&["send", pane, "--", &line], AGENT_START_TIMEOUT)?;
         let deadline = std::time::Instant::now() + AGENT_START_TIMEOUT;
         loop {
             // The program's status is what this waits for: never read it from a
@@ -1429,7 +1438,7 @@ impl<'a> Core<'a> {
     /// Returns `Ok(false)` only when core explicitly answered `"started": false`;
     /// `"started": true` or an omitted field returns `Ok(true)`.
     pub fn agent_prompt_started(&self, target: &str, text: &str) -> Result<bool, CoreError> {
-        let result = self.json(&["send", target, text], CALL_TIMEOUT);
+        let result = self.json(&["send", target, "--", text], CALL_TIMEOUT);
         view::forget_pane(&self.session, target);
         let result = result?;
         Ok(result["started"].as_bool() != Some(false))
@@ -1437,7 +1446,7 @@ impl<'a> Core<'a> {
 
     /// Submits a prompt and returns core's word on whether the turn started.
     pub fn agent_prompt_confirmed(&self, target: &str, text: &str) -> Result<(), CoreError> {
-        let result = self.json(&["send", target, text], PROMPT_WAIT + Duration::from_secs(5));
+        let result = self.json(&["send", target, "--", text], PROMPT_WAIT + Duration::from_secs(5));
         view::forget_pane(&self.session, target);
         let result = result?;
         match result["started"].as_bool() {
@@ -1472,7 +1481,7 @@ impl<'a> Core<'a> {
 
     pub fn agent_send_keys(&self, target: &str, keys: &[String]) -> Result<(), CoreError> {
         let keys: Vec<String> = keys.iter().map(|k| key_name(k)).collect();
-        let mut args: Vec<&str> = vec!["keys", target];
+        let mut args: Vec<&str> = vec!["keys", target, "--"];
         args.extend(keys.iter().map(String::as_str));
         let sent = self.json(&args, CALL_TIMEOUT).map(|_| ());
         view::forget_pane(&self.session, target);
@@ -1492,7 +1501,7 @@ impl<'a> Core<'a> {
     /// Pasting text without a submit is not something core offers: `send` is
     /// paste plus Enter, and that is what every caller here wants.
     pub fn pane_send_text(&self, pane: &str, text: &str) -> Result<(), CoreError> {
-        let sent = self.json(&["send", pane, text], CALL_TIMEOUT).map(|_| ());
+        let sent = self.json(&["send", pane, "--", text], CALL_TIMEOUT).map(|_| ());
         view::forget_pane(&self.session, pane);
         sent
     }
@@ -1604,7 +1613,8 @@ fn agent_command(kind: &str, args: &[String]) -> String {
         .filter(|path| path.exists())
         .map(|path| crate::shell::quote(&path.to_string_lossy()))
         .unwrap_or_else(|| "hp-agent".into());
-    let mut line = format!("{binary} {}", crate::shell::quote(kind));
+    let executable = crate::profiles::executable(kind);
+    let mut line = format!("{binary} {}", crate::shell::quote(executable));
     for arg in args {
         line.push(' ');
         line.push_str(&crate::shell::quote(arg));
@@ -2141,6 +2151,53 @@ mod tests {
         assert_eq!(get_count("t1"), 4);
         assert_eq!(get_count("t2"), 1);
 
+        view::end();
+    }
+
+    #[test]
+    fn agent_command_uses_harness_executable_and_spec_matches_executable() {
+        let cursor_cmd = agent_command("cursor", &["--force".to_string()]);
+        assert!(cursor_cmd.contains("cursor-agent"), "cursor must launch cursor-agent: {cursor_cmd}");
+        let kiro_cmd = agent_command("kiro", &[]);
+        assert!(kiro_cmd.contains("kiro-cli"), "kiro must launch kiro-cli: {kiro_cmd}");
+
+        assert_eq!(crate::harness::spec("cursor-agent").map(|s| s.kind), Some("cursor"));
+        assert_eq!(crate::harness::spec("kiro-cli").map(|s| s.kind), Some("kiro"));
+        assert_eq!(crate::harness::canonical_kind("cursor-agent"), "cursor");
+        assert_eq!(crate::harness::canonical_kind("kiro-cli"), "kiro");
+    }
+
+    #[test]
+    fn send_and_keys_pass_double_dash_before_dash_prefixed_payload() {
+        let runner = crate::runner::fake::FakeRunner::new();
+        let herdr = Core::new("hc", "", &runner);
+        runner.on("send p1 -- - list item", crate::runner::fake::ok(r#"{"started": true}"#));
+        runner.on("keys p1 -- -x", crate::runner::fake::ok("{}"));
+
+        assert!(herdr.agent_prompt_started("p1", "- list item").unwrap());
+        herdr.agent_prompt_confirmed("p1", "- list item").unwrap();
+        herdr.pane_send_text("p1", "- list item").unwrap();
+        herdr.agent_send_keys("p1", &["-x".to_string()]).unwrap();
+        assert_eq!(runner.count("send p1 -- - list item"), 3);
+        assert_eq!(runner.count("keys p1 -- -x"), 1);
+    }
+
+    #[test]
+    fn view_relabel_matches_name_and_address_and_removes_empty_values() {
+        let fake = crate::fake_hc::FakeCore::new();
+        let herdr = Core::new("hc", "", &fake);
+        let term = fake.terminal("hp-demo-1", "/r/a", &[(L_WS, "sp1"), (L_WS_LABEL, "Old")]);
+
+        view::begin();
+        // Cache term under its name `hp-demo-1`.
+        assert_eq!(herdr.terminals().unwrap().len(), 1);
+        // Relabel via its address (`t1`): must patch the cached entry keyed by name.
+        herdr.set_labels(&term.address, &[(L_WS_LABEL.to_string(), "New".to_string())]).unwrap();
+        assert_eq!(herdr.workspace_label("sp1").unwrap(), "New");
+        // Clear label via address: must remove the key rather than leaving "".
+        herdr.clear_labels(&term.address, &[L_WS_LABEL]).unwrap();
+        let cached = view::term("", "hp-demo-1").unwrap();
+        assert!(!cached.labels.contains_key(L_WS_LABEL), "empty value must remove label from cached term: {:?}", cached.labels);
         view::end();
     }
 }
