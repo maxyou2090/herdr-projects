@@ -74,7 +74,7 @@ impl<'a> SessionCache<'a> {
             .or_insert_with(|| {
                 let herdr = Core::new(ctx.env.hc_bin(), &key, ctx.runner);
                 let (agents, panes) = herdr.lists().ok()?;
-                Some(SessionView { herdr, socket: socket.to_string(), agents, panes })
+                Some(SessionView { herdr, socket: key.clone(), agents, panes })
             })
             .as_ref()
     }
@@ -1048,7 +1048,13 @@ pub fn resolve(ctx: &Ctx, slug: &str, id: &str, args: &ResolveArgs) -> Result<()
     let cleaned = clean(ctx, &project, &resolved, &Clean {
         keep_worktree: args.keep_worktree,
         copy_complete: copy_complete || args.discard_uncopied,
-        merged_head: crate::steps::load_state(&project).prs.get(id).map(|s| s.head_oid.clone()).unwrap_or_default(),
+        merged_head: crate::steps::load_state(&project)
+            .prs
+            .get(id)
+            .map(|s| s.head_oid.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&resolved.pr_head_oid)
+            .to_string(),
     });
     let notes = cleaned.notes;
     // A resolved thread's earlier events are done with: archiving them keeps
@@ -1334,14 +1340,21 @@ fn last_pr_lookup(ctx: &Ctx, project: &Project, t: &Thread) -> Option<crate::pr:
     let pr::Checked::Summary(summary) = pr::reduce(&json, &t.branch, &t.origin).ok()? else {
         return None;
     };
-    if t.pr != url || t.pr_state != summary.state {
-        let (new_url, state, review) = (url.clone(), summary.state.clone(), summary.review_decision.clone());
+    let pr_changed = t.pr != url || t.pr_state != summary.state;
+    let oid_changed = !summary.head_oid.is_empty() && t.pr_head_oid != summary.head_oid;
+    if pr_changed || oid_changed {
+        let (new_url, state, review, head_oid) = (url.clone(), summary.state.clone(), summary.review_decision.clone(), summary.head_oid.clone());
         let _ = thread::update(project, &t.id, |r| {
             r.pr = new_url;
             r.pr_state = state;
             r.pr_review = review;
+            if !head_oid.is_empty() {
+                r.pr_head_oid = head_oid;
+            }
         });
-        let _ = crate::inbox::write_in(project, &crate::inbox::lane_of_thread(project, &t.id), "pr", &t.id, "PR found at resolve", &format!("{}: pull request {} (found at resolve)", crate::steps::thread_label(t), pr::describe_change(None, &summary)), "");
+        if pr_changed {
+            let _ = crate::inbox::write_in(project, &crate::inbox::lane_of_thread(project, &t.id), "pr", &t.id, "PR found at resolve", &format!("{}: pull request {} (found at resolve)", crate::steps::thread_label(t), pr::describe_change(None, &summary)), "");
+        }
     }
     Some(summary)
 }
@@ -2921,6 +2934,7 @@ mod coordinator_caller_tests {
             detached_ticker: false,
         };
         let mut cache = SessionCache::new();
+        assert_eq!(cache.for_socket(&ctx, "/tmp/old-herdr.sock").unwrap().socket, "");
         assert!(cache.for_project(&ctx, &alpha).is_some());
         assert!(cache.for_project(&ctx, &beta).is_some());
         let ls_calls = core.calls.borrow().iter().filter(|c| c.as_str() == "hc --json ls").count();

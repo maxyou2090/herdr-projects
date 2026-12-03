@@ -16,8 +16,6 @@ pub struct Cmd {
     pub cwd: Option<PathBuf>,
     pub stdin: Option<String>,
     pub timeout: Duration,
-    /// Spawn in its own process group and kill the whole group on timeout.
-    pub own_group: bool,
 }
 
 impl Cmd {
@@ -30,7 +28,6 @@ impl Cmd {
             cwd: None,
             stdin: None,
             timeout,
-            own_group: false,
         }
     }
 
@@ -68,16 +65,6 @@ impl Cmd {
     #[cfg(test)]
     pub fn stdin(mut self, text: impl Into<String>) -> Self {
         self.stdin = Some(text.into());
-        self
-    }
-
-    /// Spawn in its own process group and kill the whole group on timeout.
-    /// No production caller sets it since command routines went (t-0039): the
-    /// group kill is kept, and exercised, by `group_kill_reaches_grandchildren`
-    /// alone, so that a future `sh -c` caller need not reinvent it.
-    #[cfg(test)]
-    pub fn own_group(mut self) -> Self {
-        self.own_group = true;
         self
     }
 
@@ -141,6 +128,13 @@ pub struct RealRunner;
 
 const POLL: Duration = Duration::from_millis(20);
 const POLL_FIRST: Duration = Duration::from_millis(1);
+/// Grace period after `SIGTERM` on timeout before escalating to `SIGKILL`,
+/// giving tools like `git` time to release `.git/index.lock`.
+#[cfg(unix)]
+const TIMEOUT_TERM_GRACE: Duration = Duration::from_millis(200);
+/// Grace period after child exit for stdout/stderr reader threads to reach EOF
+/// before killing lingering grandchildren that still hold the pipes open.
+const PIPE_JOIN_GRACE: Duration = Duration::from_secs(2);
 
 /// How long to wait before looking for the child's exit again.
 ///
@@ -191,6 +185,7 @@ impl Runner for RealRunner {
         let mut child = command
             .spawn()
             .with_context(|| format!("could not run `{}`", cmd.program))?;
+        let pgid = child.id() as i32;
 
         // Readers and the writer run on their own threads so a full pipe in
         // either direction cannot deadlock against the deadline loop below.
@@ -211,8 +206,7 @@ impl Runner for RealRunner {
             }
             if Instant::now() >= deadline {
                 timed_out = true;
-                kill(&mut child);
-                break child.wait().ok();
+                break kill_timeout(&mut child);
             }
             std::thread::sleep(poll_delay(started.elapsed()));
         };
@@ -220,8 +214,13 @@ impl Runner for RealRunner {
         if let Some(thread) = stdin_thread {
             let _ = thread.join();
         }
-        let stdout = stdout_thread.map(join_text).unwrap_or_default();
-        let stderr = stderr_thread.map(join_text).unwrap_or_default();
+        let pipe_deadline = Instant::now() + PIPE_JOIN_GRACE;
+        let stdout = stdout_thread
+            .map(|reader| join_text_bounded(reader, pipe_deadline, pgid))
+            .unwrap_or_default();
+        let stderr = stderr_thread
+            .map(|reader| join_text_bounded(reader, pipe_deadline, pgid))
+            .unwrap_or_default();
 
         Ok(Output {
             code: if timed_out {
@@ -282,6 +281,8 @@ const SIGINT: i32 = 2;
 const SIGQUIT: i32 = 3;
 #[cfg(unix)]
 const SIGKILL: i32 = 9;
+#[cfg(unix)]
+const SIGTERM: i32 = 15;
 const SIG_IGN: usize = 1;
 
 /// SIGINT and SIGQUIT ignored in this process (set after the child's exec, so
@@ -306,33 +307,73 @@ impl Drop for IgnoreInterrupts {
 }
 
 
-fn read_all<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
+struct PipeReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+fn read_all<R: Read + Send + 'static>(mut pipe: R) -> PipeReader {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = pipe.read_to_end(&mut buf);
-        buf
-    })
+        let _ = tx.send(buf);
+    });
+    PipeReader { rx, handle }
 }
 
-fn join_text(thread: std::thread::JoinHandle<Vec<u8>>) -> String {
-    String::from_utf8_lossy(&thread.join().unwrap_or_default()).into_owned()
+fn join_text_bounded(reader: PipeReader, deadline: Instant, pgid: i32) -> String {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let bytes = match reader.rx.recv_timeout(remaining) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            // A grandchild outlived the child while still holding the pipe
+            // write-end open. Kill the process group so EOF arrives and the
+            // reader thread never hangs indefinitely.
+            kill_group(pgid, SIGKILL);
+            reader
+                .rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap_or_default()
+        }
+    };
+    let _ = reader.handle.join();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn kill(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        // The child is its own process group's leader, so its pid is the pgid.
-        // Grandchildren inherit stdout/stderr pipes; SIGKILLing the entire
-        // group closes those pipes so the reader threads never hang on join().
-        let pgid = child.id() as i32;
-        if pgid > 0 {
-            // SAFETY: pgid > 0 targets only the child's own process group.
-            unsafe {
-                killpg(pgid, SIGKILL);
-            }
+#[cfg(unix)]
+fn kill_group(pgid: i32, sig: i32) {
+    if pgid > 0 {
+        // SAFETY: pgid > 0 targets only the child's own process group.
+        unsafe {
+            killpg(pgid, sig);
         }
     }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pgid: i32, _sig: i32) {}
+
+fn kill_timeout(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
+    #[cfg(unix)]
+    {
+        // Send SIGTERM first so well-behaved commands (e.g. `git`) can clean up
+        // lockfiles like `.git/index.lock`, then escalate to SIGKILL after the
+        // grace window.
+        let pgid = child.id() as i32;
+        kill_group(pgid, SIGTERM);
+        let grace = Instant::now() + TIMEOUT_TERM_GRACE;
+        while Instant::now() < grace {
+            if let Ok(Some(status)) = child.try_wait() {
+                kill_group(pgid, SIGKILL);
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        kill_group(pgid, SIGKILL);
+    }
     let _ = child.kill();
+    child.wait().ok()
 }
 
 #[cfg(test)]
@@ -487,11 +528,7 @@ mod tests {
         let script = format!("(sleep 2; touch '{}') & wait", marker.display());
         let start = Instant::now();
         let out = RealRunner
-            .run(
-                &Cmd::new("sh", Duration::from_millis(300))
-                    .args(["-c", &script])
-                    .own_group(),
-            )
+            .run(&Cmd::new("sh", Duration::from_millis(300)).args(["-c", &script]))
             .unwrap();
         assert!(out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(2));
@@ -520,5 +557,35 @@ mod tests {
             start.elapsed()
         );
         assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_sends_sigterm_before_sigkill() {
+        let dir = tempfile::tempdir().unwrap();
+        let cleaned = dir.path().join("cleaned");
+        let script = format!("trap 'touch \"{}\"; exit 0' TERM; while true; do sleep 1; done", cleaned.display());
+        let out = RealRunner
+            .run(&Cmd::new("sh", Duration::from_millis(200)).args(["-c", &script]))
+            .unwrap();
+        assert!(out.timed_out);
+        assert!(cleaned.exists(), "child should have received SIGTERM and cleaned up before SIGKILL");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_exit_with_grandchild_holding_pipe_does_not_hang() {
+        let start = Instant::now();
+        let out = RealRunner
+            .run(&Cmd::new("sh", Duration::from_secs(10)).args(["-c", "echo done; (sleep 30) & exit 0"]))
+            .unwrap();
+        assert!(!out.timed_out);
+        assert_eq!(out.code, Some(0));
+        assert_eq!(out.stdout, "done\n");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "reader join hung on grandchild after normal exit: {:?}",
+            start.elapsed()
+        );
     }
 }

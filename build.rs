@@ -23,9 +23,23 @@ fn emit_git_rerun_hints() {
     if let Ok(head_contents) = std::fs::read_to_string(&head_path)
         && let Some(reference) = head_contents.trim().strip_prefix("ref: ")
         && let Some(ref_path) = git_stdout(&["rev-parse", "--git-path", reference.trim()])
-        && Path::new(&ref_path).exists()
     {
-        println!("cargo:rerun-if-changed={ref_path}");
+        let path = Path::new(&ref_path);
+        if path.exists() {
+            println!("cargo:rerun-if-changed={ref_path}");
+        } else {
+            // Loose ref is packed in `packed-refs`; watch the nearest existing
+            // parent directory so creating the loose ref on a new commit still
+            // invalidates the build script.
+            let mut ancestor = path.parent();
+            while let Some(dir) = ancestor {
+                if dir.exists() {
+                    println!("cargo:rerun-if-changed={}", dir.display());
+                    break;
+                }
+                ancestor = dir.parent();
+            }
+        }
     }
     if let Some(packed_refs) = git_stdout(&["rev-parse", "--git-path", "packed-refs"])
         && Path::new(&packed_refs).exists()
