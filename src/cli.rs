@@ -407,6 +407,9 @@ enum InboxCommand {
         /// Inline reply body text
         #[arg(long, value_name = "TEXT", conflicts_with = "text_file", required_unless_present = "text_file")]
         text: Option<String>,
+        /// Wake the target lane's coordinator if none is currently running (no-op when already live)
+        #[arg(long)]
+        open: bool,
     },
 }
 
@@ -482,6 +485,9 @@ enum LaneCommand {
         /// Thread id this handoff concerns (attached as `thread` metadata on the inbox item)
         #[arg(long, value_name = "THREAD_ID")]
         about_thread: Option<String>,
+        /// Wake the target lane's coordinator if none is currently running (no-op when already live)
+        #[arg(long)]
+        open: bool,
     },
 }
 
@@ -1126,7 +1132,7 @@ pub fn run() -> Result<()> {
                 }
                 Ok(())
             }
-            InboxCommand::Reply { slug, id, text_file, text } => {
+            InboxCommand::Reply { slug, id, text_file, text, open } => {
                 let body = match (text_file.as_deref(), text) {
                     (Some(file), _) => read_text(file)?,
                     (None, Some(inline)) => inline,
@@ -1134,8 +1140,9 @@ pub fn run() -> Result<()> {
                 };
                 let project = Project::load(&ctx.root, &slug)?;
                 let (resolved_id, _) = inbox::resolve_id(&project, &id, true)?;
-                let (reply_id, target_slug) = coordinator::reply_handoff(&ctx, &slug, &resolved_id, &body)?;
-                println!("replied with handoff {reply_id} in `{target_slug}` (archived {resolved_id})");
+                let reply = coordinator::reply_handoff(&ctx, &slug, &resolved_id, &body)?;
+                println!("replied with handoff {} in `{}` (archived {resolved_id})", reply.id, reply.target_slug);
+                handle_handoff_target(&ctx, &reply.target_slug, &reply.lane, reply.is_default_lane, reply.target_status, open, &reply.id)?;
                 Ok(())
             }
         },
@@ -1220,7 +1227,7 @@ pub fn run() -> Result<()> {
                 let project = lanes::project_for_command(&ctx, &lane, project.as_deref())?;
                 lanes::lane_open(&ctx, &project, &lane)
             }
-            LaneCommand::Send { project, lane, subject, text_file, text, about_thread } => {
+            LaneCommand::Send { project, lane, subject, text_file, text, about_thread, open } => {
                 let body = match (text_file.as_deref(), text) {
                     (Some(file), _) => read_text(file)?,
                     (None, Some(inline)) => inline,
@@ -1232,6 +1239,7 @@ pub fn run() -> Result<()> {
                 } else {
                     println!("queued handoff {} in `{project}` (lane {})", sent.id, sent.lane);
                 }
+                handle_handoff_target(&ctx, &project, &sent.lane, sent.is_default_lane, sent.target_status, open, &sent.id)?;
                 Ok(())
             }
         },
@@ -1420,6 +1428,30 @@ pub fn run() -> Result<()> {
     }
 }
 
+fn handle_handoff_target(
+    ctx: &Ctx,
+    target_slug: &str,
+    target_lane: &str,
+    is_default_lane: bool,
+    status: coordinator::TargetCoordinatorStatus,
+    open_target: bool,
+    handoff_id: &str,
+) -> Result<()> {
+    let lane_display = if target_lane.is_empty() { lanes::FALLBACK_ID } else { target_lane };
+    if open_target {
+        match coordinator::open_offline_target(ctx, target_slug, target_lane, is_default_lane, status) {
+            Ok(true) => println!("opened coordinator for {target_slug} (lane {lane_display})"),
+            Ok(false) => {}
+            Err(err) => {
+                bail!("handoff {handoff_id} was queued in `{target_slug}` (lane {lane_display}), but opening its coordinator failed: {err:#}");
+            }
+        }
+    } else if status == coordinator::TargetCoordinatorStatus::Offline {
+        println!("{}", coordinator::offline_coordinator_note(target_slug, target_lane, is_default_lane));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1524,11 +1556,11 @@ mod tests {
         assert!(matches!(
             send.command,
             Command::Lane {
-                command: LaneCommand::Send { ref project, ref lane, ref subject, ref text_file, ref text, ref about_thread }
-            } if project == "demo" && lane.as_deref() == Some("books") && subject == "api" && text_file.as_deref() == Some("-") && text.is_none() && about_thread.is_none()
+                command: LaneCommand::Send { ref project, ref lane, ref subject, ref text_file, ref text, ref about_thread, open }
+            } if project == "demo" && lane.as_deref() == Some("books") && subject == "api" && text_file.as_deref() == Some("-") && text.is_none() && about_thread.is_none() && !open
         ));
         assert!(Cli::try_parse_from([
-            "hp", "lane", "send", "demo", "--subject", "api", "--text", "hello", "--about-thread", "t-0012",
+            "hp", "lane", "send", "demo", "--subject", "api", "--text", "hello", "--about-thread", "t-0012", "--open",
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["hp", "thread", "list", "demo", "--lane", "c-2"]).is_ok());
@@ -1549,6 +1581,7 @@ mod tests {
         assert!(Cli::try_parse_from(["hp", "inbox", "show", "demo", "20261203T000000Z-handoff-x-1", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["hp", "inbox", "reply", "demo", "20261203T000000Z-handoff-x-1", "--text-file", "-"]).is_ok());
         assert!(Cli::try_parse_from(["hp", "inbox", "reply", "demo", "20261203T000000Z-handoff-x-1", "--text", "ack"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "inbox", "reply", "demo", "20261203T000000Z-handoff-x-1", "--text", "ack", "--open"]).is_ok());
         assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--seen"]).is_ok());
         assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--seen", "--lane", "c-2"]).is_ok());
         assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--seen", "--all"]).is_err());

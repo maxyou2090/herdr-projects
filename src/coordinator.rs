@@ -1855,18 +1855,129 @@ pub fn prompt_to(ctx: &Ctx, slug: &str, text: &str, lane: Option<&str>) -> Resul
     Ok(())
 }
 
-/// `hp lane send <project> [--lane <id|name|label>] --subject <topic> --text-file <file>`:
-/// writes an asynchronous `kind = "handoff"` inbox item directly to the target
-/// project's lane (or its default lane when `--lane` is omitted). Works offline
-/// and is never blocked by user drafts; the ticker nudges the target lane when
+/// Live coordinator presence for a handoff target lane, checked best-effort
+/// after queuing the inbox item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetCoordinatorStatus {
+    /// A live coordinator terminal is running for the target lane.
+    Live,
+    /// Herdr answered, and the target lane has no running coordinator terminal.
+    Offline,
+    /// Could not query herdr-core (e.g. session unreachable or `hc` unavailable).
+    Unknown,
+}
+
 /// Result of queuing a handoff inbox item with `hp lane send`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffSent {
     pub id: String,
     /// Resolved destination lane id, or `""` for a pre-lane project's default inbox.
     pub lane: String,
+    /// True when the handoff landed in the target project's default lane.
+    pub is_default_lane: bool,
+    /// Best-effort live presence check of the target lane's coordinator.
+    pub target_status: TargetCoordinatorStatus,
 }
 
+/// Result of replying to a handoff inbox item with `hp inbox reply`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffReply {
+    pub id: String,
+    pub target_slug: String,
+    /// Resolved destination lane id, or `""` for a pre-lane project's default inbox.
+    pub lane: String,
+    /// True when the reply landed in the target project's default lane.
+    pub is_default_lane: bool,
+    /// Best-effort live presence check of the target lane's coordinator.
+    pub target_status: TargetCoordinatorStatus,
+}
+
+/// Best-effort check of whether `dest_lane` (or the default lane when `""`) in
+/// `project` currently has a live running coordinator terminal.
+///
+/// Mirrors `open`'s own liveness checks (`lanes::classify_all` plus
+/// `terminal_fate` / `live_without_labels` on the lane's recorded `pane_id`) so
+/// `lane send --open` and `inbox reply --open` never disagree with `open`.
+fn target_coordinator_status(ctx: &Ctx, project: &Project, dest_lane: &str) -> TargetCoordinatorStatus {
+    let socket = project
+        .coordinator()
+        .map(|c| c.socket)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| paths::resolve_session(&Default::default(), ctx.env).ok().map(|s| s.socket));
+    let Some(socket) = socket else {
+        return TargetCoordinatorStatus::Unknown;
+    };
+    let herdr = Core::new(ctx.env.hc_bin(), &socket, ctx.runner);
+    let Ok(agents) = herdr.agent_list() else {
+        return TargetCoordinatorStatus::Unknown;
+    };
+    let registry = crate::lanes::Registry::load(project);
+    let effective_lane = if dest_lane.is_empty() {
+        crate::lanes::default_lane_id(project)
+    } else {
+        dest_lane.to_string()
+    };
+    let record = match registry.as_ref().and_then(|r| r.get(&effective_lane).map(|l| (r, l))) {
+        Some((reg, lane)) if !reg.is_default(&lane.id) => reg.coordinator_for(project, lane),
+        _ => project.coordinator().unwrap_or_default(),
+    };
+    if agents.iter().any(|agent| recorded_pane(&record, agent)) {
+        return TargetCoordinatorStatus::Live;
+    }
+    let identity = crate::lanes::classify_all(project, &record, &agents);
+    if identity.iter().any(|resolution| resolution.lane_id() == Some(effective_lane.as_str())) {
+        return TargetCoordinatorStatus::Live;
+    }
+    if !record.pane_id.is_empty()
+        && let Ok(terminal) = herdr.terminal_fate(&record.pane_id)
+        && terminal.live()
+        && live_without_labels(project, &record, &terminal, &effective_lane).is_some()
+    {
+        return TargetCoordinatorStatus::Live;
+    }
+    TargetCoordinatorStatus::Offline
+}
+
+/// Warning note printed after queuing a handoff when the target lane has no
+/// running coordinator.
+pub fn offline_coordinator_note(target_slug: &str, target_lane: &str, is_default_lane: bool) -> String {
+    let lane_display = if target_lane.is_empty() { crate::lanes::FALLBACK_ID } else { target_lane };
+    if is_default_lane {
+        format!(
+            "note: target {target_slug} (lane {lane_display}) has no running coordinator; items will wait in its inbox until opened (run `hp open {target_slug}` or pass `--open`)."
+        )
+    } else {
+        format!(
+            "note: target {target_slug} (lane {lane_display}) has no running coordinator; items will wait in its inbox until opened (run `hp open {target_slug} --lane {lane_display}` or pass `--open`)."
+        )
+    }
+}
+
+/// Wakes an offline target lane by invoking [`open`] with standard options
+/// (respecting all existing safety and profile checks). Returns `Ok(false)` as
+/// a clean no-op when `status` is already [`TargetCoordinatorStatus::Live`].
+pub fn open_offline_target(
+    ctx: &Ctx,
+    target_slug: &str,
+    target_lane: &str,
+    is_default_lane: bool,
+    status: TargetCoordinatorStatus,
+) -> Result<bool> {
+    if status == TargetCoordinatorStatus::Live {
+        return Ok(false);
+    }
+    let options = OpenOptions {
+        lane: (!is_default_lane && !target_lane.is_empty()).then(|| target_lane.to_string()),
+        ..OpenOptions::default()
+    };
+    open(ctx, target_slug, &options)?;
+    Ok(true)
+}
+
+/// `hp lane send <project> [--lane <id|name|label>] --subject <topic> (--text-file <file> | --text <text>) [--open]`:
+/// writes an asynchronous `kind = "handoff"` inbox item directly to the target
+/// project's lane (or its default lane when `--lane` is omitted). Works offline
+/// and is never blocked by user drafts; the ticker nudges the target lane when
 /// its coordinator is idle.
 pub fn send_handoff(
     ctx: &Ctx,
@@ -1907,52 +2018,62 @@ pub fn send_handoff(
         String::new()
     };
     // Hold the target project's lock across lane validation AND the inbox
-    // write so a concurrent `lane close` cannot race between them.
-    let lock = project.lock()?;
-    let dest_lane = match target_lane {
-        Some(handle) => {
-            if let Some(registry) = crate::lanes::Registry::load(&project) {
-                let found = registry
-                    .find(handle)
-                    .with_context(|| format!("no lane `{handle}` in `{target_slug}`; `hp lane list {target_slug}` shows its lanes"))?;
-                if !found.is_open() {
-                    let name = if found.label.is_empty() { &found.name } else { &found.label };
-                    bail!("lane `{name}` ({}) is closed; reopen it with `lane open {}` first", found.id, found.id);
+    // write so a concurrent `lane close` cannot race between them, then drop
+    // the lock before querying herdr-core for live presence.
+    let (id, dest_lane, is_default_lane) = {
+        let lock = project.lock()?;
+        let (dest_lane, is_default_lane) = match target_lane {
+            Some(handle) => {
+                if let Some(registry) = crate::lanes::Registry::load(&project) {
+                    let found = registry
+                        .find(handle)
+                        .with_context(|| format!("no lane `{handle}` in `{target_slug}`; `hp lane list {target_slug}` shows its lanes"))?;
+                    if !found.is_open() {
+                        let name = if found.label.is_empty() { &found.name } else { &found.label };
+                        bail!("lane `{name}` ({}) is closed; reopen it with `lane open {}` first", found.id, found.id);
+                    }
+                    let is_default = registry.is_default(&found.id);
+                    (found.id.clone(), is_default)
+                } else if handle == crate::lanes::FALLBACK_ID || handle == crate::lanes::DEFAULT_NAME {
+                    (String::new(), true)
+                } else {
+                    bail!("no lane `{handle}` in `{target_slug}`; `{target_slug}` has no lanes yet");
                 }
-                found.id.clone()
-            } else if handle == crate::lanes::FALLBACK_ID || handle == crate::lanes::DEFAULT_NAME {
-                String::new()
-            } else {
-                bail!("no lane `{handle}` in `{target_slug}`; `{target_slug}` has no lanes yet");
             }
-        }
-        None => {
-            if crate::lanes::split_in_use(&project) {
-                crate::lanes::default_lane_id(&project)
-            } else {
-                String::new()
+            None => {
+                if crate::lanes::split_in_use(&project) {
+                    (crate::lanes::default_lane_id(&project), true)
+                } else {
+                    (String::new(), true)
+                }
             }
-        }
+        };
+        let id = inbox::write_handoff_locked(
+            &project,
+            &lock,
+            &dest_lane,
+            subject,
+            &from_project,
+            &from_lane,
+            "",
+            thread_ref,
+            body,
+        )?;
+        (id, dest_lane, is_default_lane)
     };
-    let id = inbox::write_handoff_locked(
-        &project,
-        &lock,
-        &dest_lane,
-        subject,
-        &from_project,
-        &from_lane,
-        "",
-        thread_ref,
-        body,
-    )?;
-    Ok(HandoffSent { id, lane: dest_lane })
+    let target_status = target_coordinator_status(ctx, &project, &dest_lane);
+    Ok(HandoffSent {
+        id,
+        lane: dest_lane,
+        is_default_lane,
+        target_status,
+    })
 }
 
-/// `hp inbox reply <slug> <id> (--text-file <file> | --text <text>)`:
+/// `hp inbox reply <slug> <id> (--text-file <file> | --text <text>) [--open]`:
 /// reads `from_project`/`from_lane` from an inbox item, writes a reply handoff
 /// with `in_reply_to`, and archives the original item if it is still unhandled.
-/// Returns `(reply_item_id, target_project_slug)`.
-pub fn reply_handoff(ctx: &Ctx, slug: &str, item_id: &str, text: &str) -> Result<(String, String)> {
+pub fn reply_handoff(ctx: &Ctx, slug: &str, item_id: &str, text: &str) -> Result<HandoffReply> {
     let body = text.trim();
     if body.is_empty() {
         bail!("the reply text is empty");
@@ -1976,9 +2097,9 @@ pub fn reply_handoff(ctx: &Ctx, slug: &str, item_id: &str, text: &str) -> Result
     } else {
         String::new()
     };
-    let reply_id = {
+    let (reply_id, dest_lane, is_default_lane) = {
         let lock = target.lock()?;
-        let dest_lane = if !item.from_lane.trim().is_empty() {
+        let (dest_lane, is_default_lane) = if !item.from_lane.trim().is_empty() {
             let handle = item.from_lane.trim();
             if let Some(registry) = crate::lanes::Registry::load(&target) {
                 let found = registry
@@ -1988,16 +2109,17 @@ pub fn reply_handoff(ctx: &Ctx, slug: &str, item_id: &str, text: &str) -> Result
                     let name = if found.label.is_empty() { &found.name } else { &found.label };
                     bail!("sender lane `{name}` ({}) in `{target_slug}` is closed; reopen it with `lane open {}` first", found.id, found.id);
                 }
-                found.id.clone()
+                let is_default = registry.is_default(&found.id);
+                (found.id.clone(), is_default)
             } else {
-                String::new()
+                (String::new(), true)
             }
         } else if crate::lanes::split_in_use(&target) {
-            crate::lanes::default_lane_id(&target)
+            (crate::lanes::default_lane_id(&target), true)
         } else {
-            String::new()
+            (String::new(), true)
         };
-        inbox::write_handoff_locked(
+        let reply_id = inbox::write_handoff_locked(
             &target,
             &lock,
             &dest_lane,
@@ -2007,12 +2129,20 @@ pub fn reply_handoff(ctx: &Ctx, slug: &str, item_id: &str, text: &str) -> Result
             &item.id,
             &item.thread,
             body,
-        )?
+        )?;
+        (reply_id, dest_lane, is_default_lane)
     };
     if status == inbox::ItemStatus::Unhandled {
         inbox::done_in(&project, std::slice::from_ref(&item.id), false, None)?;
     }
-    Ok((reply_id, target.slug))
+    let target_status = target_coordinator_status(ctx, &target, &dest_lane);
+    Ok(HandoffReply {
+        id: reply_id,
+        target_slug: target.slug,
+        lane: dest_lane,
+        is_default_lane,
+        target_status,
+    })
 }
 
 /// The lane a prompt goes to (§5.2, §12 commit 3): the caller's own, resolved
@@ -4963,8 +5093,11 @@ mod default_line_tests {
             detached_ticker: false,
         };
 
-        let (reply_id, target_slug) = reply_handoff(&ctx, "beta", &orig_id, "Looks good, approved.").unwrap();
-        assert_eq!(target_slug, "alpha");
+        let reply = reply_handoff(&ctx, "beta", &orig_id, "Looks good, approved.").unwrap();
+        assert_eq!(reply.target_slug, "alpha");
+        assert_eq!(reply.lane, "c-2");
+        assert!(!reply.is_default_lane);
+        assert_eq!(reply.target_status, TargetCoordinatorStatus::Unknown);
         // Original item in beta is archived.
         assert!(inbox::unhandled(&receiver).is_empty());
         let (_, orig_status) = inbox::load_item(&receiver, &orig_id).unwrap();
@@ -4972,12 +5105,158 @@ mod default_line_tests {
         // Reply landed in alpha's c-2 lane with Re: subject and in_reply_to.
         let replies = inbox::unhandled_in(&sender, "c-2");
         assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].id, reply_id);
+        assert_eq!(replies[0].id, reply.id);
         assert_eq!(replies[0].subject, "Re: contract-check");
         assert_eq!(replies[0].from_project, "beta");
         assert_eq!(replies[0].from_lane, "c-1");
         assert_eq!(replies[0].in_reply_to, orig_id);
         assert_eq!(replies[0].body, "Looks good, approved.");
+    }
+
+    #[test]
+    fn send_handoff_and_reply_detect_live_vs_offline_target_and_format_notes() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let alpha = crate::project::create(&root, "alpha", vec![]).unwrap();
+        let beta = crate::project::create(&root, "beta", vec![]).unwrap();
+        crate::lanes::Registry::ensure_written(&alpha).unwrap();
+        let mut areg = crate::lanes::Registry::load(&alpha).unwrap();
+        areg.create("ops", "Ops");
+        areg.save(&alpha).unwrap();
+        crate::lanes::Registry::ensure_written(&beta).unwrap();
+
+        let fake = crate::fake_hc::FakeCore::new();
+        let alpha_dir = alpha.canonical_dir().to_string_lossy().into_owned();
+        // Only alpha's default lane (c-1) is live; alpha's c-2 and beta's c-1 are offline.
+        fake.terminal(
+            "hp-alpha-1",
+            &alpha_dir,
+            &[
+                ("hp_agent", "hpc-alpha"),
+                ("hp_kind", "pi"),
+                (crate::labels::PROJECT_TOKEN, "alpha"),
+                (crate::lanes::TOKEN, "c-1"),
+            ],
+        );
+
+        let ctx = ctx(home.path(), &root, &fake);
+
+        // Sending to live default lane c-1 of alpha -> Live.
+        let live_sent = send_handoff(&ctx, "alpha", None, "ping-live", "Hello live c-1.", None).unwrap();
+        assert_eq!(live_sent.lane, "c-1");
+        assert!(live_sent.is_default_lane);
+        assert_eq!(live_sent.target_status, TargetCoordinatorStatus::Live);
+
+        // Sending to offline non-default lane c-2 of alpha -> Offline.
+        let offline_non_default = send_handoff(&ctx, "alpha", Some("ops"), "ping-ops", "Hello offline c-2.", None).unwrap();
+        assert_eq!(offline_non_default.lane, "c-2");
+        assert!(!offline_non_default.is_default_lane);
+        assert_eq!(offline_non_default.target_status, TargetCoordinatorStatus::Offline);
+        assert_eq!(
+            offline_coordinator_note("alpha", &offline_non_default.lane, offline_non_default.is_default_lane),
+            "note: target alpha (lane c-2) has no running coordinator; items will wait in its inbox until opened (run `hp open alpha --lane c-2` or pass `--open`)."
+        );
+
+        // Sending to offline default lane c-1 of beta -> Offline.
+        let offline_default = send_handoff(&ctx, "beta", None, "ping-beta", "Hello offline beta.", None).unwrap();
+        assert_eq!(offline_default.lane, "c-1");
+        assert!(offline_default.is_default_lane);
+        assert_eq!(offline_default.target_status, TargetCoordinatorStatus::Offline);
+        assert_eq!(
+            offline_coordinator_note("beta", &offline_default.lane, offline_default.is_default_lane),
+            "note: target beta (lane c-1) has no running coordinator; items will wait in its inbox until opened (run `hp open beta` or pass `--open`)."
+        );
+
+        // Reply from beta back to alpha c-2 (offline) -> Offline; back to alpha c-1 (live) -> Live.
+        let orig_c2 = inbox::write_handoff(&beta, "c-1", "from-c2", "alpha", "c-2", "Need review.").unwrap();
+        let reply_c2 = reply_handoff(&ctx, "beta", &orig_c2, "Reviewed.").unwrap();
+        assert_eq!(reply_c2.target_slug, "alpha");
+        assert_eq!(reply_c2.lane, "c-2");
+        assert!(!reply_c2.is_default_lane);
+        assert_eq!(reply_c2.target_status, TargetCoordinatorStatus::Offline);
+
+        let orig_c1 = inbox::write_handoff(&beta, "c-1", "from-c1", "alpha", "c-1", "Need review.").unwrap();
+        let reply_c1 = reply_handoff(&ctx, "beta", &orig_c1, "Reviewed.").unwrap();
+        assert_eq!(reply_c1.target_slug, "alpha");
+        assert_eq!(reply_c1.lane, "c-1");
+        assert!(reply_c1.is_default_lane);
+        assert_eq!(reply_c1.target_status, TargetCoordinatorStatus::Live);
+    }
+
+    #[test]
+    fn open_offline_target_wakes_offline_lane_and_is_noop_when_live() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let target = crate::project::create(&root, "rexa", vec![]).unwrap();
+        crate::lanes::Registry::ensure_written(&target).unwrap();
+        let mut reg = crate::lanes::Registry::load(&target).unwrap();
+        reg.create("ops", "Ops");
+        reg.save(&target).unwrap();
+
+        let fake = crate::fake_hc::FakeCore::new();
+        let ctx = ctx(home.path(), &root, &fake);
+
+        // Clean no-op when target is already Live: makes zero hc calls.
+        let opened = open_offline_target(&ctx, "rexa", "c-1", true, TargetCoordinatorStatus::Live).unwrap();
+        assert!(!opened);
+        assert!(fake.calls.borrow().is_empty(), "live --open must not invoke hc");
+
+        // Offline default lane: wakes coordinator via `open`.
+        let sent = send_handoff(&ctx, "rexa", None, "wake-default", "Please act on this.", None).unwrap();
+        assert_eq!(sent.target_status, TargetCoordinatorStatus::Offline);
+        let opened = open_offline_target(&ctx, "rexa", &sent.lane, sent.is_default_lane, sent.target_status).unwrap();
+        assert!(opened);
+        assert_eq!(fake.terminals.borrow().len(), 1);
+        assert!(target.coordinator().is_some(), "default lane coordinator record written");
+
+        // Subsequent send to default lane sees it as Live, and --open is now a no-op.
+        let sent2 = send_handoff(&ctx, "rexa", None, "second", "Now live.", None).unwrap();
+        assert_eq!(sent2.target_status, TargetCoordinatorStatus::Live);
+        let calls_before = fake.calls.borrow().len();
+        let opened2 = open_offline_target(&ctx, "rexa", &sent2.lane, sent2.is_default_lane, sent2.target_status).unwrap();
+        assert!(!opened2);
+        assert_eq!(fake.calls.borrow().len(), calls_before, "already-live target is not disturbed");
+
+        // Offline non-default lane c-2: wakes c-2 specifically without disturbing c-1.
+        let sent_c2 = send_handoff(&ctx, "rexa", Some("ops"), "wake-ops", "Wake c-2.", None).unwrap();
+        assert_eq!(sent_c2.lane, "c-2");
+        assert!(!sent_c2.is_default_lane);
+        assert_eq!(sent_c2.target_status, TargetCoordinatorStatus::Offline);
+        let opened_c2 = open_offline_target(&ctx, "rexa", &sent_c2.lane, sent_c2.is_default_lane, sent_c2.target_status).unwrap();
+        assert!(opened_c2);
+        assert_eq!(fake.terminals.borrow().len(), 2);
+        let reg_after = crate::lanes::Registry::load(&target).unwrap();
+        assert!(!reg_after.get("c-2").unwrap().pane_id.is_empty(), "c-2 got its own coordinator pane");
+    }
+
+    #[test]
+    fn open_offline_target_respects_safety_checks_without_losing_queued_handoff() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let target = crate::project::create(&root, "locked", vec![]).unwrap();
+        // Configure an invalid coordinator profile so `open` fails profile/safety resolution.
+        let md = target.dir().join("PROJECT.md");
+        let text = std::fs::read_to_string(&md).unwrap();
+        let updated = text.replace("coordinator_profile = ", "coordinator_profile = \"nonexistent-profile\"\n# ");
+        let updated = if updated == text {
+            text.replacen("+++", "+++\ncoordinator_profile = \"nonexistent-profile\"", 1)
+        } else {
+            updated
+        };
+        std::fs::write(&md, updated).unwrap();
+
+        let fake = crate::fake_hc::FakeCore::new();
+        let ctx = ctx(home.path(), &root, &fake);
+
+        let sent = send_handoff(&ctx, "locked", None, "queued-first", "Must stay queued.", None).unwrap();
+        assert_eq!(sent.target_status, TargetCoordinatorStatus::Offline);
+        assert_eq!(inbox::unhandled(&target).len(), 1);
+
+        let err = open_offline_target(&ctx, "locked", &sent.lane, sent.is_default_lane, sent.target_status).unwrap_err();
+        assert!(err.to_string().contains("nonexistent-profile"), "{err}");
+        // Handoff remains safely queued in target inbox.
+        assert_eq!(inbox::unhandled(&target).len(), 1);
+        assert_eq!(inbox::unhandled(&target)[0].id, sent.id);
     }
 
     #[test]
