@@ -1775,7 +1775,22 @@ pub fn lanes_holding_name(project: &Project, except: &str, name: &str) -> Vec<St
 /// one with the highest `state_change_seq` is the record rule 2 should match
 /// next ("the last one to speak wins"). The write is skipped when nothing
 /// changed.
+#[cfg(test)]
 pub fn refresh_instances(project: &Project, panes: &[crate::coordinator::LivePane], now: &str) -> Result<bool> {
+    refresh_instances_verified(project, panes, None, now)
+}
+
+/// Like [`refresh_instances`], but when `expected` is provided (the `Registry`
+/// snapshot observed before the tick sampled live agents), any lane whose
+/// recorded `pane_id`, `profile`, `agent_session`, or `agent_session_kind`
+/// changed on disk before acquiring `project.lock()` is skipped so a stale tick
+/// snapshot never clobbers a concurrent `open`, `lane assign`, or `doctor --fix`.
+pub fn refresh_instances_verified(
+    project: &Project,
+    panes: &[crate::coordinator::LivePane],
+    expected: Option<&Registry>,
+    now: &str,
+) -> Result<bool> {
     if !split_in_use(project) {
         return Ok(false);
     }
@@ -1810,6 +1825,14 @@ pub fn refresh_instances(project: &Project, panes: &[crate::coordinator::LivePan
         let Some(lane) = registry.lanes.iter_mut().find(|lane| lane.id == lane_id && lane.is_open()) else {
             continue;
         };
+        if let Some(baseline) = expected.and_then(|reg| reg.get(lane_id))
+            && (lane.pane_id != baseline.pane_id
+                || lane.profile != baseline.profile
+                || lane.agent_session != baseline.agent_session
+                || lane.agent_session_kind != baseline.agent_session_kind)
+        {
+            continue;
+        }
         lane.pane_id = pane.pane_id.clone();
         if !pane.agent_session.is_empty() {
             lane.agent_session = pane.agent_session.clone();
@@ -1857,14 +1880,20 @@ pub fn lane_adopt(ctx: &Ctx, project: Option<&str>, handle: &str) -> Result<()> 
     let socket = ctx.env.this_session().to_string();
     let herdr = crate::core::Core::new(ctx.env.hc_bin(), &socket, ctx.runner);
     let listed = herdr.agent_list().map_err(|error| anyhow::anyhow!("the herdr session at {socket} is not reachable: {error}"))?;
-    let early = listed
-        .iter()
-        .find(|agent| agent.in_terminal(&terminal))
-        .with_context(|| format!("no agent is detected in terminal {terminal} of the session at {socket}"))?;
+    let early = match listed.iter().find(|agent| agent.in_terminal(&terminal)).cloned() {
+        Some(agent) => agent,
+        // Allow explicitly adopting a manually-started harness (such as `agy`)
+        // that natively reports OSC 7501 status even before it carries `hp_*`
+        // labels, without loosening `agent_list()` for unrelated terminals.
+        None => herdr
+            .terminal_agent(&terminal)
+            .map_err(|error| anyhow::anyhow!("the herdr session at {socket} is not reachable: {error}"))?
+            .with_context(|| format!("no agent is detected in terminal {terminal} of the session at {socket}"))?,
+    };
     let pane = early.pane_id.clone();
     let project = match project {
         Some(slug) => Project::load(&ctx.root, slug)?,
-        None => project_for_pane(ctx, &socket, &pane)?,
+        None => project_for_agent(ctx, &early)?,
     };
     let home = project_home(&project);
     let canonical = project.canonical_dir().to_string_lossy().into_owned();
@@ -1878,9 +1907,10 @@ pub fn lane_adopt(ctx: &Ctx, project: Option<&str>, handle: &str) -> Result<()> 
         );
     }
     // Reuses the adoption path's refusals: another project's coordinator, an
-    // existing thread, no agent in the pane. This project's own old-record
-    // classification is exempt — that is exactly what `lane adopt` replaces.
-    let agent = crate::adopt::adoptable_agent_except(ctx, &herdr, &socket, &pane, Some(&project.slug))?;
+    // existing thread. This project's own old-record classification is exempt
+    // — that is exactly what `lane adopt` replaces.
+    crate::adopt::check_adoptable_agent(ctx, &socket, &early, Some(&project.slug))?;
+    let agent = early;
     if !exists(&project) {
         Registry::ensure_written(&project)?;
     }
@@ -1897,12 +1927,7 @@ pub fn lane_adopt(ctx: &Ctx, project: Option<&str>, handle: &str) -> Result<()> 
     // speak for: a lane whose terminal is gone keeps its name, so the next one
     // cannot be given the same (`names::free_coordinator`). This lane's own name
     // is not taken by itself.
-    let mut taken: Vec<String> = herdr
-        .agent_list()
-        .map_err(|error| anyhow::anyhow!("the herdr session at {socket} is not reachable: {error}"))?
-        .into_iter()
-        .map(|agent| agent.name)
-        .collect();
+    let mut taken: Vec<String> = listed.into_iter().map(|agent| agent.name).collect();
     taken.extend(names_of_other_lanes(&project, &lane.id));
     let agent_name = if agent.name.is_empty() { crate::names::free_coordinator(&project.slug, &taken) } else { agent.name.clone() };
     if agent.name != agent_name
@@ -1910,7 +1935,27 @@ pub fn lane_adopt(ctx: &Ctx, project: Option<&str>, handle: &str) -> Result<()> 
     {
         eprintln!("could not rename pane {pane} to `{agent_name}` ({error})");
     }
-    let session_id = agent.session_id().to_string();
+    if !agent.agent.is_empty()
+        && agent.tokens.get(crate::core::L_KIND).is_none_or(String::is_empty)
+        && let Err(error) = herdr.set_labels(&pane, &[(crate::core::L_KIND.to_string(), agent.agent.clone())])
+    {
+        eprintln!("could not label pane {pane} with {}={} ({error})", crate::core::L_KIND, agent.agent);
+    }
+    let mut session_id = agent.session_id().to_string();
+    let mut synced_agy_session = false;
+    if agent.agent == "agy"
+        && !crate::agents::is_agy_session_id(&session_id)
+        && let Some(conv) = ctx.env.agy_conversation_id()
+        && crate::agents::is_agy_session_id(conv)
+    {
+        session_id = conv.to_string();
+        synced_agy_session = true;
+    }
+    if synced_agy_session
+        && let Err(error) = herdr.set_labels(&pane, &[(crate::core::L_SESSION.to_string(), session_id.clone())])
+    {
+        eprintln!("could not label pane {pane} with {}={session_id} ({error})", crate::core::L_SESSION);
+    }
     let session_kind = if session_id.is_empty() { String::new() } else { agent.agent.clone() };
     let now = project::now();
     Registry::update(&project, |registry| {
@@ -1957,13 +2002,8 @@ pub fn lane_adopt(ctx: &Ctx, project: Option<&str>, handle: &str) -> Result<()> 
 /// The project a pane's own directory belongs to: the exact project home, not
 /// a worktree or `threads/<id>/` below it. Several matches are a configuration
 /// error worth reporting, not a coin flip.
-fn project_for_pane(ctx: &Ctx, socket: &str, pane: &str) -> Result<Project> {
-    // Read the pane's own directory before the adoption checks so the project
-    // can be chosen from it; `adoptable_agent_except` lists the agents again
-    // for its own refusals.
-    let herdr = crate::core::Core::new(ctx.env.hc_bin(), socket, ctx.runner);
-    let agents = herdr.agent_list().map_err(|error| anyhow::anyhow!("the herdr session at {socket} is not reachable: {error}"))?;
-    let agent = agents.iter().find(|agent| agent.pane_id == pane).with_context(|| format!("no agent is detected in pane {pane} of the session at {socket}"))?;
+fn project_for_agent(ctx: &Ctx, agent: &Agent) -> Result<Project> {
+    let pane = agent.pane_id.as_str();
     let dir = crate::core::own_dir(&agent.cwd, &agent.foreground_cwd).to_string();
     let mut found: Vec<Project> = Vec::new();
     for slug in crate::project::list_slugs(&ctx.root) {
@@ -3662,5 +3702,90 @@ mod tests {
         let parsed = crate::tasks::parse_with(&tasks_md, Some(&updated_reg));
         let hotfix = parsed.iter().find(|t| t.title == "Hotfix").unwrap();
         assert_eq!(hotfix.lane.as_deref(), Some("c-2"));
+    }
+
+    #[test]
+    fn refresh_instances_verified_skips_lane_rebound_after_baseline_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = crate::project::create(dir.path(), "demo", vec![]).unwrap();
+        Registry::ensure_written(&project).unwrap();
+        Registry::update(&project, |reg| {
+            reg.lanes[0].pane_id = "p-old".into();
+            reg.lanes[0].profile = "agy".into();
+            reg.lanes[0].agent_session = "old-sess".into();
+            reg.lanes[0].agent_session_kind = "agy".into();
+        })
+        .unwrap();
+        let baseline = Registry::load(&project).unwrap();
+
+        // Simulate concurrent `open` / `lane assign` rebinding c-1 to `p-new`.
+        Registry::update(&project, |reg| {
+            reg.lanes[0].pane_id = "p-new".into();
+            reg.lanes[0].agent_session = "new-sess".into();
+        })
+        .unwrap();
+
+        let stale_live = crate::coordinator::LivePane {
+            pane_id: "p-old".into(),
+            lane: "c-1".into(),
+            agent: "agy".into(),
+            agent_session: "old-sess".into(),
+            state_change_seq: 9,
+            ..Default::default()
+        };
+        let wrote = refresh_instances_verified(&project, &[stale_live], Some(&baseline), "2026-12-03T12:00:00Z").unwrap();
+        assert!(!wrote, "stale tick snapshot must be discarded when lane was rebound");
+        let after = Registry::load(&project).unwrap();
+        assert_eq!(after.lanes[0].pane_id, "p-new");
+        assert_eq!(after.lanes[0].agent_session, "new-sess");
+    }
+
+    #[test]
+    fn lane_adopt_adopts_unlabeled_osc_reported_agy_and_syncs_session() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = crate::project::create(&root, "demo", vec![]).unwrap();
+        let proj_home = project_home(&project);
+        let fake = crate::fake_hc::FakeCore::new();
+        let conv = "cdc0a506-f69e-4fa1-85e6-714da113562b";
+
+        // Manually started `agy`: no `hp_agent`, no `hp_kind`, only OSC `app=antigravity`.
+        let term = fake.terminal("t-manual-agy", &proj_home, &[]);
+        fake.set_status(&term.name, "done");
+        fake.set_status_app(&term.name, "antigravity");
+
+        // `agent_list()` must still exclude unlabeled standalone terminals.
+        let herdr = crate::core::Core::new("hc", "", &fake);
+        assert!(herdr.agent_list().unwrap().is_empty(), "agent_list must keep ignoring unlabeled terminals");
+
+        let env = crate::paths::Env::for_test(
+            home.path(),
+            &[("HC_TERMINAL_ID", term.address.as_str()), ("ANTIGRAVITY_CONVERSATION_ID", conv)],
+        );
+        let ctx = Ctx {
+            env: &env,
+            root,
+            config_dir: home.path().join("cfg"),
+            runner: &fake,
+            detached_ticker: false,
+        };
+        lane_adopt(&ctx, None, "c-1").unwrap();
+
+        let reg = Registry::load(&project).unwrap();
+        assert_eq!(reg.lanes[0].pane_id, term.name);
+        assert_eq!(reg.lanes[0].agent_session, conv);
+        assert_eq!(reg.lanes[0].agent_session_kind, "agy");
+
+        let coord = project.coordinator().unwrap();
+        assert_eq!(coord.pane_id, term.name);
+        assert_eq!(coord.agent, "agy");
+        assert_eq!(coord.agent_session, conv);
+        assert_eq!(coord.agent_session_kind, "agy");
+
+        let labels = fake.terminals.borrow().iter().find(|t| t.name == term.name).unwrap().labels.clone();
+        assert_eq!(labels.get(crate::core::L_KIND).map(String::as_str), Some("agy"));
+        assert_eq!(labels.get(crate::core::L_SESSION).map(String::as_str), Some(conv));
+        assert_eq!(labels.get(TOKEN).map(String::as_str), Some("c-1"));
+        assert!(!labels.get(crate::core::L_AGENT).map(String::as_str).unwrap_or("").is_empty());
     }
 }

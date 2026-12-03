@@ -22,8 +22,14 @@ pub struct Terminal {
     pub cwd: String,
     /// What the program last said over OSC 7501: idle, working, done, blocked, error…
     pub status: Option<String>,
+    /// Optional OSC 7501 `status.app` (defaults to `"pi"` when `None`).
+    pub status_app: Option<String>,
     /// Optional OSC 7501 `status.msg` (e.g. `agy` API error summary).
     pub status_msg: Option<String>,
+    /// Optional override for `hc interrupt` outcome (e.g. `"still_working"`,
+    /// `"unknown"`, `"exited"`). When set, `hc interrupt` returns this outcome
+    /// without changing `status` or `turn` unless `"stopped"`/`"exited"`.
+    pub interrupt_outcome: Option<String>,
     pub turn: u64,
     pub state: String,
     pub screen: String,
@@ -79,7 +85,8 @@ fn full(term: &Terminal) -> serde_json::Value {
         "last_cwd": term.cwd,
         "state": term.state,
         "status": term.status.as_ref().map(|state| {
-            let mut obj = serde_json::json!({"app": "pi", "state": state});
+            let app = term.status_app.as_deref().unwrap_or("pi");
+            let mut obj = serde_json::json!({"app": app, "state": state});
             if let Some(msg) = &term.status_msg {
                 obj["msg"] = serde_json::json!(msg);
             }
@@ -113,7 +120,9 @@ impl FakeCore {
             labels: labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             cwd: cwd.to_string(),
             status: None,
+            status_app: None,
             status_msg: None,
+            interrupt_outcome: None,
             turn: 0,
             state: "live".into(),
             screen: String::new(),
@@ -199,6 +208,18 @@ impl FakeCore {
             }
             term.status = Some(status.to_string());
             term.status_msg = Some(msg.to_string());
+        }
+    }
+
+    pub fn set_status_app(&self, name: &str, app: &str) {
+        if let Some(mut term) = self.find_mut(name) {
+            term.status_app = Some(app.to_string());
+        }
+    }
+
+    pub fn set_interrupt_outcome(&self, name: &str, outcome: Option<&str>) {
+        if let Some(mut term) = self.find_mut(name) {
+            term.interrupt_outcome = outcome.map(str::to_string);
         }
     }
 
@@ -337,6 +358,13 @@ impl FakeCore {
             // with [`FakeCore::set_turn`].
             ("interrupt", [id]) => match self.find_mut(id) {
                 Some(mut term) => {
+                    if let Some(forced) = term.interrupt_outcome.clone() {
+                        if matches!(forced.as_str(), "stopped" | "exited") && term.status.as_deref() == Some("working") {
+                            term.status = Some("idle".into());
+                            term.turn += 1;
+                        }
+                        return ok(serde_json::json!({"key": "esc", "outcome": forced}).to_string());
+                    }
                     let working = term.status.as_deref() == Some("working");
                     if working {
                         term.status = Some("idle".into());

@@ -139,11 +139,18 @@ fn trimmed_starts(line: &[char], prefix: &str) -> bool {
     text(line).trim_start().starts_with(prefix)
 }
 
+/// Returns `(leading_indent, dash_count)` when `line` is a horizontal rule
+/// consisting solely of `─` (at least 10 dashes, ignoring outer whitespace).
+fn rule_geometry(line: &[char]) -> Option<(usize, usize)> {
+    let indent = line.iter().take_while(|c| c.is_whitespace()).count();
+    let end = line.iter().rposition(|c| !c.is_whitespace()).map_or(indent, |i| i + 1);
+    let body = &line[indent..end];
+    (body.len() >= 10 && body.iter().all(|&c| c == '─')).then_some((indent, body.len()))
+}
+
 /// A horizontal rule: a line of box-drawing `─` only.
 fn is_rule(line: &[char]) -> bool {
-    let t = text(line);
-    let t = t.trim();
-    t.chars().count() >= 10 && t.chars().all(|c| c == '─')
+    rule_geometry(line).is_some()
 }
 
 /// The top border of Claude Code's input box: a rule that may carry one label.
@@ -161,15 +168,20 @@ fn is_labelled_rule(line: &[char]) -> bool {
 
 /// Returns `(at, end)` for an `agy` input box: `lines[at - 1]` is the top
 /// horizontal rule, `lines[at]` starts with `>`, and `lines[end]` is the
-/// closing horizontal rule.
+/// first closing horizontal rule matching the top border's exact column indent
+/// and width. Matching exact border geometry prevents an indented or shorter
+/// `─` line inside a multi-line draft from impersonating the box's bottom
+/// border while still stopping before any secondary banner rule below the box
+/// (such as `agy`'s background timer banner).
 fn agy_box_bounds(lines: &[Line]) -> Option<(usize, usize)> {
     let at = lines
         .iter()
         .enumerate()
         .rev()
-        .find(|(i, l)| trimmed_starts(l, ">") && *i > 0 && is_rule(&lines[*i - 1]))
+        .find(|(i, l)| trimmed_starts(l, ">") && *i > 0 && rule_geometry(&lines[*i - 1]).is_some())
         .map(|(i, _)| i)?;
-    let end = (at + 1..lines.len()).find(|&i| is_rule(&lines[i]))?;
+    let top_geom = rule_geometry(&lines[at - 1])?;
+    let end = (at + 1..lines.len()).find(|&i| rule_geometry(&lines[i]) == Some(top_geom))?;
     Some((at, end))
 }
 
@@ -829,5 +841,27 @@ Error ID: fda4d8bc-5638-4d31-8ab2-c9d8196b2598-96
         assert!(!is_agy_feedback_survey(" How's the CLI experience so far? Help us improve:\n"));
         // Missing question => false.
         assert!(!is_agy_feedback_survey(" [1] Good  [2] Fine  [3] Bad  [0] Skip\n"));
+    }
+
+    #[test]
+    fn agy_multiline_draft_with_indented_horizontal_rule_is_typed_not_empty() {
+        let border = "─".repeat(60);
+        // Exact counterexample from t-0135 P2-4: blank first line, indented 12-dash
+        // rule on line 2, actual draft text on line 3, then real 60-dash bottom border.
+        let screen = format!("{border}\n> \n  {}\n  actual draft text\n{border}\n? for shortcuts\n", "─".repeat(12));
+        assert_eq!(check("agy", &screen), Draft::Typed, "indented rule inside draft must not fake bottom border");
+        assert!(
+            box_text("agy", &screen).as_deref().unwrap_or("").contains("actual draft text"),
+            "draft text below inner rule must be captured"
+        );
+
+        // Even if the indented rule is the only content on line 2, it is still typed text.
+        let only_inner_rule = format!("{border}\n> \n  {}\n{border}\n", "─".repeat(12));
+        assert_eq!(check("agy", &only_inner_rule), Draft::Typed);
+
+        // A frame truncated before the real closing border (only an indented shorter rule
+        // appears below `>`) must return Unknown, never Empty.
+        let truncated = format!("{border}\n> \n  {}\n", "─".repeat(12));
+        assert_eq!(check("agy", &truncated), Draft::Unknown);
     }
 }

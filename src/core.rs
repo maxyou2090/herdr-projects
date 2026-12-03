@@ -220,7 +220,10 @@ impl Agent {
     }
 
     pub fn ready_for_brief(&self, kind: &str) -> bool {
-        self.ready() || (self.agent_status == "unknown" && self.interactive_ready && crate::prompt_box::knows(kind))
+        self.ready()
+            || (matches!(self.agent_status.as_str(), "unknown" | "error")
+                && self.interactive_ready
+                && crate::prompt_box::knows(kind))
     }
 
     pub fn works_in(&self, dir: &str) -> bool {
@@ -268,6 +271,34 @@ pub struct Created {
     pub workspace_id: String,
     pub tab_id: String,
     pub pane_id: String,
+}
+
+/// The outcome `hc interrupt` reported after pressing the stop key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptOutcome {
+    /// The program left `working` (or a shell got its prompt back), or there was nothing to stop.
+    Stopped,
+    /// The program exited.
+    Exited,
+    /// The stop key was sent, but the program stayed `working` past core's watch window.
+    StillWorking,
+    /// The program does not report status (or core returned an unrecognised outcome).
+    Unknown,
+}
+
+impl InterruptOutcome {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "stopped" | "nothing_to_stop" => Self::Stopped,
+            "exited" => Self::Exited,
+            "still_working" => Self::StillWorking,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn confirmed_stopped(self) -> bool {
+        matches!(self, Self::Stopped | Self::Exited)
+    }
 }
 
 /// A terminal as core reports it, cut to what this binary reads.
@@ -555,14 +586,92 @@ pub fn session_key(raw: &str) -> String {
     }
 }
 
+/// Acquires a per-terminal advisory file lock so concurrent `hp` invocations in
+/// the same pane (for example a coordinator and a same-pane subagent racing on
+/// first-write `hp_session`) serialize their `hc get` -> check -> `hc label`
+/// sequence. Best-effort: returns `None` if the lock directory cannot be created
+/// or locked.
+fn acquire_session_sync_lock(root: &std::path::Path, session: &str, terminal: &str) -> Option<std::fs::File> {
+    let dir = root.join(".session-sync");
+    std::fs::create_dir_all(&dir).ok()?;
+    let sanitize = |s: &str| -> String {
+        let cleaned: String = s
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        if cleaned.is_empty() { "default".into() } else { cleaned }
+    };
+    let path = dir.join(format!("{}-{}.lock", sanitize(&session_key(session)), sanitize(terminal)));
+    let file = std::fs::File::options().create(true).truncate(false).write(true).open(path).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+/// Best-effort persistence of a freshly synced `agy` `hp_session` into the
+/// project's `lanes.json` and `coordinator.json` under `project.lock()`, so a
+/// coordinator that exits before the next ticker pass does not lose its newly
+/// created conversation id. Only writes when the recorded `pane_id` still
+/// matches and the recorded `agent_session` is empty or not a valid `agy`
+/// UUIDv4.
+fn persist_synced_agy_session(root: &std::path::Path, term: &Term, session_id: &str) {
+    let project_slug = term.label(crate::labels::PROJECT_TOKEN);
+    if project_slug.is_empty() {
+        return;
+    }
+    let Ok(project) = crate::project::Project::load(root, &project_slug) else {
+        return;
+    };
+    let Ok(_lock) = project.lock() else {
+        return;
+    };
+    let pane_id = term.pane_id();
+    let lane_id = term.label(crate::lanes::TOKEN);
+    let now = crate::project::now();
+    if let Some(mut registry) = crate::lanes::Registry::load(&project) {
+        let mut changed = false;
+        let target = if !lane_id.is_empty() {
+            registry.lanes.iter_mut().find(|l| l.id == lane_id && l.is_open())
+        } else {
+            registry.lanes.iter_mut().find(|l| l.is_open() && l.pane_id == pane_id)
+        };
+        if let Some(lane) = target
+            && (lane.pane_id.is_empty() || lane.pane_id == pane_id)
+            && !crate::agents::is_agy_session_id(&lane.agent_session)
+        {
+            lane.pane_id = pane_id.clone();
+            lane.agent_session = session_id.to_string();
+            lane.agent_session_kind = "agy".to_string();
+            lane.last_active = now.clone();
+            changed = true;
+        }
+        if changed {
+            let _ = registry.save(&project);
+        }
+    }
+    let is_default_lane = lane_id.is_empty() || crate::lanes::writes_default_record(&project, &lane_id);
+    if is_default_lane {
+        let _ = project.update_coordinator_locked(|record| {
+            if record.pane_id == pane_id && !crate::agents::is_agy_session_id(&record.agent_session) {
+                record.agent_session = session_id.to_string();
+                record.agent_session_kind = "agy".to_string();
+                if record.agent.is_empty() {
+                    record.agent = "agy".to_string();
+                }
+            }
+        });
+    }
+}
+
 /// When `hp` runs inside an `agy` child shell in a herdr-core terminal
 /// (`HC_TERMINAL_ID` and `ANTIGRAVITY_CONVERSATION_ID` both set and non-empty),
 /// mirror the conversation id onto the terminal's `hp_session` label so the
 /// ticker syncs it into `lanes.json` and `coordinator.json`.
 ///
-/// Best-effort: if the label already holds the same value, or `hc` is
-/// unreachable / errors / times out, this returns `false` silently and never
-/// blocks or fails the main command.
+/// Serialized per terminal via an advisory lock file under `<root>/.session-sync`
+/// so concurrent processes in the same pane cannot race on first-write.
+/// Best-effort: if the label already holds the same value or another valid
+/// `agy` UUIDv4, or `hc` is unreachable / errors / times out, this returns
+/// `false` silently and never blocks or fails the main command.
 pub fn sync_agy_session(ctx: &crate::paths::Ctx) -> bool {
     let Some(terminal) = ctx.env.this_terminal() else {
         return false;
@@ -570,8 +679,15 @@ pub fn sync_agy_session(ctx: &crate::paths::Ctx) -> bool {
     let Some(conversation_id) = ctx.env.agy_conversation_id() else {
         return false;
     };
+    let _sync_lock = acquire_session_sync_lock(&ctx.root, ctx.env.this_session(), terminal);
     let herdr = Core::new(ctx.env.hc_bin(), ctx.env.this_session(), ctx.runner);
-    herdr.sync_session_label(terminal, conversation_id).unwrap_or(false)
+    match herdr.sync_session_label_inner(terminal, conversation_id) {
+        Ok(Some(term)) => {
+            persist_synced_agy_session(&ctx.root, &term, conversation_id);
+            true
+        }
+        _ => false,
+    }
 }
 
 impl<'a> Core<'a> {
@@ -735,24 +851,25 @@ impl<'a> Core<'a> {
     /// Returns `Ok(true)` when a write was performed, `Ok(false)` when already
     /// up to date or skipped. Uses a short timeout so a slow or unreachable
     /// core never stalls an `hp` subcommand.
+    #[cfg(test)]
     pub fn sync_session_label(&self, pane: &str, session_id: &str) -> Result<bool, CoreError> {
+        Ok(self.sync_session_label_inner(pane, session_id)?.is_some())
+    }
+
+    fn sync_session_label_inner(&self, pane: &str, session_id: &str) -> Result<Option<Term>, CoreError> {
         let pane = pane.trim();
         let session_id = session_id.trim();
         if pane.is_empty() || session_id.is_empty() || session_id.starts_with('-') || !crate::agents::is_agy_session_id(session_id) {
-            return Ok(false);
+            return Ok(None);
         }
-        let current = match view::term(&self.session, pane) {
-            Some(term) => term,
-            None => {
-                let result = self.json(&["get", pane], SESSION_SYNC_TIMEOUT)?;
-                let term: Term = serde_json::from_value(result).map_err(|e| CoreError {
-                    code: "failed".into(),
-                    message: format!("`hc get {pane}` reply changed: {e}"),
-                })?;
-                view::put_term(&self.session, pane, &term);
-                term
-            }
-        };
+        // Always fetch a fresh terminal snapshot rather than trusting the
+        // in-process view cache so CAS checks see any concurrent writer.
+        let result = self.json(&["get", pane], SESSION_SYNC_TIMEOUT)?;
+        let current: Term = serde_json::from_value(result).map_err(|e| CoreError {
+            code: "failed".into(),
+            message: format!("`hc get {pane}` reply changed: {e}"),
+        })?;
+        view::put_term(&self.session, pane, &current);
         let kind_label = current.label(L_KIND);
         let raw_kind = if !kind_label.is_empty() {
             kind_label.as_str()
@@ -762,11 +879,11 @@ impl<'a> Core<'a> {
         let is_agy = crate::agents::canonical_kind(raw_kind) == "agy";
         let is_coordinator = current.label(L_AGENT).starts_with("hpc-") || !current.label(crate::lanes::TOKEN).is_empty();
         if !is_agy || !is_coordinator {
-            return Ok(false);
+            return Ok(None);
         }
         let existing = current.label(L_SESSION);
         if existing == session_id || crate::agents::is_agy_session_id(&existing) {
-            return Ok(false);
+            return Ok(None);
         }
         let pair = format!("{L_SESSION}={session_id}");
         self.json(&["label", pane, &pair], SESSION_SYNC_TIMEOUT).map(|_| ())?;
@@ -775,7 +892,46 @@ impl<'a> Core<'a> {
         if !pane_id.is_empty() && pane_id != pane {
             view::relabel(&self.session, &pane_id, &[(L_SESSION, session_id)]);
         }
-        Ok(true)
+        Ok(Some(current))
+    }
+
+    /// Reads one terminal directly and returns an `Agent` when it is either
+    /// already labeled with `hp_agent` or is a live terminal natively reporting
+    /// a known harness via OSC 7501 (`reported: true`, `status.app` maps to a
+    /// known harness such as `antigravity` -> `agy`).
+    ///
+    /// Scoped to explicit adoption paths (`hp lane adopt`) so `agent_list()`
+    /// continues to ignore unrelated standalone terminals.
+    pub fn terminal_agent(&self, target: &str) -> Result<Option<Agent>, CoreError> {
+        let result = self.json(&["get", target], CALL_TIMEOUT)?;
+        let term: Term = serde_json::from_value(result).map_err(|e| CoreError {
+            code: "failed".into(),
+            message: format!("`hc get {target}` reply changed: {e}"),
+        })?;
+        if !term.live() {
+            return Ok(None);
+        }
+        if !term.label(L_AGENT).is_empty() {
+            return Ok(Some(Self::term_to_agent(&term)));
+        }
+        if !term.reported {
+            return Ok(None);
+        }
+        let raw_kind = {
+            let kind_label = term.label(L_KIND);
+            if !kind_label.is_empty() {
+                kind_label
+            } else {
+                term.status.as_ref().and_then(|s| s.app.clone()).unwrap_or_default()
+            }
+        };
+        let kind = crate::agents::canonical_kind(&raw_kind);
+        if !crate::agents::is_kind(kind) {
+            return Ok(None);
+        }
+        let mut agent = Self::term_to_agent(&term);
+        agent.agent = kind.to_string();
+        Ok(Some(agent))
     }
 
     fn term_to_pane(t: &Term) -> Pane {
@@ -1489,13 +1645,12 @@ impl<'a> Core<'a> {
     }
 
     /// Presses the harness's stop key in a terminal: `hc interrupt`, the same
-    /// escape a person would type. What core reports (`stopped`, or a key sent
-    /// with no effect) is not read here: the caller records that it tried, and
-    /// the pane's own status is the answer on the next tick.
-    pub fn interrupt(&self, pane: &str) -> Result<(), CoreError> {
-        let pressed = self.json(&["interrupt", pane], INTERRUPT_TIMEOUT).map(|_| ());
+    /// escape a person would type. Returns core's reported `outcome` so callers
+    /// can distinguish a confirmed stop/exit from `still_working` or `unknown`.
+    pub fn interrupt(&self, pane: &str) -> Result<InterruptOutcome, CoreError> {
+        let reply = self.json(&["interrupt", pane], INTERRUPT_TIMEOUT);
         view::forget_pane(&self.session, pane);
-        pressed
+        reply.map(|value| InterruptOutcome::parse(value.get("outcome").and_then(|v| v.as_str()).unwrap_or("")))
     }
 
     /// Pasting text without a submit is not something core offers: `send` is
@@ -2199,5 +2354,118 @@ mod tests {
         let cached = view::term("", "hp-demo-1").unwrap();
         assert!(!cached.labels.contains_key(L_WS_LABEL), "empty value must remove label from cached term: {:?}", cached.labels);
         view::end();
+    }
+
+    #[test]
+    fn sync_agy_session_fetches_fresh_state_and_persists_to_project_records() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = crate::project::create(&root, "demo", vec![]).unwrap();
+        let fake = crate::fake_hc::FakeCore::new();
+        let dir = project.dir().to_string_lossy().into_owned();
+        let coord_conv = "cdc0a506-f69e-4fa1-85e6-714da113562b";
+        let subagent_conv = "58210f08-dbe3-4016-ab49-8d8d93ec6f4e";
+
+        let term = fake.terminal(
+            "hp-demo-1",
+            &dir,
+            &[
+                (L_AGENT, "hpc-demo"),
+                (L_KIND, "agy"),
+                (crate::labels::PROJECT_TOKEN, "demo"),
+                (crate::lanes::TOKEN, "c-1"),
+            ],
+        );
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+        crate::lanes::Registry::update(&project, |reg| {
+            reg.lanes[0].pane_id = term.name.clone();
+            reg.lanes[0].profile = "agy".into();
+        })
+        .unwrap();
+        project
+            .update_coordinator(|c| {
+                c.pane_id = term.name.clone();
+                c.agent = "agy".into();
+            })
+            .unwrap();
+
+        // Populate view cache with stale empty `hp_session`.
+        view::begin();
+        let herdr = Core::new("hc", "", &fake);
+        let _ = herdr.terminals().unwrap();
+
+        // First sync writes `hp_session` AND immediately persists to lanes.json + coordinator.json.
+        let env_coord = crate::paths::Env::for_test(
+            home.path(),
+            &[("HC_TERMINAL_ID", term.address.as_str()), ("ANTIGRAVITY_CONVERSATION_ID", coord_conv)],
+        );
+        let ctx_coord = crate::paths::Ctx {
+            env: &env_coord,
+            root: root.clone(),
+            config_dir: home.path().join("cfg"),
+            runner: &fake,
+            detached_ticker: false,
+        };
+        assert!(sync_agy_session(&ctx_coord), "first sync writes hp_session");
+        let reg = crate::lanes::Registry::load(&project).unwrap();
+        assert_eq!(reg.lanes[0].agent_session, coord_conv);
+        assert_eq!(reg.lanes[0].agent_session_kind, "agy");
+        let coord = project.coordinator().unwrap();
+        assert_eq!(coord.agent_session, coord_conv);
+        assert_eq!(coord.agent_session_kind, "agy");
+
+        // Even if the in-process view cache were stale (missing `hp_session`), a second writer
+        // (same-pane subagent) fetches fresh `hc get` and refuses to overwrite the valid UUIDv4.
+        view::relabel("", &term.address, &[(L_SESSION, "")]);
+        let before_labels = fake.calls.borrow().iter().filter(|c| c.contains(" label ")).count();
+        let env_sub = crate::paths::Env::for_test(
+            home.path(),
+            &[("HC_TERMINAL_ID", term.address.as_str()), ("ANTIGRAVITY_CONVERSATION_ID", subagent_conv)],
+        );
+        let ctx_sub = crate::paths::Ctx {
+            env: &env_sub,
+            root: root.clone(),
+            config_dir: home.path().join("cfg"),
+            runner: &fake,
+            detached_ticker: false,
+        };
+        assert!(!sync_agy_session(&ctx_sub), "fresh hc get sees existing valid UUIDv4 and blocks subagent overwrite");
+        let after_labels = fake.calls.borrow().iter().filter(|c| c.contains(" label ")).count();
+        assert_eq!(before_labels, after_labels);
+        view::end();
+    }
+
+    #[test]
+    fn interrupt_parses_all_core_outcomes() {
+        assert_eq!(InterruptOutcome::parse("stopped"), InterruptOutcome::Stopped);
+        assert_eq!(InterruptOutcome::parse("nothing_to_stop"), InterruptOutcome::Stopped);
+        assert_eq!(InterruptOutcome::parse("exited"), InterruptOutcome::Exited);
+        assert_eq!(InterruptOutcome::parse("still_working"), InterruptOutcome::StillWorking);
+        assert_eq!(InterruptOutcome::parse("unknown"), InterruptOutcome::Unknown);
+        assert_eq!(InterruptOutcome::parse(""), InterruptOutcome::Unknown);
+
+        assert!(InterruptOutcome::Stopped.confirmed_stopped());
+        assert!(InterruptOutcome::Exited.confirmed_stopped());
+        assert!(!InterruptOutcome::StillWorking.confirmed_stopped());
+        assert!(!InterruptOutcome::Unknown.confirmed_stopped());
+
+        let runner = crate::runner::fake::FakeRunner::new();
+        let herdr = Core::new("hc", "", &runner);
+        runner.on("interrupt t1", crate::runner::fake::ok(r#"{"key":"esc","outcome":"still_working"}"#));
+        assert_eq!(herdr.interrupt("t1").unwrap(), InterruptOutcome::StillWorking);
+    }
+
+    #[test]
+    fn ready_for_brief_accepts_error_when_interactive_and_prompt_box_known() {
+        let mut agent = Agent {
+            agent: "agy".into(),
+            agent_status: "error".into(),
+            interactive_ready: true,
+            ..Default::default()
+        };
+        assert!(agent.ready_for_brief("agy"));
+        assert!(!agent.ready_for_brief("unknown-harness"));
+        agent.interactive_ready = false;
+        assert!(!agent.ready_for_brief("agy"));
     }
 }
