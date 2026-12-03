@@ -176,6 +176,10 @@ pub struct Thread {
     pub after: Vec<String>,
 }
 
+fn is_cancelled_or_abandoned_reason(reason: &str) -> bool {
+    matches!(reason, "cancelled while queued" | "abandoned")
+}
+
 impl Thread {
     pub fn report_path(&self) -> String {
         format!("{}/report.md", self.thread_dir)
@@ -205,6 +209,9 @@ impl Thread {
                     return format!("{dep_id} (missing)");
                 };
                 if dep.status == Status::Resolved && dep.error.is_empty() {
+                    if is_cancelled_or_abandoned_reason(&dep.resolved_reason) {
+                        return format!("{dep_id} (blocked: {})", dep.resolved_reason);
+                    }
                     return format!("{dep_id} (resolved)");
                 }
                 if dep.status == Status::Failed || !dep.error.is_empty() || dep.brief_stuck || dep.last_state == "error" {
@@ -381,7 +388,7 @@ pub fn validate_after(project: &Project, self_id: &str, after: &[String]) -> Res
 }
 
 /// Checks whether a thread's `--after` dependencies are all resolved without
-/// error, still in progress, or blocked by a failed/stuck upstream.
+/// error, still in progress, or blocked by a failed/stuck/cancelled/abandoned upstream.
 pub fn upstream_status(project: &Project, after: &[String]) -> UpstreamStatus {
     if after.is_empty() {
         return UpstreamStatus::Ready;
@@ -391,27 +398,52 @@ pub fn upstream_status(project: &Project, after: &[String]) -> UpstreamStatus {
     for dep_id in after {
         match load(project, dep_id) {
             Err(_) => blocked.push(format!("{dep_id} (missing)")),
-            Ok(dep) => {
-                if dep.status == Status::Resolved && dep.error.is_empty() {
-                    continue;
-                }
-                if dep.status == Status::Failed || !dep.error.is_empty() || dep.brief_stuck || dep.last_state == "error" {
-                    let why = if !dep.error.is_empty() {
-                        format!("failed: {}", dep.error)
-                    } else if dep.brief_stuck {
-                        "brief stuck".to_string()
-                    } else if dep.status == Status::Failed {
-                        "failed".to_string()
-                    } else {
-                        "error".to_string()
-                    };
-                    blocked.push(format!("{dep_id} ({why})"));
-                } else {
-                    waiting = true;
-                }
-            }
+            Ok(dep) => classify_upstream_dep(dep_id, &dep, &mut blocked, &mut waiting),
         }
     }
+    finish_upstream_status(blocked, waiting)
+}
+
+/// Same as [`upstream_status`], using an already-loaded slice of threads.
+pub fn upstream_status_from(threads: &[Thread], after: &[String]) -> UpstreamStatus {
+    if after.is_empty() {
+        return UpstreamStatus::Ready;
+    }
+    let mut blocked = Vec::new();
+    let mut waiting = false;
+    for dep_id in after {
+        match threads.iter().find(|t| t.id == *dep_id) {
+            None => blocked.push(format!("{dep_id} (missing)")),
+            Some(dep) => classify_upstream_dep(dep_id, dep, &mut blocked, &mut waiting),
+        }
+    }
+    finish_upstream_status(blocked, waiting)
+}
+
+fn classify_upstream_dep(dep_id: &str, dep: &Thread, blocked: &mut Vec<String>, waiting: &mut bool) {
+    if dep.status == Status::Resolved && dep.error.is_empty() {
+        if is_cancelled_or_abandoned_reason(&dep.resolved_reason) {
+            blocked.push(format!("{dep_id} ({})", dep.resolved_reason));
+        }
+        return;
+    }
+    if dep.status == Status::Failed || !dep.error.is_empty() || dep.brief_stuck || dep.last_state == "error" {
+        let why = if !dep.error.is_empty() {
+            format!("failed: {}", dep.error)
+        } else if dep.brief_stuck {
+            "brief stuck".to_string()
+        } else if dep.status == Status::Failed {
+            "failed".to_string()
+        } else {
+            "error".to_string()
+        };
+        blocked.push(format!("{dep_id} ({why})"));
+    } else {
+        *waiting = true;
+    }
+}
+
+fn finish_upstream_status(blocked: Vec<String>, waiting: bool) -> UpstreamStatus {
     if !blocked.is_empty() {
         UpstreamStatus::Blocked(blocked)
     } else if waiting {
@@ -531,6 +563,28 @@ pub enum QueuedClaim {
     CheckoutBusy { conflict_id: String, conflict_title: String },
 }
 
+/// Returns the active/starting `Kind::Checkout` thread occupying the same
+/// repository as `thread`, if any.
+pub fn checkout_conflict<'a>(thread: &Thread, threads: &'a [Thread]) -> Option<&'a Thread> {
+    if thread.kind != Kind::Checkout || thread.repo.is_empty() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(&thread.repo)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| thread.repo.clone());
+    threads.iter().find(|other| {
+        other.id != thread.id
+            && other.kind == Kind::Checkout
+            && matches!(other.status, Status::Open | Status::Starting)
+            && (!other.pane_id.is_empty() || other.status == Status::Starting)
+            && (other.repo == thread.repo
+                || other.repo == canonical
+                || std::fs::canonicalize(&other.repo)
+                    .map(|p| p.to_string_lossy().into_owned() == canonical)
+                    .unwrap_or(false))
+    })
+}
+
 /// Atomically claims placement of a queued thread under `project.lock()`.
 /// Prevents resurrecting a thread that was concurrently resolved after the
 /// ticker's snapshot, and serializes `Kind::Checkout` placement on the same
@@ -545,23 +599,11 @@ pub fn claim_queued_placement(project: &Project, id: &str) -> Result<QueuedClaim
         return Ok(QueuedClaim::Skipped);
     }
     if thread.kind == Kind::Checkout && !thread.repo.is_empty() {
-        let canonical = std::fs::canonicalize(&thread.repo)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| thread.repo.clone());
-        if let Some(conflict) = list(project).into_iter().find(|other| {
-            other.id != thread.id
-                && other.kind == Kind::Checkout
-                && matches!(other.status, Status::Open | Status::Starting)
-                && (!other.pane_id.is_empty() || other.status == Status::Starting)
-                && (other.repo == thread.repo
-                    || other.repo == canonical
-                    || std::fs::canonicalize(&other.repo)
-                        .map(|p| p.to_string_lossy().into_owned() == canonical)
-                        .unwrap_or(false))
-        }) {
+        let all = list(project);
+        if let Some(conflict) = checkout_conflict(&thread, &all) {
             return Ok(QueuedClaim::CheckoutBusy {
-                conflict_id: conflict.id,
-                conflict_title: conflict.title,
+                conflict_id: conflict.id.clone(),
+                conflict_title: conflict.title.clone(),
             });
         }
     }
@@ -1132,6 +1174,9 @@ pub struct Live {
     pub self_report: Option<crate::progress::Record>,
     /// Seconds since that report (0 without one).
     pub report_age_secs: i64,
+    /// When this queued `--after` thread is blocked by a failed, stalled,
+    /// missing, cancelled, or abandoned upstream, the human-readable reason.
+    pub queued_blocked: Option<String>,
 }
 
 impl Live {
@@ -1172,7 +1217,11 @@ pub fn group(thread: &Thread, live: &Live, now: jiff::Timestamp) -> Group {
     }
     // 2b: queued waiting on `--after` upstream dependencies (no pane placed yet).
     if thread.is_queued() {
-        return Group::Queued;
+        return if live.queued_blocked.is_some() {
+            Group::WaitingOnYou
+        } else {
+            Group::Queued
+        };
     }
     // 2c: unqueued and awaiting placement by the ticker on the next tick.
     if thread.status == Status::Open
@@ -1272,6 +1321,7 @@ pub fn live_state(thread: &Thread, agents: &[Agent], panes: &[Pane], now: jiff::
         state_secs,
         self_report: None,
         report_age_secs: 0,
+        queued_blocked: None,
     }
 }
 
@@ -2361,6 +2411,51 @@ mod tests {
         })
         .unwrap();
         assert_eq!(claim_queued_placement(&project, &q2.id).unwrap(), QueuedClaim::Skipped);
+    }
+
+    #[test]
+    fn upstream_cancelled_or_abandoned_blocks_downstream_and_surfaces_waiting_on_you() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project::create(dir.path(), "demo", vec![]).unwrap();
+        let now: jiff::Timestamp = "2026-12-01T12:00:00Z".parse().unwrap();
+
+        let cancelled = allocate(&project, |t| {
+            t.title = "Cancelled".into();
+            t.status = Status::Resolved;
+            t.resolved_reason = "cancelled while queued".into();
+        })
+        .unwrap();
+        let abandoned = allocate(&project, |t| {
+            t.title = "Abandoned".into();
+            t.status = Status::Resolved;
+            t.resolved_reason = "abandoned".into();
+        })
+        .unwrap();
+        let queued = allocate(&project, |t| {
+            t.title = "Downstream".into();
+            t.status = Status::Open;
+            t.prompt_pending = true;
+            t.after = vec![cancelled.id.clone(), abandoned.id.clone()];
+        })
+        .unwrap();
+
+        match upstream_status(&project, &queued.after) {
+            UpstreamStatus::Blocked(reasons) => {
+                assert_eq!(reasons.len(), 2, "{reasons:?}");
+                assert!(reasons[0].contains("cancelled while queued"), "{reasons:?}");
+                assert!(reasons[1].contains("abandoned"), "{reasons:?}");
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        let note = queued.queued_note_with(&[cancelled, abandoned], now).unwrap();
+        assert!(note.contains("blocked: cancelled while queued"), "{note}");
+        assert!(note.contains("blocked: abandoned"), "{note}");
+
+        let blocked_live = Live {
+            queued_blocked: Some("upstream abandoned".into()),
+            ..Live::default()
+        };
+        assert_eq!(group(&queued, &blocked_live, now), Group::WaitingOnYou);
     }
 }
 

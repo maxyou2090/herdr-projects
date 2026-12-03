@@ -1964,13 +1964,31 @@ fn launch_pass(
             match thread::upstream_status(project, &t.after) {
                 thread::UpstreamStatus::Waiting => {
                     state.queued_blocked.remove(&t.id);
+                    if t.last_group != thread::Group::Queued.token()
+                        && let Ok(updated) = thread::update(project, &t.id, |t| {
+                            if t.is_queued() {
+                                t.last_group = thread::Group::Queued.token().to_string();
+                            }
+                        })
+                    {
+                        thread_cache.put_thread(&project.slug, updated);
+                    }
                     continue;
                 }
                 thread::UpstreamStatus::Blocked(reasons) => {
                     let sig = reasons.join("; ");
+                    if t.last_group != thread::Group::WaitingOnYou.token()
+                        && let Ok(updated) = thread::update(project, &t.id, |t| {
+                            if t.is_queued() {
+                                t.last_group = thread::Group::WaitingOnYou.token().to_string();
+                            }
+                        })
+                    {
+                        thread_cache.put_thread(&project.slug, updated);
+                    }
                     if state.queued_blocked.get(&t.id).map(String::as_str) != Some(sig.as_str()) {
                         let summary = format!(
-                            "{} is queued after upstream thread(s) that failed or stalled: {sig}",
+                            "{} is queued after upstream thread(s) that failed, stalled, or were cancelled/abandoned: {sig}",
                             steps::thread_label(t)
                         );
                         if let Err(error) = inbox::write_in(
@@ -2035,31 +2053,37 @@ fn launch_pass(
                 }
                 Err(error) => {
                     let message = format!("{error:#}");
+                    let mut transitioned = false;
                     if let Ok(updated) = thread::update(project, &t.id, |t| {
-                        t.status = thread::Status::Failed;
-                        t.prompt_pending = false;
-                        t.error = message.clone();
+                        if t.status == thread::Status::Starting {
+                            t.status = thread::Status::Failed;
+                            t.prompt_pending = false;
+                            t.error = message.clone();
+                            transitioned = true;
+                        }
                     }) {
                         thread_cache.put_thread(&project.slug, updated);
                     }
-                    let summary = format!(
-                        "{} failed to place after its upstream resolved: {message}. Fix the cause and run `thread restart {} {}` (or `thread resolve {} {}`).",
-                        steps::thread_label(t),
-                        project.slug,
-                        t.id,
-                        project.slug,
-                        t.id,
-                    );
-                    if let Err(inbox_err) = inbox::write_in(
-                        project,
-                        &inbox::lane_of_thread(project, &t.id),
-                        "thread-error",
-                        &t.id,
-                        "queued placement failed",
-                        &summary,
-                        "",
-                    ) {
-                        errors.push(inbox_err.context(format!("{}: place queued inbox item", t.id)));
+                    if transitioned {
+                        let summary = format!(
+                            "{} failed to place after its upstream resolved: {message}. Fix the cause and run `thread restart {} {}` (or `thread resolve {} {}`).",
+                            steps::thread_label(t),
+                            project.slug,
+                            t.id,
+                            project.slug,
+                            t.id,
+                        );
+                        if let Err(inbox_err) = inbox::write_in(
+                            project,
+                            &inbox::lane_of_thread(project, &t.id),
+                            "thread-error",
+                            &t.id,
+                            "queued placement failed",
+                            &summary,
+                            "",
+                        ) {
+                            errors.push(inbox_err.context(format!("{}: place queued inbox item", t.id)));
+                        }
                     }
                     errors.push(error.context(format!("{}: place queued", t.id)));
                     continue;

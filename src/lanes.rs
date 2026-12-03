@@ -359,12 +359,12 @@ impl Registry {
         if exists(project) {
             return Ok(false);
         }
-        let registry = Registry::synthesized(project);
         let _lock = project.lock()?;
         // Re-read under the lock: another command may have written meanwhile.
         if exists(project) {
             return Ok(false);
         }
+        let registry = Registry::synthesized(project);
         // Preserve pre-lane inbox-seen state under the default lane *before*
         // publishing `lanes.json`, so seen items are not nudged a second time.
         migrate_inbox_seen(project)?;
@@ -1003,27 +1003,64 @@ pub fn lane_of_initiator(ctx: &Ctx, project: &Project, agents: &[Agent]) -> Stri
     }
 }
 
+/// Resolves the caller's lane identity in `project` via a single `hc get <HC_TERMINAL_ID>`
+/// lookup when `lanes.json` is in use, distinguishing `Known`, `Ambiguous`, and `None`
+/// (external shell, non-agent pane, other project, or pre-lane project).
+pub fn caller_lane_resolution(ctx: &Ctx, project: &Project) -> LaneResolution {
+    if !split_in_use(project) {
+        return LaneResolution::None;
+    }
+    let Some(terminal) = ctx.env.this_terminal() else {
+        return LaneResolution::None;
+    };
+    let session = if !ctx.env.this_session().is_empty() {
+        ctx.env.this_session().to_string()
+    } else {
+        project.coordinator().map(|c| c.socket).unwrap_or_default()
+    };
+    let Ok(pane) = crate::core::Core::new(ctx.env.hc_bin(), &session, ctx.runner).pane_get(terminal) else {
+        return LaneResolution::None;
+    };
+    let agent_name = pane
+        .tokens
+        .get(crate::core::L_AGENT)
+        .map(String::as_str)
+        .unwrap_or("");
+    if agent_name.is_empty() {
+        return LaneResolution::None;
+    }
+    let agent = Agent {
+        pane_id: pane.pane_id,
+        tab_id: pane.tab_id,
+        workspace_id: pane.workspace_id,
+        name: agent_name.to_string(),
+        agent: String::new(),
+        agent_status: String::new(),
+        agent_status_msg: String::new(),
+        cwd: pane.cwd,
+        foreground_cwd: pane.foreground_cwd,
+        terminal_id: pane.terminal_id,
+        state_change_seq: 0,
+        agent_session: pane
+            .tokens
+            .get(crate::core::L_SESSION)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .map(|value| crate::core::AgentSession { value }),
+        interactive_ready: false,
+        tokens: pane.tokens,
+    };
+    resolve_in_project(project, &agent)
+}
+
 /// Resolves the caller's lane in `project` when `lanes.json` is in use.
 /// Returns `""` when the project has no lanes, the caller is not in a core
 /// terminal, or the terminal does not resolve to a single known lane.
-///
-/// In the default `herdr-core` session (`HC_SESSION` empty while
-/// `HC_TERMINAL_ID` is set), fetches `Core::agent_list()` best-effort so
-/// non-default lanes are identified accurately instead of falling back to an
-/// empty agent slice.
 pub fn caller_lane(ctx: &Ctx, project: &Project) -> String {
-    if !split_in_use(project) || ctx.env.this_terminal().is_none() {
-        return String::new();
-    }
-    let agents = if ctx.env.this_session().is_empty() {
-        let session = project.coordinator().map(|c| c.socket).unwrap_or_default();
-        crate::core::Core::new(ctx.env.hc_bin(), &session, ctx.runner)
-            .agent_list()
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    lane_of_initiator(ctx, project, &agents)
+    caller_lane_resolution(ctx, project)
+        .lane_id()
+        .map(str::to_string)
+        .unwrap_or_default()
 }
 
 /// The lane a `context` is being read from — the reader's terminal

@@ -615,7 +615,7 @@ enum ThreadCommand {
     Resolve {
         slug: String,
         id: String,
-        #[arg(long, conflicts_with_all = ["keep_worktree", "skip_copy", "discard_uncopied"])]
+        #[arg(long, conflicts_with_all = ["keep_worktree", "skip_copy", "discard_uncopied", "abandon", "done"])]
         reopen: bool,
         /// Keep the worktree and branch
         #[arg(long)]
@@ -626,6 +626,12 @@ enum ThreadCommand {
         /// Remove the worktree even though not everything in it was copied home
         #[arg(long)]
         discard_uncopied: bool,
+        /// Mark the thread as abandoned (blocks downstream `--after` threads and never auto-ticks TASKS.md)
+        #[arg(long, conflicts_with_all = ["reopen", "done"])]
+        abandon: bool,
+        /// Mark the thread's work as delivered and auto-tick any linked unchecked TASKS.md item
+        #[arg(long, conflicts_with_all = ["reopen", "abandon"])]
+        done: bool,
     },
 }
 
@@ -884,11 +890,18 @@ fn profile_change(ctx: &Ctx, command: ProfileCommand) -> Result<crate::profiles:
 fn resolve_inbox_done_lane(ctx: &Ctx, project: &Project, lane: Option<&str>, all_lanes: bool, force: bool) -> Result<Option<String>> {
     if all_lanes {
         if !force && lanes::split_in_use(project) {
-            let caller = lanes::caller_lane(ctx, project);
-            if !caller.is_empty() {
-                bail!(
-                    "refusing `--all-lanes` from inside lane `{caller}`'s coordinator pane (it would archive other lanes' unhandled items); run from a plain shell, use `--all` for your own lane, or pass `--force`"
-                );
+            match lanes::caller_lane_resolution(ctx, project) {
+                lanes::LaneResolution::Known { lane, .. } => {
+                    bail!(
+                        "refusing `--all-lanes` from inside lane `{lane}`'s coordinator pane (it would archive other lanes' unhandled items); run from a plain shell, use `--all` for your own lane, or pass `--force`"
+                    );
+                }
+                lanes::LaneResolution::Ambiguous { reason } => {
+                    bail!(
+                        "refusing `--all-lanes` from an ambiguous coordinator pane ({reason}); adopt a lane first, run from a plain shell, or pass `--force`"
+                    );
+                }
+                lanes::LaneResolution::None => {}
             }
         }
         return Ok(None);
@@ -908,8 +921,13 @@ fn resolve_inbox_done_lane(ctx: &Ctx, project: &Project, lane: Option<&str>, all
     if !lanes::split_in_use(project) {
         return Ok(None);
     }
-    let caller = lanes::caller_lane(ctx, project);
-    Ok(Some(if caller.is_empty() { lanes::default_lane_id(project) } else { caller }))
+    match lanes::caller_lane_resolution(ctx, project) {
+        lanes::LaneResolution::Known { lane, .. } => Ok(Some(lane)),
+        lanes::LaneResolution::Ambiguous { reason } => {
+            bail!("cannot determine which lane's inbox to archive from an ambiguous coordinator pane ({reason}); pass `--lane <lane>` or run `hp lane adopt <lane>`")
+        }
+        lanes::LaneResolution::None => Ok(Some(lanes::default_lane_id(project))),
+    }
 }
 
 /// Resolves the lane `hp task move/done/delete/thread` operate as:
@@ -927,18 +945,24 @@ fn resolve_task_lane(ctx: &Ctx, project: &Project, lane: Option<&str>) -> Result
         }
         bail!("no lane `{handle}` in `{}`", project.slug);
     }
-    Ok(task_caller_lane(ctx, project))
+    task_caller_lane(ctx, project)
 }
 
 /// The lane `hp task move` / `hp task done` run as, for the cross-lane guard.
-/// A project without a registry has no lanes, so there is nothing to guard; a
-/// pane that resolves to no lane reads as the default lane (§10).
-fn task_caller_lane(ctx: &Ctx, project: &Project) -> Option<String> {
+/// A project without a registry has no lanes, so there is nothing to guard; an
+/// external shell reads as the default lane (§10), while an ambiguous
+/// coordinator pane refuses rather than silently falling back to `c-1`.
+fn task_caller_lane(ctx: &Ctx, project: &Project) -> Result<Option<String>> {
     if !lanes::split_in_use(project) {
-        return None;
+        return Ok(None);
     }
-    let lane = lanes::caller_lane(ctx, project);
-    Some(if lane.is_empty() { lanes::default_lane_id(project) } else { lane })
+    match lanes::caller_lane_resolution(ctx, project) {
+        lanes::LaneResolution::Known { lane, .. } => Ok(Some(lane)),
+        lanes::LaneResolution::Ambiguous { reason } => {
+            bail!("cannot determine caller lane from an ambiguous coordinator pane ({reason}); pass `--lane <lane>` or run `hp lane adopt <lane>`")
+        }
+        lanes::LaneResolution::None => Ok(Some(lanes::default_lane_id(project))),
+    }
 }
 
 /// Commands that never need opportunistic `hp_session` syncing (for example
@@ -1182,7 +1206,7 @@ pub fn run() -> Result<()> {
                     let project = Project::load(&ctx.root, &slug)?;
                     let tasks_md = crate::tasks::read(&project.dir());
                     let registry = lanes::Registry::load(&project);
-                    let lane = task_caller_lane(&ctx, &project);
+                    let lane = task_caller_lane(&ctx, &project)?;
                     let found = crate::tasks::find_in(&tasks_md, &from, registry.as_ref(), lane.as_deref())?;
                     let config = crate::profiles::load(&ctx.config_dir)?;
                     if found.owner.is_person(|p| config.get(p).is_some()) {
@@ -1208,9 +1232,23 @@ pub fn run() -> Result<()> {
                 Ok(())
             }
             ThreadCommand::Unqueue { slug, id, cancel } => {
-                let thread = threads::unqueue(&ctx, &slug, &id, cancel)?;
+                let result = threads::unqueue(&ctx, &slug, &id, cancel)?;
+                let thread = result.thread;
                 if cancel {
                     println!("{} cancelled while queued", thread.id);
+                } else if let Some(conflict_id) = result.conflict_id {
+                    let title = result.conflict_title.as_deref().unwrap_or("");
+                    if title.is_empty() {
+                        println!(
+                            "{} unqueued; waiting on checkout {conflict_id} (ticker will place it once {conflict_id} resolves)",
+                            thread.id
+                        );
+                    } else {
+                        println!(
+                            "{} unqueued; waiting on checkout {conflict_id} (\"{title}\") (ticker will place it once {conflict_id} resolves)",
+                            thread.id
+                        );
+                    }
                 } else if thread.pane_id.is_empty() {
                     println!("{} unqueued; the ticker will place and launch it on the next tick", thread.id);
                 } else {
@@ -1241,8 +1279,8 @@ pub fn run() -> Result<()> {
             ThreadCommand::Show { slug, id, json } => threads::print_show(&ctx, &slug, &id, json),
             ThreadCommand::Audit { slug, json } => crate::audit::run(&ctx, slug.as_deref(), json),
             ThreadCommand::Ack { slug, id } => threads::ack(&ctx, &slug, &id),
-            ThreadCommand::Resolve { slug, id, reopen, keep_worktree, skip_copy, discard_uncopied } => {
-                threads::resolve(&ctx, &slug, &id, &ResolveArgs { reopen, keep_worktree, skip_copy, discard_uncopied })
+            ThreadCommand::Resolve { slug, id, reopen, keep_worktree, skip_copy, discard_uncopied, abandon, done } => {
+                threads::resolve(&ctx, &slug, &id, &ResolveArgs { reopen, keep_worktree, skip_copy, discard_uncopied, abandon, done })
             }
         },
         Command::Sweep { slug, all, dry_run, yes } => {
@@ -1515,13 +1553,13 @@ mod tests {
 
         // Default herdr-core session: HC_TERMINAL_ID is set, HC_SESSION is empty.
         let core = crate::fake_hc::FakeCore::new();
-        let term = core.terminal("t2", &dir, &[("hp_agent", "hpc-demo-2"), ("hp_kind", "pi"), ("hp_project", "demo"), ("hp_lane", &c2)]);
+        let term = core.terminal("coord-c2", &dir, &[("hp_agent", "hpc-demo-2"), ("hp_kind", "pi"), ("hp_project", "demo"), ("hp_lane", &c2)]);
         let env = Env::for_test(home.path(), &[("HC_TERMINAL_ID", term.address.as_str())]);
         let ctx = Ctx { env: &env, root: root.clone(), config_dir: home.path().join("cfg"), runner: &core, detached_ticker: false };
 
         // Unified caller_lane resolves c-2 in default session for task_caller_lane and inbox done.
         assert_eq!(lanes::caller_lane(&ctx, &project), "c-2");
-        assert_eq!(task_caller_lane(&ctx, &project).as_deref(), Some("c-2"));
+        assert_eq!(task_caller_lane(&ctx, &project).unwrap().as_deref(), Some("c-2"));
         assert_eq!(resolve_inbox_done_lane(&ctx, &project, None, false, false).unwrap().as_deref(), Some("c-2"));
 
         // `--all-lanes` inside a lane coordinator pane is refused without `--force`, allowed with `--force`.
@@ -1530,9 +1568,30 @@ mod tests {
         assert!(err.to_string().contains("--force"), "{err}");
         assert_eq!(resolve_inbox_done_lane(&ctx, &project, None, true, true).unwrap(), None);
 
-        // CLI parses `thread unqueue` and `inbox done --all-lanes --force`.
+        // CLI parses `thread unqueue`, `thread resolve --abandon/--done`, and `inbox done --all-lanes --force`.
         assert!(Cli::try_parse_from(["hp", "thread", "unqueue", "demo", "t-0001"]).is_ok());
         assert!(Cli::try_parse_from(["hp", "thread", "unqueue", "demo", "t-0001", "--cancel"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "thread", "resolve", "demo", "t-0001", "--abandon"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "thread", "resolve", "demo", "t-0001", "--done"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "thread", "resolve", "demo", "t-0001", "--abandon", "--done"]).is_err());
         assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--all-lanes", "--force"]).is_ok());
+
+        // Single `hc get` check: caller_lane_resolution never calls `hc ls`.
+        core.calls.borrow_mut().clear();
+        assert_eq!(lanes::caller_lane(&ctx, &project), "c-2");
+        let calls = core.calls.borrow();
+        assert!(!calls.iter().any(|c| c.contains(" ls")), "caller_lane must not call hc ls: {calls:?}");
+        assert_eq!(calls.iter().filter(|c| c.contains(" get ")).count(), 1, "caller_lane must use a single hc get: {calls:?}");
+        drop(calls);
+
+        // Ambiguous coordinator pane (in project home with 2 open lanes and no hp_lane token)
+        // must NOT bypass `--all-lanes` or silently fall back to `c-1`.
+        let ambig = core.terminal("coord-ambig", &dir, &[("hp_agent", "hpc-demo-ambig"), ("hp_kind", "pi"), ("hp_project", "demo")]);
+        let ambig_env = Env::for_test(home.path(), &[("HC_TERMINAL_ID", ambig.address.as_str())]);
+        let ambig_ctx = Ctx { env: &ambig_env, root, config_dir: home.path().join("cfg"), runner: &core, detached_ticker: false };
+        assert!(matches!(lanes::caller_lane_resolution(&ambig_ctx, &project), lanes::LaneResolution::Ambiguous { .. }));
+        assert!(resolve_inbox_done_lane(&ambig_ctx, &project, None, true, false).is_err());
+        assert!(resolve_inbox_done_lane(&ambig_ctx, &project, None, false, false).is_err());
+        assert!(task_caller_lane(&ambig_ctx, &project).is_err());
     }
 }
