@@ -295,6 +295,15 @@ pub fn print_list(project: &Project) {
     }
 }
 
+/// Drops per-lane routine state keys (`"<routine>:<lane_id>"`) for lanes that
+/// are no longer open, while preserving bare `<routine>` state entries.
+pub fn prune_closed_lane_states(states: &mut BTreeMap<String, State>, open_lane_ids: &BTreeSet<String>) {
+    states.retain(|key, _| match key.rsplit_once(':') {
+        Some((_, lane_id)) => open_lane_ids.contains(lane_id),
+        None => true,
+    });
+}
+
 /// Per-routine ticker state, stored in `.state/ticker.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
@@ -445,5 +454,18 @@ mod tests {
         assert_eq!(named_r.lane.as_deref(), Some("books"));
         let all_r = parse("d", "+++\nschedule = \"every 1h\"\nlane = \"all-open\"\n+++\nGo.").unwrap();
         assert_eq!(all_r.lane.as_deref(), Some(ALL_OPEN_LANES));
+    }
+
+    #[test]
+    fn prune_closed_lane_states_drops_closed_and_keeps_open_and_bare() {
+        let mut states = BTreeMap::new();
+        states.insert("bare".into(), State::default());
+        states.insert("sweep:c-1".into(), State::default());
+        states.insert("sweep:c-2".into(), State::default());
+        let open = BTreeSet::from(["c-1".to_string()]);
+        prune_closed_lane_states(&mut states, &open);
+        assert!(states.contains_key("bare"));
+        assert!(states.contains_key("sweep:c-1"));
+        assert!(!states.contains_key("sweep:c-2"));
     }
 }

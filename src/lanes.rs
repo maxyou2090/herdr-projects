@@ -982,6 +982,29 @@ pub fn lane_of_initiator(ctx: &Ctx, project: &Project, agents: &[Agent]) -> Stri
     }
 }
 
+/// Resolves the caller's lane in `project` when `lanes.json` is in use.
+/// Returns `""` when the project has no lanes, the caller is not in a core
+/// terminal, or the terminal does not resolve to a single known lane.
+///
+/// In the default `herdr-core` session (`HC_SESSION` empty while
+/// `HC_TERMINAL_ID` is set), fetches `Core::agent_list()` best-effort so
+/// non-default lanes are identified accurately instead of falling back to an
+/// empty agent slice.
+pub fn caller_lane(ctx: &Ctx, project: &Project) -> String {
+    if !split_in_use(project) || ctx.env.this_terminal().is_none() {
+        return String::new();
+    }
+    let agents = if ctx.env.this_session().is_empty() {
+        let session = project.coordinator().map(|c| c.socket).unwrap_or_default();
+        crate::core::Core::new(ctx.env.hc_bin(), &session, ctx.runner)
+            .agent_list()
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    lane_of_initiator(ctx, project, &agents)
+}
+
 /// The lane a `context` is being read from — the reader's terminal
 /// (`HC_TERMINAL_ID`) resolved through §5.2, else the default lane — plus the
 /// lane an empty `lane` field means.
@@ -2012,6 +2035,7 @@ pub fn lane_rename(ctx: &Ctx, project: &Project, handle: &str, label: &str, name
     {
         bail!("another lane already uses the name `{new}`");
     }
+    let before_registry = registry.clone();
     if let Some(new) = name {
         registry.lanes[index].name = new.to_string();
     }
@@ -2019,7 +2043,7 @@ pub fn lane_rename(ctx: &Ctx, project: &Project, handle: &str, label: &str, name
     let new_name = registry.lanes[index].name.clone();
     let renamed = registry.lanes[index].clone();
     registry.save(project)?;
-    let rewritten = crate::tasks::rename_lane_headings_locked(project, &old_label, &old_name, label, &new_name)?;
+    let rewritten = crate::tasks::rename_lane_headings_locked(project, &before_registry, &id, label, &new_name)?;
     drop(_lock);
 
     // Refresh the running coordinator tab label if a live pane serves this lane.

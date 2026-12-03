@@ -186,9 +186,71 @@ impl Thread {
         self.status == Status::Open && !self.after.is_empty() && self.pane_id.is_empty()
     }
 
-    /// Display note for `hp thread list` and `hp context` while queued.
-    pub fn queued_note(&self) -> Option<String> {
-        self.is_queued().then(|| format!("queued after {}", self.after.join(", ")))
+    /// Enriched display note for `hp thread list`, `hp thread show`, and `hp context`
+    /// while queued, showing each upstream thread's current state or block reason.
+    pub fn queued_note_with(&self, threads: &[Thread], now: jiff::Timestamp) -> Option<String> {
+        if !self.is_queued() {
+            return None;
+        }
+        let parts: Vec<String> = self
+            .after
+            .iter()
+            .map(|dep_id| {
+                let Some(dep) = threads.iter().find(|t| t.id == *dep_id) else {
+                    return format!("{dep_id} (missing)");
+                };
+                if dep.status == Status::Resolved && dep.error.is_empty() {
+                    return format!("{dep_id} (resolved)");
+                }
+                if dep.status == Status::Failed || !dep.error.is_empty() || dep.brief_stuck || dep.last_state == "error" {
+                    let why = if !dep.error.is_empty() {
+                        format!("blocked: failed: {}", dep.error)
+                    } else if dep.brief_stuck {
+                        "blocked: brief stuck".to_string()
+                    } else if dep.status == Status::Failed {
+                        "blocked: failed".to_string()
+                    } else {
+                        "blocked: error".to_string()
+                    };
+                    return format!("{dep_id} ({why})");
+                }
+                let state = if dep.is_queued() {
+                    "queued"
+                } else if !dep.last_state.is_empty() {
+                    dep.last_state.as_str()
+                } else if dep.status == Status::Starting {
+                    "starting"
+                } else if !dep.last_group.is_empty() {
+                    dep.last_group.as_str()
+                } else {
+                    "open"
+                };
+                let stamp = if !dep.last_state_change.is_empty() {
+                    dep.last_state_change.as_str()
+                } else {
+                    dep.updated.as_str()
+                };
+                let secs = seconds_since(stamp, now);
+                if secs > 0 {
+                    format!("{dep_id} ({state} {})", short_age(secs))
+                } else {
+                    format!("{dep_id} ({state})")
+                }
+            })
+            .collect();
+        Some(format!("queued after {}", parts.join(", ")))
+    }
+}
+
+fn short_age(secs: i64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
     }
 }
 
@@ -216,10 +278,29 @@ pub fn home_report_path(project: &Project, id: &str) -> PathBuf {
     threads_dir(project).join(format!("{id}.md"))
 }
 
-/// Staged brief path for a queued `--after` thread before its terminal/worktree
-/// is placed.
-pub fn queued_brief_path(project: &Project, id: &str) -> PathBuf {
-    threads_dir(project).join(format!("{id}.brief.md"))
+/// All transitive upstream thread ids reachable from `after`.
+pub fn after_ancestors(project: &Project, after: &[String]) -> std::collections::BTreeSet<String> {
+    let mut ancestors = std::collections::BTreeSet::new();
+    if after.is_empty() {
+        return ancestors;
+    }
+    let graph: std::collections::BTreeMap<String, Vec<String>> = list(project)
+        .into_iter()
+        .map(|t| (t.id, t.after))
+        .collect();
+    let mut stack: Vec<String> = after.to_vec();
+    while let Some(id) = stack.pop() {
+        if ancestors.insert(id.clone())
+            && let Some(deps) = graph.get(&id)
+        {
+            for dep in deps {
+                if !ancestors.contains(dep) {
+                    stack.push(dep.clone());
+                }
+            }
+        }
+    }
+    ancestors
 }
 
 /// Outcome of checking a thread's `--after` dependencies.
@@ -336,7 +417,8 @@ pub fn upstream_status(project: &Project, after: &[String]) -> UpstreamStatus {
 }
 
 /// Renders the `# Upstream reports` section listing each upstream thread's
-/// home report path (`threads/<id>.md`).
+/// home report path (`threads/<id>.md`), or a clear note when the upstream
+/// thread resolved without writing a report file.
 pub fn upstream_reports_section(project: &Project, after: &[String]) -> String {
     if after.is_empty() {
         return String::new();
@@ -345,13 +427,24 @@ pub fn upstream_reports_section(project: &Project, after: &[String]) -> String {
     for dep_id in after {
         let rel = format!("threads/{dep_id}.md");
         let abs = home_report_path(project, dep_id);
-        let title = load(project, dep_id)
-            .ok()
-            .map(|t| t.title)
+        let dep = load(project, dep_id).ok();
+        let title = dep
+            .as_ref()
+            .map(|t| t.title.as_str())
             .filter(|t| !t.is_empty());
-        match title {
-            Some(title) => out.push_str(&format!("- {dep_id} (\"{title}\"): `{}` (`{rel}`)\n", abs.display())),
-            None => out.push_str(&format!("- {dep_id}: `{}` (`{rel}`)\n", abs.display())),
+        let label = match title {
+            Some(title) => format!("{dep_id} (\"{title}\")"),
+            None => dep_id.clone(),
+        };
+        if abs.is_file() {
+            out.push_str(&format!("- {label}: `{}` (`{rel}`)\n", abs.display()));
+        } else {
+            let reason = dep
+                .as_ref()
+                .map(|t| t.resolved_reason.as_str())
+                .filter(|r| !r.is_empty())
+                .unwrap_or("no report written");
+            out.push_str(&format!("- {label}: (no report file at `{rel}`; resolved: {reason})\n"));
         }
     }
     out
@@ -417,6 +510,61 @@ pub fn update_locked(project: &Project, id: &str, change: impl FnOnce(&mut Threa
     thread.updated = project::now();
     write_record(project, &thread)?;
     Ok(thread)
+}
+
+/// Outcome of atomically claiming a queued (or unqueued-awaiting-placement)
+/// thread before creating its worktree/tab.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueuedClaim {
+    /// Claimed under `project.lock()`: record transitioned to `Status::Starting`.
+    Claimed(Thread),
+    /// No longer eligible (concurrently resolved, already placed, upstream no
+    /// longer ready, or no longer pending).
+    Skipped,
+    /// Another already-placed (or starting) `Kind::Checkout` thread occupies the
+    /// same repository; defer placement until it resolves.
+    CheckoutBusy { conflict_id: String, conflict_title: String },
+}
+
+/// Atomically claims placement of a queued thread under `project.lock()`.
+/// Prevents resurrecting a thread that was concurrently resolved after the
+/// ticker's snapshot, and serializes `Kind::Checkout` placement on the same
+/// repository.
+pub fn claim_queued_placement(project: &Project, id: &str) -> Result<QueuedClaim> {
+    let _lock = project.lock()?;
+    let mut thread = load(project, id)?;
+    if thread.status != Status::Open || !thread.prompt_pending || !thread.pane_id.is_empty() {
+        return Ok(QueuedClaim::Skipped);
+    }
+    if !thread.after.is_empty() && upstream_status(project, &thread.after) != UpstreamStatus::Ready {
+        return Ok(QueuedClaim::Skipped);
+    }
+    if thread.kind == Kind::Checkout && !thread.repo.is_empty() {
+        let canonical = std::fs::canonicalize(&thread.repo)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| thread.repo.clone());
+        if let Some(conflict) = list(project).into_iter().find(|other| {
+            other.id != thread.id
+                && other.kind == Kind::Checkout
+                && matches!(other.status, Status::Open | Status::Starting)
+                && (!other.pane_id.is_empty() || other.status == Status::Starting)
+                && (other.repo == thread.repo
+                    || other.repo == canonical
+                    || std::fs::canonicalize(&other.repo)
+                        .map(|p| p.to_string_lossy().into_owned() == canonical)
+                        .unwrap_or(false))
+        }) {
+            return Ok(QueuedClaim::CheckoutBusy {
+                conflict_id: conflict.id,
+                conflict_title: conflict.title,
+            });
+        }
+    }
+    thread.status = Status::Starting;
+    thread.error.clear();
+    thread.updated = project::now();
+    write_record(project, &thread)?;
+    Ok(QueuedClaim::Claimed(thread))
 }
 
 /// Atomically claims a pending launch only if the current record is still eligible.
@@ -894,6 +1042,7 @@ pub enum Group {
     WaitingOnYou,
     Working,
     Landing,
+    Queued,
     Idle,
     Resolved,
 }
@@ -907,8 +1056,9 @@ impl Group {
             Group::ReadyForReview => 2,
             Group::Landing => 3,
             Group::Working => 4,
-            Group::Idle => 5,
-            Group::Resolved => 6,
+            Group::Queued => 5,
+            Group::Idle => 6,
+            Group::Resolved => 7,
         }
     }
 
@@ -918,6 +1068,7 @@ impl Group {
             Group::WaitingOnYou => "Waiting on you",
             Group::Working => "Working",
             Group::Landing => "Landing",
+            Group::Queued => "Queued",
             Group::Idle => "Idle",
             Group::Resolved => "Resolved",
         }
@@ -930,6 +1081,7 @@ impl Group {
             Group::WaitingOnYou => "waiting-on-you",
             Group::Working => "working",
             Group::Landing => "landing",
+            Group::Queued => "queued",
             Group::Idle => "idle",
             Group::Resolved => "resolved",
         }
@@ -941,6 +1093,7 @@ impl Group {
             Group::WaitingOnYou,
             Group::Working,
             Group::Landing,
+            Group::Queued,
             Group::Idle,
             Group::Resolved,
         ]
@@ -949,11 +1102,12 @@ impl Group {
     }
 
     /// Needs-you first: `hp overview` and the `hp context` digest agree.
-    pub const DISPLAY_ORDER: [Group; 6] = [
+    pub const DISPLAY_ORDER: [Group; 7] = [
         Group::WaitingOnYou,
         Group::ReadyForReview,
         Group::Landing,
         Group::Working,
+        Group::Queued,
         Group::Idle,
         Group::Resolved,
     ];
@@ -1013,7 +1167,16 @@ pub fn group(thread: &Thread, live: &Live, now: jiff::Timestamp) -> Group {
     }
     // 2b: queued waiting on `--after` upstream dependencies (no pane placed yet).
     if thread.is_queued() {
-        return Group::Idle;
+        return Group::Queued;
+    }
+    // 2c: unqueued and awaiting placement by the ticker on the next tick.
+    if thread.status == Status::Open
+        && thread.prompt_pending
+        && thread.pane_id.is_empty()
+        && !live.pane_exists
+        && live.agent_state.is_none()
+    {
+        return Group::Working;
     }
     // 3: a failed start, a dead pane, or a launch stuck on a dialog.
     let stuck_launch = thread.prompt_pending
@@ -1440,9 +1603,11 @@ mod tests {
     #[test]
     fn display_order_and_rank_digits() {
         let ranks: Vec<u8> = Group::DISPLAY_ORDER.iter().map(|g| g.rank()).collect();
-        assert_eq!(ranks, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(ranks, [1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(Group::ReadyForReview.token(), "ready-for-review");
         assert_eq!(Group::WaitingOnYou.token(), "waiting-on-you");
+        assert_eq!(Group::Queued.token(), "queued");
+        assert_eq!(Group::from_token("queued"), Some(Group::Queued));
         assert_eq!(Group::from_token("landing"), Some(Group::Landing));
     }
 
@@ -2058,9 +2223,9 @@ mod tests {
             ..Thread::default()
         };
         assert!(queued.is_queued());
-        assert_eq!(queued.queued_note().as_deref(), Some("queued after t-0001"));
         let now: jiff::Timestamp = "2026-12-01T12:00:00Z".parse().unwrap();
-        assert_eq!(group(&queued, &Live::default(), now), Group::Idle);
+        assert_eq!(queued.queued_note_with(&[t1.clone()], now).as_deref(), Some("queued after t-0001 (open)"));
+        assert_eq!(group(&queued, &Live::default(), now), Group::Queued);
 
         // Open -> Waiting.
         assert_eq!(upstream_status(&project, &queued.after), UpstreamStatus::Waiting);
@@ -2089,6 +2254,108 @@ mod tests {
         let text = std::fs::read_to_string(&brief_path).unwrap();
         assert_eq!(text.matches("# Upstream reports").count(), 1, "{text}");
         assert!(text.contains("threads/t-0001.md"), "{text}");
+    }
+
+    #[test]
+    fn queued_note_with_shows_upstream_working_age_and_blocked_reason() {
+        let now: jiff::Timestamp = "2026-12-01T12:12:00Z".parse().unwrap();
+        let working = Thread {
+            id: "t-0001".into(),
+            status: Status::Open,
+            last_state: "working".into(),
+            last_state_change: "2026-12-01T12:00:00Z".into(),
+            ..Thread::default()
+        };
+        let failed = Thread {
+            id: "t-0002".into(),
+            status: Status::Failed,
+            error: "exit 1".into(),
+            ..Thread::default()
+        };
+        let queued = Thread {
+            id: "t-0003".into(),
+            status: Status::Open,
+            prompt_pending: true,
+            after: vec!["t-0001".into(), "t-0002".into()],
+            ..Thread::default()
+        };
+        assert_eq!(
+            queued.queued_note_with(&[working, failed], now).as_deref(),
+            Some("queued after t-0001 (working 12m), t-0002 (blocked: failed: exit 1)")
+        );
+    }
+
+    #[test]
+    fn upstream_reports_section_handles_missing_report_gracefully() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let with_report = allocate(&project, |t| {
+            t.title = "Has report".into();
+            t.status = Status::Resolved;
+            t.resolved_reason = "manual".into();
+        })
+        .unwrap();
+        std::fs::write(home_report_path(&project, &with_report.id), "## Report\nDone.\n").unwrap();
+        let no_report = allocate(&project, |t| {
+            t.title = "Skipped".into();
+            t.status = Status::Resolved;
+            t.resolved_reason = "manual".into();
+        })
+        .unwrap();
+
+        let section = upstream_reports_section(&project, &[with_report.id.clone(), no_report.id.clone()]);
+        assert!(section.contains(&format!("`threads/{}.md`", with_report.id)), "{section}");
+        assert!(
+            section.contains(&format!("(no report file at `threads/{}.md`; resolved: manual)", no_report.id)),
+            "{section}"
+        );
+    }
+
+    #[test]
+    fn claim_queued_placement_skips_resolved_and_serializes_checkouts() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let repo_str = std::fs::canonicalize(repo.path()).unwrap().to_string_lossy().into_owned();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+
+        let upstream = allocate(&project, |t| {
+            t.title = "Up".into();
+            t.status = Status::Resolved;
+        })
+        .unwrap();
+        let q1 = allocate(&project, |t| {
+            t.title = "Checkout 1".into();
+            t.kind = Kind::Checkout;
+            t.repo = repo_str.clone();
+            t.status = Status::Open;
+            t.prompt_pending = true;
+            t.after = vec![upstream.id.clone()];
+        })
+        .unwrap();
+        let q2 = allocate(&project, |t| {
+            t.title = "Checkout 2".into();
+            t.kind = Kind::Checkout;
+            t.repo = repo_str.clone();
+            t.status = Status::Open;
+            t.prompt_pending = true;
+            t.after = vec![upstream.id.clone()];
+        })
+        .unwrap();
+
+        // First checkout claims successfully -> Status::Starting.
+        let c1 = claim_queued_placement(&project, &q1.id).unwrap();
+        assert!(matches!(c1, QueuedClaim::Claimed(ref t) if t.status == Status::Starting));
+        // Second checkout on the same repo sees CheckoutBusy while q1 is Starting.
+        let c2 = claim_queued_placement(&project, &q2.id).unwrap();
+        assert!(matches!(c2, QueuedClaim::CheckoutBusy { ref conflict_id, .. } if conflict_id == &q1.id));
+
+        // Concurrently resolved thread is Skipped and never resurrected.
+        update(&project, &q2.id, |t| {
+            t.status = Status::Resolved;
+            t.prompt_pending = false;
+        })
+        .unwrap();
+        assert_eq!(claim_queued_placement(&project, &q2.id).unwrap(), QueuedClaim::Skipped);
     }
 }
 

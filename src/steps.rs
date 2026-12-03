@@ -1328,9 +1328,24 @@ pub fn audit_items(
     }
     state.last_audit = now.to_string();
     let run = crate::audit::findings_with(project, socket, now, agents, panes, hc);
+    let split = crate::lanes::split_in_use(project);
+    let default_lane = crate::lanes::default_lane_id(project);
+    let all_threads = thread::list(project);
     let mut written = Vec::new();
+    let mut active_subjects: BTreeSet<(&str, String)> = BTreeSet::new();
     for finding in &run.found {
         let subject = finding.subject();
+        let is_non_default_coord = split
+            && !finding.lane.is_empty()
+            && finding.lane != default_lane
+            && matches!(
+                finding.kind,
+                crate::audit::COORDINATOR_TERMINAL_FINISHED | crate::audit::COORDINATOR_LABELS_MISSING
+            );
+        if is_non_default_coord && !lane_has_work(project, &finding.lane, &all_threads) {
+            continue;
+        }
+        active_subjects.insert((finding.kind, subject.clone()));
         if state.audited.get(&subject).map(String::as_str) == Some(finding.kind) {
             continue;
         }
@@ -1339,13 +1354,19 @@ pub fn audit_items(
             "{label} {}. This is written once per finding and reported again only if it goes away and comes back; `thread audit {}` prints the same, and the check itself changes nothing.",
             finding.detail, project.slug
         );
-        let lane = if finding.lane.is_empty() { inbox::lane_of_thread(project, &finding.thread) } else { finding.lane.clone() };
+        let lane = if is_non_default_coord {
+            default_lane.clone()
+        } else if finding.lane.is_empty() {
+            inbox::lane_of_thread(project, &finding.thread)
+        } else {
+            finding.lane.clone()
+        };
         inbox::write_in(project, &lane, AUDIT_KIND, &subject, finding.event(), &summary, "")?;
         state.audited.insert(subject, finding.kind.to_string());
         written.push(finding.clone());
     }
     // Forget the findings that are gone, so one that comes back is news again.
-    state.audited.retain(|subject, kind| run.found.iter().any(|f| &f.subject() == subject && f.kind == kind.as_str()));
+    state.audited.retain(|subject, kind| active_subjects.contains(&(kind.as_str(), subject.clone())));
     Ok(written)
 }
 
@@ -1989,7 +2010,9 @@ fn lane_has_work(project: &Project, lane: &str, threads: &[Thread]) -> bool {
     if has_active_thread {
         return true;
     }
-    !inbox::unhandled_in(project, lane).is_empty()
+    inbox::unhandled_in(project, lane)
+        .into_iter()
+        .any(|item| item.kind != AUDIT_KIND)
 }
 
 /// What the one `coordinator` item about a lost coordinator says, in two
@@ -2887,7 +2910,16 @@ pub fn routines_for_lanes_with(
             Some(handle) => match &registry {
                 Some(reg) => match reg.find(handle) {
                     Some(lane) if lane.is_open() => vec![(r.name.clone(), lane.id.clone(), Some(lane.id.clone()))],
-                    Some(_) => Vec::new(), // Closed lane: skip quietly.
+                    Some(lane) => {
+                        if state.config_errors.insert(format!("routine-lane-closed:{}:{}", r.name, lane.id)) {
+                            let summary = format!(
+                                "routine `{}` targets closed lane `{handle}` ({}); reopen it with `hp lane open --project {} {}` or update `lane` in routines/{}.md",
+                                r.name, lane.id, project.slug, lane.id, r.name
+                            );
+                            errors.extend(inbox::write(project, "config-error", &r.name, "closed lane", &summary, "").err());
+                        }
+                        Vec::new()
+                    }
                     None => {
                         if state.config_errors.insert(format!("routine-lane:{}:{handle}", r.name)) {
                             let summary = format!(
@@ -2978,6 +3010,10 @@ pub fn routines_for_lanes_with(
                 .err(),
             );
         }
+    }
+    if let Some(reg) = &registry {
+        let open_ids: BTreeSet<String> = reg.open_lanes().into_iter().map(|l| l.id.clone()).collect();
+        routine::prune_closed_lane_states(&mut state.routines, &open_ids);
     }
     errors
 }
@@ -5598,6 +5634,105 @@ mod tests {
         assert_eq!(back.interrupted_turns.get("p-1"), Some(&7));
         assert_eq!(back.ambiguous_items.get("p-2").map(String::as_str), Some("two lanes"));
         assert_eq!(back.tick_at, "2026-12-03T00:04:00Z");
+    }
+
+    #[test]
+    fn audit_items_skips_idle_non_default_lane_and_routes_active_to_default_with_lane_flag() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+        core.terminal("t1", &dir, &[("hp_agent", "hpc-demo-1"), ("hp_kind", "pi"), ("hp_project", "demo"), ("hp_lane", "c-1")]);
+        core.set_status("t1", "idle");
+
+        let registry = crate::lanes::Registry {
+            lanes: vec![
+                crate::lanes::Lane {
+                    id: "c-1".into(),
+                    name: "default".into(),
+                    label: "Demo".into(),
+                    status: crate::lanes::Status::Open,
+                    pane_id: "t1".into(),
+                    agent_name: "hpc-demo-1".into(),
+                    ..crate::lanes::Lane::default()
+                },
+                crate::lanes::Lane {
+                    id: "c-2".into(),
+                    name: "fix".into(),
+                    label: "Fix".into(),
+                    status: crate::lanes::Status::Open,
+                    pane_id: "t2-gone".into(),
+                    agent_name: "hpc-demo-2".into(),
+                    ..crate::lanes::Lane::default()
+                },
+            ],
+            default: "c-1".into(),
+            next: 3,
+        };
+        registry.save(&project).unwrap();
+
+        // Seed an old thread-audit item in c-2; lane_has_work must ignore it.
+        inbox::write_in(&project, "c-2", AUDIT_KIND, "coordinator-c-2", "old", "noise", "").unwrap();
+        assert!(!lane_has_work(&project, "c-2", &[]));
+
+        let hc = Core::new("hc", "", &core);
+        let agents = hc.agent_list().unwrap();
+        let panes = hc.pane_list().unwrap();
+        let now = at("2026-12-03T12:00:00Z");
+        let mut state = State { last_audit: "2026-12-03T11:00:00Z".into(), ..State::default() };
+
+        // Idle c-2 -> skipped by audit_items, nothing written to c-1 or c-2.
+        let written = audit_items(&project, &mut state, &hc, "", now, &agents, &panes).unwrap();
+        assert!(written.is_empty(), "idle non-default lane should not emit audit item: {written:?}");
+        assert!(inbox::unhandled_in(&project, "c-1").is_empty());
+
+        // Give c-2 an active thread -> audit_items routes alert to c-1 with `--lane c-2`.
+        thread::allocate(&project, |t| {
+            t.title = "Active work".into();
+            t.status = Status::Open;
+            t.lane = "c-2".into();
+        })
+        .unwrap();
+        let now2 = at("2026-12-03T13:00:00Z");
+        let written2 = audit_items(&project, &mut state, &hc, "", now2, &agents, &panes).unwrap();
+        assert_eq!(written2.len(), 1);
+        let c1_items = inbox::unhandled_in(&project, "c-1");
+        assert_eq!(c1_items.len(), 1, "{c1_items:?}");
+        assert!(c1_items[0].summary.contains("--lane c-2"), "{}", c1_items[0].summary);
+    }
+
+    #[test]
+    fn routines_warn_on_closed_lane_and_prune_all_open_state() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+        let mut reg = crate::lanes::Registry::load(&project).unwrap();
+        let c2 = reg.create("books", "Books").id.clone();
+        reg.lanes.iter_mut().find(|l| l.id == c2).unwrap().status = crate::lanes::Status::Closed;
+        reg.save(&project).unwrap();
+
+        std::fs::create_dir_all(project.dir().join("routines")).unwrap();
+        std::fs::write(
+            project.dir().join("routines/closed-target.md"),
+            "+++\nschedule = \"every 1h\"\nlane = \"books\"\n+++\nCheck books.\n",
+        )
+        .unwrap();
+
+        let mut state = State::default();
+        state.routines.insert("every-lane:c-1".into(), routine::State::default());
+        state.routines.insert("every-lane:c-2".into(), routine::State::default());
+        let online = BTreeSet::from(["c-1".to_string()]);
+        let now = jiff::Zoned::now();
+
+        let errs = routines_for_lanes_with(&project, &mut state, &online, None, &now, None);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(state.routines.contains_key("every-lane:c-1"));
+        assert!(!state.routines.contains_key("every-lane:c-2"), "closed lane routine state must be pruned");
+        let items = inbox::unhandled_in(&project, "c-1");
+        assert!(
+            items.iter().any(|i| i.kind == "config-error" && i.subject == "closed-target" && i.event == "closed lane"),
+            "expected closed-lane config-error warning: {items:?}"
+        );
     }
 }
 

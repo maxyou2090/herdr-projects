@@ -29,6 +29,8 @@ pub enum Orphan {
     Folder { id: String, path: PathBuf },
     Space(crate::spaces::Space),
     DoneItems { count: usize },
+    /// Leftover staged queued brief (`threads/<id>.brief.md`) from older versions.
+    StaleBrief { path: PathBuf },
 }
 
 impl Orphan {
@@ -41,6 +43,7 @@ impl Orphan {
             Orphan::Folder { id, path } => format!("working folder {} of {id}, resolved long ago (its report is home)", path.display()),
             Orphan::Space(space) => format!("empty Space {} ({}), nothing left in it", space.label, space.id),
             Orphan::DoneItems { count } => format!("{count} handled inbox item(s) older than 30 days"),
+            Orphan::StaleBrief { path } => format!("stale queued brief {}", path.display()),
         }
     }
 }
@@ -153,6 +156,17 @@ pub fn find_with_cache<'a>(ctx: &'a Ctx, project: &Project, sessions: &mut threa
     if old_done > 0 {
         orphans.push(Orphan::DoneItems { count: old_done });
     }
+    if let Ok(entries) = std::fs::read_dir(project.dir().join("threads")) {
+        let mut stale_briefs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".brief.md")))
+            .collect();
+        stale_briefs.sort();
+        for path in stale_briefs {
+            orphans.push(Orphan::StaleBrief { path });
+        }
+    }
     orphans
 }
 
@@ -203,6 +217,11 @@ fn remove<'a>(ctx: &'a Ctx, project: &Project, orphan: &Orphan, sessions: &mut t
             crate::inbox::prune_done(project, crate::steps::DONE_RETENTION_DAYS);
             Ok(())
         }
+        Orphan::StaleBrief { path } => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        },
     }
 }
 
@@ -257,5 +276,26 @@ mod tests {
     fn porcelain_worktrees_are_parsed() {
         let text = "worktree /repo\nHEAD abc\nbranch refs/heads/main\n\nworktree /wt/x\nHEAD def\nbranch refs/heads/hp/demo/t-0001-x\n\nworktree /wt/detached\nHEAD 123\ndetached\n";
         assert_eq!(parse_worktrees(text), [("/repo".to_string(), "main".to_string()), ("/wt/x".into(), "hp/demo/t-0001-x".into())]);
+    }
+
+    #[test]
+    fn sweep_finds_and_removes_stale_queued_brief_files() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = crate::project::create(&root, "demo", vec![]).unwrap();
+        let stale = project.dir().join("threads/t-0001.brief.md");
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(&stale, "dead brief").unwrap();
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let runner = crate::runner::fake::FakeRunner::new();
+        let ctx = Ctx { env: &env, root, config_dir: home.path().join("cfg"), runner: &runner, detached_ticker: false };
+        let mut sessions = threads::SessionCache::new();
+        let orphans = find_with_cache(&ctx, &project, &mut sessions);
+        assert!(orphans.iter().any(|o| matches!(o, Orphan::StaleBrief { path } if path == &stale)), "{orphans:?}");
+        for orphan in &orphans {
+            remove(&ctx, &project, orphan, &mut sessions).unwrap();
+        }
+        assert!(!stale.exists(), "stale .brief.md must be deleted by sweep");
     }
 }

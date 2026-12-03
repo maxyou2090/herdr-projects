@@ -328,6 +328,9 @@ enum InboxCommand {
         /// Archive unhandled items across every lane
         #[arg(long, conflicts_with = "ids")]
         all_lanes: bool,
+        /// Allow `--all-lanes` even when invoked from inside a lane coordinator pane
+        #[arg(long, requires = "all_lanes")]
+        force: bool,
     },
 }
 
@@ -452,6 +455,14 @@ enum ThreadCommand {
         /// Restart with another profile the project allows (default: the thread's own)
         #[arg(long, alias = "agent", value_name = "NAME")]
         profile: Option<String>,
+    },
+    /// Drop `--after` dependencies on a queued thread to launch it now, or `--cancel` it cleanly
+    Unqueue {
+        slug: String,
+        id: String,
+        /// Cancel the queued thread cleanly instead of launching it
+        #[arg(long)]
+        cancel: bool,
     },
     /// Send a follow-up to a thread's agent (recorded in its task file)
     Prompt {
@@ -801,8 +812,16 @@ fn profile_change(ctx: &Ctx, command: ProfileCommand) -> Result<crate::profiles:
 /// - `--lane <handle>` resolves by id, name, or label in `lanes.json`.
 /// - Otherwise, when `lanes.json` is in use, resolves the caller's lane
 ///   (falling back to the default lane); pre-lane projects return `None`.
-fn resolve_inbox_done_lane(ctx: &Ctx, project: &Project, lane: Option<&str>, all_lanes: bool) -> Result<Option<String>> {
+fn resolve_inbox_done_lane(ctx: &Ctx, project: &Project, lane: Option<&str>, all_lanes: bool, force: bool) -> Result<Option<String>> {
     if all_lanes {
+        if !force && lanes::split_in_use(project) {
+            let caller = lanes::caller_lane(ctx, project);
+            if !caller.is_empty() {
+                bail!(
+                    "refusing `--all-lanes` from inside lane `{caller}`'s coordinator pane (it would archive other lanes' unhandled items); run from a plain shell, use `--all` for your own lane, or pass `--force`"
+                );
+            }
+        }
         return Ok(None);
     }
     if let Some(handle) = lane {
@@ -820,13 +839,7 @@ fn resolve_inbox_done_lane(ctx: &Ctx, project: &Project, lane: Option<&str>, all
     if !lanes::split_in_use(project) {
         return Ok(None);
     }
-    let agents = if ctx.env.this_terminal().is_some() && ctx.env.this_session().is_empty() {
-        let session = project.coordinator().map(|c| c.socket).unwrap_or_default();
-        crate::core::Core::new(ctx.env.hc_bin(), &session, ctx.runner).agent_list().unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let caller = lanes::lane_of_initiator(ctx, project, &agents);
+    let caller = lanes::caller_lane(ctx, project);
     Ok(Some(if caller.is_empty() { lanes::default_lane_id(project) } else { caller }))
 }
 
@@ -855,7 +868,7 @@ fn task_caller_lane(ctx: &Ctx, project: &Project) -> Option<String> {
     if !lanes::split_in_use(project) {
         return None;
     }
-    let lane = lanes::lane_of_initiator(ctx, project, &[]);
+    let lane = lanes::caller_lane(ctx, project);
     Some(if lane.is_empty() { lanes::default_lane_id(project) } else { lane })
 }
 
@@ -952,16 +965,22 @@ pub fn run() -> Result<()> {
         Command::Assignable { slug, check } => crate::assign::run(&ctx, &slug, check.as_deref()),
         Command::Overview { slug, all, needs_you, wait } => overview::run(&ctx, slug.as_deref(), all, wait, needs_you),
         Command::Inbox { command } => match command {
-            InboxCommand::Done { slug, ids, all, lane, all_lanes } => {
+            InboxCommand::Done { slug, ids, all, lane, all_lanes, force } => {
                 let project = Project::load(&ctx.root, &slug)?;
                 let archive_all = all || all_lanes;
                 let target_lane = if archive_all {
-                    resolve_inbox_done_lane(&ctx, &project, lane.as_deref(), all_lanes)?
+                    resolve_inbox_done_lane(&ctx, &project, lane.as_deref(), all_lanes, force)?
                 } else {
                     None
                 };
                 let moved = inbox::done_in(&project, &ids, archive_all, target_lane.as_deref())?;
-                println!("{moved} item(s) moved to inbox/done");
+                if all_lanes {
+                    println!("{moved} item(s) moved to inbox/done (all lanes)");
+                } else if let Some(lane) = &target_lane {
+                    println!("{moved} item(s) moved to inbox/done (lane {lane}; --all-lanes archives every lane)");
+                } else {
+                    println!("{moved} item(s) moved to inbox/done");
+                }
                 Ok(())
             }
         },
@@ -1030,8 +1049,12 @@ pub fn run() -> Result<()> {
             }
             LaneCommand::Send { project, lane, subject, text_file } => {
                 let text = read_text(&text_file)?;
-                let id = coordinator::send_handoff(&ctx, &project, lane.as_deref(), &subject, &text)?;
-                println!("queued handoff {id} in `{project}`");
+                let sent = coordinator::send_handoff(&ctx, &project, lane.as_deref(), &subject, &text)?;
+                if sent.lane.is_empty() {
+                    println!("queued handoff {} in `{project}` (default lane)", sent.id);
+                } else {
+                    println!("queued handoff {} in `{project}` (lane {})", sent.id, sent.lane);
+                }
                 Ok(())
             }
         },
@@ -1066,6 +1089,17 @@ pub fn run() -> Result<()> {
             ThreadCommand::Restart { slug, id, profile } => {
                 let thread = threads::restart(&ctx, &slug, &id, profile.as_deref())?;
                 println!("{} is back in pane {}; the ticker launches its {} agent", thread.id, thread.pane_id, if thread.profile.is_empty() { &thread.agent } else { &thread.profile });
+                Ok(())
+            }
+            ThreadCommand::Unqueue { slug, id, cancel } => {
+                let thread = threads::unqueue(&ctx, &slug, &id, cancel)?;
+                if cancel {
+                    println!("{} cancelled while queued", thread.id);
+                } else if thread.pane_id.is_empty() {
+                    println!("{} unqueued; the ticker will place and launch it on the next tick", thread.id);
+                } else {
+                    println!("{} unqueued and placed in pane {}; the ticker will launch its agent", thread.id, thread.pane_id);
+                }
                 Ok(())
             }
             ThreadCommand::Next { slug, id, line, add } => threads::next(&ctx, &slug, &id, line, add.as_deref()),
@@ -1257,10 +1291,10 @@ mod tests {
             runner: &runner,
             detached_ticker: false,
         };
-        assert_eq!(resolve_inbox_done_lane(&ctx, &project, None, true).unwrap(), None);
-        assert_eq!(resolve_inbox_done_lane(&ctx, &project, Some("books"), false).unwrap().as_deref(), Some("c-2"));
-        assert_eq!(resolve_inbox_done_lane(&ctx, &project, None, false).unwrap().as_deref(), Some("c-1"));
-        assert!(resolve_inbox_done_lane(&ctx, &project, Some("no-such-lane"), false).is_err());
+        assert_eq!(resolve_inbox_done_lane(&ctx, &project, None, true, false).unwrap(), None);
+        assert_eq!(resolve_inbox_done_lane(&ctx, &project, Some("books"), false, false).unwrap().as_deref(), Some("c-2"));
+        assert_eq!(resolve_inbox_done_lane(&ctx, &project, None, false, false).unwrap().as_deref(), Some("c-1"));
+        assert!(resolve_inbox_done_lane(&ctx, &project, Some("no-such-lane"), false, false).is_err());
     }
 
     #[test]
@@ -1311,5 +1345,39 @@ mod tests {
         assert_eq!(resolve_task_lane(&ctx, &project, Some("books")).unwrap().as_deref(), Some("c-2"));
         assert_eq!(resolve_task_lane(&ctx, &project, Some("收藏")).unwrap().as_deref(), Some("c-2"));
         assert!(resolve_task_lane(&ctx, &project, Some("missing")).is_err());
+    }
+
+    #[test]
+    fn caller_lane_default_session_and_inbox_done_all_lanes_guard() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        lanes::Registry::ensure_written(&project).unwrap();
+        let mut reg = lanes::Registry::load(&project).unwrap();
+        let c2 = reg.create("books", "收藏").id.clone();
+        reg.save(&project).unwrap();
+
+        // Default herdr-core session: HC_TERMINAL_ID is set, HC_SESSION is empty.
+        let core = crate::fake_hc::FakeCore::new();
+        let term = core.terminal("t2", &dir, &[("hp_agent", "hpc-demo-2"), ("hp_kind", "pi"), ("hp_project", "demo"), ("hp_lane", &c2)]);
+        let env = Env::for_test(home.path(), &[("HC_TERMINAL_ID", term.address.as_str())]);
+        let ctx = Ctx { env: &env, root: root.clone(), config_dir: home.path().join("cfg"), runner: &core, detached_ticker: false };
+
+        // Unified caller_lane resolves c-2 in default session for task_caller_lane and inbox done.
+        assert_eq!(lanes::caller_lane(&ctx, &project), "c-2");
+        assert_eq!(task_caller_lane(&ctx, &project).as_deref(), Some("c-2"));
+        assert_eq!(resolve_inbox_done_lane(&ctx, &project, None, false, false).unwrap().as_deref(), Some("c-2"));
+
+        // `--all-lanes` inside a lane coordinator pane is refused without `--force`, allowed with `--force`.
+        let err = resolve_inbox_done_lane(&ctx, &project, None, true, false).unwrap_err();
+        assert!(err.to_string().contains("--all-lanes"), "{err}");
+        assert!(err.to_string().contains("--force"), "{err}");
+        assert_eq!(resolve_inbox_done_lane(&ctx, &project, None, true, true).unwrap(), None);
+
+        // CLI parses `thread unqueue` and `inbox done --all-lanes --force`.
+        assert!(Cli::try_parse_from(["hp", "thread", "unqueue", "demo", "t-0001"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "thread", "unqueue", "demo", "t-0001", "--cancel"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--all-lanes", "--force"]).is_ok());
     }
 }

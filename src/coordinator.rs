@@ -1837,8 +1837,16 @@ pub fn prompt_to(ctx: &Ctx, slug: &str, text: &str, lane: Option<&str>) -> Resul
 /// writes an asynchronous `kind = "handoff"` inbox item directly to the target
 /// project's lane (or its default lane when `--lane` is omitted). Works offline
 /// and is never blocked by user drafts; the ticker nudges the target lane when
+/// Result of queuing a handoff inbox item with `hp lane send`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffSent {
+    pub id: String,
+    /// Resolved destination lane id, or `""` for a pre-lane project's default inbox.
+    pub lane: String,
+}
+
 /// its coordinator is idle.
-pub fn send_handoff(ctx: &Ctx, target_slug: &str, target_lane: Option<&str>, subject: &str, text: &str) -> Result<String> {
+pub fn send_handoff(ctx: &Ctx, target_slug: &str, target_lane: Option<&str>, subject: &str, text: &str) -> Result<HandoffSent> {
     let project = Project::load(&ctx.root, target_slug)?;
     let subject = subject.trim();
     if subject.is_empty() {
@@ -1877,11 +1885,12 @@ pub fn send_handoff(ctx: &Ctx, target_slug: &str, target_lane: Option<&str>, sub
     let from_lane = if !from_project.is_empty()
         && let Ok(sender) = Project::load(&ctx.root, &from_project)
     {
-        crate::lanes::lane_of_initiator(ctx, &sender, &[])
+        crate::lanes::caller_lane(ctx, &sender)
     } else {
         String::new()
     };
-    inbox::write_handoff(&project, &dest_lane, subject, &from_project, &from_lane, body)
+    let id = inbox::write_handoff(&project, &dest_lane, subject, &from_project, &from_lane, body)?;
+    Ok(HandoffSent { id, lane: dest_lane })
 }
 
 /// The lane a prompt goes to (§5.2, §12 commit 3): the caller's own, resolved
@@ -3740,7 +3749,7 @@ mod tests {
     #[test]
     fn a_refresh_never_moves_a_lane_record_onto_a_pane_another_lane_records() {
         let (_root, project) = project();
-        let mut registry = crate::lanes::Registry {
+        let registry = crate::lanes::Registry {
             lanes: vec![
                 crate::lanes::Lane { id: "c-1".into(), name: "fix".into(), pane_id: "hp-live".into(), ..Default::default() },
                 crate::lanes::Lane { id: "c-2".into(), name: "books".into(), pane_id: "hp-dead".into(), ..Default::default() },
@@ -4597,8 +4606,9 @@ mod default_line_tests {
         };
 
         // Offline handoff to specific lane by name (`books` -> `c-2`) succeeds with no live session.
-        let id = send_handoff(&ctx, "target", Some("books"), "sync-schema", "Please adopt v2 schema.\nDetails here.").unwrap();
-        assert!(id.contains("-handoff-sync-schema-"), "{id}");
+        let sent = send_handoff(&ctx, "target", Some("books"), "sync-schema", "Please adopt v2 schema.\nDetails here.").unwrap();
+        assert!(sent.id.contains("-handoff-sync-schema-"), "{}", sent.id);
+        assert_eq!(sent.lane, "c-2");
         assert!(inbox::unhandled_in(&target, "c-1").is_empty());
         let c2 = inbox::unhandled_in(&target, "c-2");
         assert_eq!(c2.len(), 1);

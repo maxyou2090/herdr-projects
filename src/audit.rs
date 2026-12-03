@@ -174,14 +174,20 @@ fn coordinator_finding_for_lane(
     if record.pane_id.is_empty() {
         return Vec::new();
     }
+    let is_non_default = crate::lanes::split_in_use(project) && lane != crate::lanes::default_lane_id(project);
+    let open_cmd = if is_non_default {
+        format!("open {} --lane {lane}", project.slug)
+    } else {
+        format!("open {}", project.slug)
+    };
     match crate::coordinator::fate(hc, project, record, agents, &lane) {
         crate::coordinator::Fate::Lost { detail } => vec![Finding {
             kind: COORDINATOR_TERMINAL_FINISHED,
             thread: String::new(),
             lane,
             detail: format!(
-                "the record still names pane {}, but {detail}; inbox items are held (not lost) until a coordinator runs again, and `open {}` starts one",
-                record.pane_id, project.slug
+                "the record still names pane {}, but {detail}; inbox items are held (not lost) until a coordinator runs again, and `{open_cmd}` starts one",
+                record.pane_id
             ),
         }],
         // The 2026-11-18 shape on rexa and law: the pane was healthy all along
@@ -192,8 +198,8 @@ fn coordinator_finding_for_lane(
             thread: String::new(),
             lane,
             detail: format!(
-                "pane {} is alive and reports a status but carries no `hp_agent`/`hp_kind`, so core's agent list cannot see the coordinator; the ticker writes both labels on its next tick, and `open {}` does it now",
-                record.pane_id, project.slug
+                "pane {} is alive and reports a status but carries no `hp_agent`/`hp_kind`, so core's agent list cannot see the coordinator; the ticker writes both labels on its next tick, and `{open_cmd}` does it now",
+                record.pane_id
             ),
         }],
         // Only a coordinator that is still there can be in a turn that runs

@@ -1958,7 +1958,7 @@ fn launch_pass(
             continue;
         }
         let mut just_placed: Option<thread::Thread> = None;
-        if !t.after.is_empty() {
+        if !t.after.is_empty() && t.pane_id.is_empty() {
             match thread::upstream_status(project, &t.after) {
                 thread::UpstreamStatus::Waiting => {
                     state.queued_blocked.remove(&t.id);
@@ -1989,39 +1989,78 @@ fn launch_pass(
                 }
                 thread::UpstreamStatus::Ready => {
                     state.queued_blocked.remove(&t.id);
-                    if t.pane_id.is_empty() {
-                        if !*may_start {
-                            continue;
-                        }
-                        let view = crate::threads::SessionView {
-                            herdr: Core::new(ctx.env.hc_bin(), &seen.socket, ctx.runner),
-                            socket: seen.socket.clone(),
-                            agents: seen.agents.clone(),
-                            panes: seen.panes.clone(),
-                        };
-                        match crate::threads::place_queued(ctx, project, &view, &t.id) {
-                            Ok(placed) => {
-                                thread_cache.put_thread(&project.slug, placed.clone());
-                                just_placed = Some(placed);
-                            }
-                            Err(error) => {
-                                let message = format!("{error:#}");
-                                if let Ok(updated) = thread::update(project, &t.id, |t| {
-                                    t.status = thread::Status::Failed;
-                                    t.error = message.clone();
-                                }) {
-                                    thread_cache.put_thread(&project.slug, updated);
-                                }
-                                errors.push(error.context(format!("{}: place queued", t.id)));
-                                continue;
-                            }
-                        }
-                    } else if !t.thread_dir.is_empty() {
-                        let brief_path = Path::new(&t.thread_dir).join("brief.md");
-                        if let Err(error) = thread::append_upstream_reports(&brief_path, project, &t.after) {
-                            errors.push(error.context(format!("{}: upstream reports", t.id)));
-                        }
+                }
+            }
+        } else if !t.after.is_empty() && !t.thread_dir.is_empty() {
+            if thread::upstream_status(project, &t.after) == thread::UpstreamStatus::Ready {
+                state.queued_blocked.remove(&t.id);
+                let brief_path = Path::new(&t.thread_dir).join("brief.md");
+                if let Err(error) = thread::append_upstream_reports(&brief_path, project, &t.after) {
+                    errors.push(error.context(format!("{}: upstream reports", t.id)));
+                }
+            }
+        }
+        if t.pane_id.is_empty() {
+            if !*may_start {
+                continue;
+            }
+            match thread::claim_queued_placement(project, &t.id) {
+                Ok(thread::QueuedClaim::Claimed(claimed)) => {
+                    thread_cache.put_thread(&project.slug, claimed);
+                }
+                Ok(thread::QueuedClaim::Skipped) => {
+                    thread_cache.invalidate(&project.slug);
+                    continue;
+                }
+                Ok(thread::QueuedClaim::CheckoutBusy { .. }) => {
+                    continue;
+                }
+                Err(error) => {
+                    errors.push(error.context(format!("{}: claim queued placement", t.id)));
+                    continue;
+                }
+            }
+            let view = crate::threads::SessionView {
+                herdr: Core::new(ctx.env.hc_bin(), &seen.socket, ctx.runner),
+                socket: seen.socket.clone(),
+                agents: seen.agents.clone(),
+                panes: seen.panes.clone(),
+            };
+            match crate::threads::place_queued(ctx, project, &view, &t.id) {
+                Ok(placed) => {
+                    thread_cache.put_thread(&project.slug, placed.clone());
+                    just_placed = Some(placed);
+                }
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    if let Ok(updated) = thread::update(project, &t.id, |t| {
+                        t.status = thread::Status::Failed;
+                        t.prompt_pending = false;
+                        t.error = message.clone();
+                    }) {
+                        thread_cache.put_thread(&project.slug, updated);
                     }
+                    let summary = format!(
+                        "{} failed to place after its upstream resolved: {message}. Fix the cause and run `thread restart {} {}` (or `thread resolve {} {}`).",
+                        steps::thread_label(t),
+                        project.slug,
+                        t.id,
+                        project.slug,
+                        t.id,
+                    );
+                    if let Err(inbox_err) = inbox::write_in(
+                        project,
+                        &inbox::lane_of_thread(project, &t.id),
+                        "thread-error",
+                        &t.id,
+                        "queued placement failed",
+                        &summary,
+                        "",
+                    ) {
+                        errors.push(inbox_err.context(format!("{}: place queued inbox item", t.id)));
+                    }
+                    errors.push(error.context(format!("{}: place queued", t.id)));
+                    continue;
                 }
             }
         }
@@ -4131,5 +4170,69 @@ mod tests {
         let brief = std::fs::read_to_string(Path::new(&placed.thread_dir).join("brief.md")).unwrap();
         assert!(brief.contains("# Upstream reports"), "{brief}");
         assert!(brief.contains(&format!("threads/{}.md", upstream.id)), "{brief}");
+    }
+
+    #[test]
+    fn launch_pass_does_not_resurrect_resolved_queued_thread_and_notifies_on_place_error() {
+        let f = fixture();
+        let upstream = thread::allocate(&f.project, |t| {
+            t.title = "Up".into();
+            t.status = thread::Status::Resolved;
+        })
+        .unwrap();
+        let resolved_after_snap = thread::allocate(&f.project, |t| {
+            t.title = "Cancelled in flight".into();
+            t.status = thread::Status::Open;
+            t.kind = thread::Kind::Local;
+            t.prompt_pending = true;
+            t.agent = "claude".into();
+            t.after = vec![upstream.id.clone()];
+        })
+        .unwrap();
+        let stale_snapshot = resolved_after_snap.clone();
+        // Concurrently resolve on disk after ticker took its snapshot.
+        thread::update(&f.project, &resolved_after_snap.id, |t| {
+            t.status = thread::Status::Resolved;
+            t.prompt_pending = false;
+        })
+        .unwrap();
+
+        // Second queued thread points at a non-existent git repo so place_queued fails.
+        let bad_place = thread::allocate(&f.project, |t| {
+            t.title = "Bad worktree".into();
+            t.status = thread::Status::Open;
+            t.kind = thread::Kind::Worktree;
+            t.repo = "/nonexistent/repo/path".into();
+            t.prompt_pending = true;
+            t.agent = "claude".into();
+            t.after = vec![upstream.id.clone()];
+        })
+        .unwrap();
+
+        let runner = FakeRunner::new();
+        runner.on("git", fail(128, "not a git repository"));
+        let ctx = Ctx { env: &f.env, root: f.root.clone(), config_dir: f.root.join("cfg"), runner: &runner, detached_ticker: false };
+        let seen = Seen { socket: f.project.coordinator().unwrap().socket, ..Seen::default() };
+        let mut state = steps::State::default();
+        let mut thread_cache = steps::ThreadCache::new();
+        let mut may_start = true;
+        let mut errors = Vec::new();
+
+        launch_pass(&ctx, &f.project, &seen, &[stale_snapshot, bad_place.clone()], &mut state, &mut may_start, &mut thread_cache, &mut errors);
+
+        // Concurrently resolved thread stayed Resolved and was never placed.
+        let after_resolved = thread::load(&f.project, &resolved_after_snap.id).unwrap();
+        assert_eq!(after_resolved.status, thread::Status::Resolved);
+        assert!(after_resolved.pane_id.is_empty());
+
+        // Failed placement wrote `thread-error` inbox item and cleared `prompt_pending`.
+        let after_bad = thread::load(&f.project, &bad_place.id).unwrap();
+        assert_eq!(after_bad.status, thread::Status::Failed);
+        assert!(!after_bad.prompt_pending);
+        let items = inbox::unhandled(&f.project);
+        assert!(
+            items.iter().any(|i| i.kind == "thread-error" && i.subject == bad_place.id && i.event == "queued placement failed"),
+            "expected thread-error inbox item on place_queued failure: {items:?}"
+        );
     }
 }

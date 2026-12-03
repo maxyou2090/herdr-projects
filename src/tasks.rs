@@ -351,9 +351,14 @@ pub fn compact(text: &str) -> String {
                 j += 1;
             }
         }
-        if done_tasks > 0 && open_tasks == 0 {
+        let has_non_blank_body = body_out.iter().any(|l| !l.trim().is_empty());
+        if done_tasks > 0 && open_tasks == 0 && !has_non_blank_body {
+            let had_trailing_blank = body_out.last().is_some_and(|l| l.trim().is_empty());
             let heading = heading_line.strip_prefix("## ").unwrap_or(heading_line).trim();
             out.push(format!("## {heading} (all done, {done_tasks})"));
+            if had_trailing_blank && end < lines.len() {
+                out.push(String::new());
+            }
         } else if done_tasks > 0 {
             let had_trailing_blank = body_out.last().is_some_and(|l| l.trim().is_empty());
             while body_out.last().is_some_and(|l| l.trim().is_empty()) {
@@ -700,15 +705,22 @@ pub fn delete(project: &Project, title: &str, lane: Option<&str>) -> Result<Stri
 /// Rewrites `## <old-label>/<list>` (and `## <old-name>/<list>` when the CLI
 /// name also changed) in `TASKS.md` after a lane rename so the lane's task
 /// lists stay bound to the lane instead of silently degrading into shared
-/// lists. Caller holds `project.lock()`. Returns the number of rewritten
+/// lists. Only headings whose resolved [`heading_owner`] under `before_registry`
+/// is `lane_id` are rewritten, preventing cross-lane hijacking when labels/names
+/// collide. Caller holds `project.lock()`. Returns the number of rewritten
 /// headings.
 pub fn rename_lane_headings_locked(
     project: &Project,
-    old_label: &str,
-    old_name: &str,
+    before_registry: &Registry,
+    lane_id: &str,
     new_label: &str,
     new_name: &str,
 ) -> Result<usize> {
+    let Some(old_lane) = before_registry.lanes.iter().find(|l| l.id == lane_id) else {
+        return Ok(0);
+    };
+    let old_label = old_lane.label.as_str();
+    let old_name = old_lane.name.as_str();
     let path = project.dir().join("TASKS.md");
     if !path.is_file() {
         return Ok(0);
@@ -720,15 +732,19 @@ pub fn rename_lane_headings_locked(
         let Some(heading) = line.text.strip_prefix("## ") else {
             continue;
         };
+        let (owner, _) = heading_owner(heading, Some(before_registry));
+        if owner.as_deref() != Some(lane_id) {
+            continue;
+        }
         let cleaned = strip_trailing_comment(heading);
         let Some((prefix, _rest)) = cleaned.split_once('/') else {
             continue;
         };
         let prefix_trimmed = prefix.trim();
-        let replacement = if !old_label.is_empty() && old_label != new_label && prefix_trimmed == old_label {
-            Some(new_label)
-        } else if !old_name.is_empty() && old_name != new_name && prefix_trimmed == old_name {
+        let replacement = if !old_name.is_empty() && old_name != new_name && prefix_trimmed == old_name {
             Some(new_name)
+        } else if !old_label.is_empty() && old_label != new_label && prefix_trimmed == old_label {
+            Some(new_label)
         } else {
             None
         };
@@ -2587,7 +2603,10 @@ mod tests {
         let initial = "# Tasks\n\n## Backlog\n- [ ] Shared\n\n## 抢修/Backlog <!-- keep -->\n- [ ] Hotfix A\n\n## 抢修/Doing\n- [ ] Hotfix B\n\n## 收藏/Backlog\n- [ ] Other lane\n";
         write_tasks(&project, initial);
 
-        let rewritten = rename_lane_headings_locked(&project, "抢修", "fix", "应急", "fix").unwrap();
+        let mut reg = crate::lanes::Registry::for_project(&project);
+        let fix_id = reg.create("fix", "抢修").id.clone();
+        reg.create("books", "收藏");
+        let rewritten = rename_lane_headings_locked(&project, &reg, &fix_id, "应急", "fix").unwrap();
         assert_eq!(rewritten, 2);
         let after = read_tasks(&project);
         assert!(after.contains("## 应急/Backlog <!-- keep -->\n"), "{after}");
@@ -2597,4 +2616,32 @@ mod tests {
         assert!(!after.contains("## 抢修/"), "{after}");
     }
 
+    #[test]
+    fn rename_lane_headings_respects_heading_owner_on_colliding_name_or_label() {
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::project::create(root.path(), "demo", vec![]).unwrap();
+        let mut reg = crate::lanes::Registry::for_project(&project);
+        // Lane A has name "books", label "A"; Lane B has name "other", label "books".
+        // `heading_owner` gives `## books/Doing` to Lane A (name beats label).
+        let _a_id = reg.create("books", "A").id.clone();
+        let b_id = reg.create("other", "books").id.clone();
+
+        let initial = "# Tasks\n\n## books/Doing\n- [ ] Owned by A\n\n## other/Backlog\n- [ ] Owned by B\n";
+        write_tasks(&project, initial);
+
+        // Renaming Lane B's label from "books" to "renamed-b" must NOT hijack Lane A's `## books/Doing`.
+        let rewritten = rename_lane_headings_locked(&project, &reg, &b_id, "renamed-b", "other").unwrap();
+        assert_eq!(rewritten, 0);
+        let after = read_tasks(&project);
+        assert!(after.contains("## books/Doing\n"), "{after}");
+        assert!(after.contains("## other/Backlog\n"), "{after}");
+    }
+
+    #[test]
+    fn compact_preserves_prose_lines_in_all_done_section() {
+        let md = "# Tasks\n\n## Notes\nKeep this explanation.\n### Details\n- [x] Done task\n\n## Pure Done\n- [x] Finished\n\n## Backlog\n- [ ] Open\n";
+        let slim = compact(md);
+        assert!(slim.contains("## Notes\nKeep this explanation.\n### Details\n_1 done hidden_"), "{slim}");
+        assert!(slim.contains("## Pure Done (all done, 1)\n\n## Backlog"), "{slim}");
+    }
 }
