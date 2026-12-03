@@ -277,21 +277,64 @@ pub fn journal_lines(project: &Project) -> Option<usize> {
     std::fs::read_to_string(journal_path(project)).ok().map(|text| text.lines().count())
 }
 
+/// Returns all `(lane_label, &State)` entries matching routine `r`.
+/// When per-lane composite state keys (`"<name>:<lane_id>"`) exist — such as
+/// for `lane = "all-open"` — returns every matching per-lane entry. Otherwise
+/// returns the bare `&r.name` entry (if any) with the routine's lane label.
+pub fn matching_states<'a>(r: &Routine, states: &'a States) -> Vec<(String, &'a State)> {
+    let prefix = format!("{}:", r.name);
+    let per_lane: Vec<(String, &'a State)> = states
+        .iter()
+        .filter_map(|(key, state)| key.strip_prefix(&prefix).map(|lane| (lane.to_string(), state)))
+        .collect();
+    if !per_lane.is_empty() {
+        return per_lane;
+    }
+    if let Some(state) = states.get(&r.name) {
+        let lane = r.lane.as_deref().unwrap_or("default").to_string();
+        return vec![(lane, state)];
+    }
+    Vec::new()
+}
+
+pub fn format_list_lines(routines: &[Routine], broken: &[Broken], states: &States, now: &jiff::Zoned) -> Vec<String> {
+    let mut lines = Vec::new();
+    if routines.is_empty() && broken.is_empty() {
+        lines.push("no routines".to_string());
+        return lines;
+    }
+    for r in routines {
+        // A leftover `command` line is reported, never run (t-0039).
+        let kind = if r.command.is_empty() {
+            "prompt only".to_string()
+        } else {
+            "prompt only (its `command` is ignored: command routines were removed)".to_string()
+        };
+        let status = if r.enabled { "enabled" } else { "disabled" };
+        let entries = matching_states(r, states);
+        if entries.is_empty() {
+            let lane_col = r.lane.as_deref().unwrap_or("default");
+            let when = when_text(r, None, now);
+            lines.push(format!("{}\t{lane_col}\t{}\t{status}\t{kind}\t{when}", r.name, r.schedule_text));
+        } else {
+            for (lane_col, state) in entries {
+                let when = when_text(r, Some(state), now);
+                lines.push(format!("{}\t{lane_col}\t{}\t{status}\t{kind}\t{when}", r.name, r.schedule_text));
+            }
+        }
+    }
+    for b in broken {
+        lines.push(format!("{}\tconfig-error: {}", b.file, b.error));
+    }
+    lines
+}
+
 pub fn print_list(project: &Project) {
     let (routines, broken) = load_all(project);
     let states = crate::steps::load_state(project).routines;
     let now = jiff::Zoned::now();
-    if routines.is_empty() && broken.is_empty() {
-        println!("no routines");
-    }
-    for r in &routines {
-        // A leftover `command` line is reported, never run (t-0039).
-        let kind = if r.command.is_empty() { "prompt only".to_string() } else { "prompt only (its `command` is ignored: command routines were removed)".to_string() };
-        let when = when_text(r, states.get(&r.name), &now);
-        println!("{}\t{}\t{}\t{kind}\t{when}", r.name, r.schedule_text, if r.enabled { "enabled" } else { "disabled" });
-    }
-    for b in &broken {
-        println!("{}\tconfig-error: {}", b.file, b.error);
+    for line in format_list_lines(&routines, &broken, &states, &now) {
+        println!("{line}");
     }
 }
 
@@ -467,5 +510,29 @@ mod tests {
         assert!(states.contains_key("bare"));
         assert!(states.contains_key("sweep:c-1"));
         assert!(!states.contains_key("sweep:c-2"));
+    }
+
+    #[test]
+    fn list_displays_all_open_composite_lane_states() {
+        let now: jiff::Zoned = "2026-09-24T10:00:00+00:00[UTC]".parse().unwrap();
+        let sweep = parse("sweep", "+++\nschedule = \"every 20m\"\nlane = \"all-open\"\n+++\nCheck.").unwrap();
+        let plain = parse("daily", "+++\nschedule = \"every 1h\"\n+++\nCheck.").unwrap();
+        let mut states = States::new();
+        states.insert(
+            "sweep:c-1".into(),
+            State { last_run: "2026-09-24T09:50:00Z".into(), quiet: 1, ..State::default() },
+        );
+        states.insert(
+            "sweep:c-2".into(),
+            State { last_run: "2026-09-24T09:40:00Z".into(), no_coordinator: 2, ..State::default() },
+        );
+        let lines = format_list_lines(&[sweep, plain], &[], &states, &now);
+        assert_eq!(lines.len(), 3, "{lines:#?}");
+        assert!(lines[0].starts_with("sweep\tc-1\t"), "{}", lines[0]);
+        assert!(lines[0].contains("2026-09-24 09:50"), "{}", lines[0]);
+        assert!(lines[1].starts_with("sweep\tc-2\t"), "{}", lines[1]);
+        assert!(lines[1].contains("skipped: no coordinator (2 run(s))"), "{}", lines[1]);
+        assert!(lines[2].starts_with("daily\tdefault\t"), "{}", lines[2]);
+        assert!(lines[2].contains("last never"), "{}", lines[2]);
     }
 }

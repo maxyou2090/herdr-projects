@@ -661,18 +661,31 @@ fn report(
         };
         let states = crate::steps::load_state(&project).routines;
         let now = jiff::Zoned::now();
-        let skipped: Vec<String> = crate::routine::load_all(&project)
-            .0
-            .iter()
-            .filter(|r| r.enabled && states.get(&r.name).is_some_and(|s| s.no_coordinator > 0))
-            .map(|r| format!("{}: {}", r.name, crate::routine::when_text(r, states.get(&r.name), &now)))
-            .collect();
+        let skipped = routine_no_coordinator_notes(&project, &states, &now);
         if !skipped.is_empty() {
             check(&mut out, None, &format!("routines {slug}"), format!("{}; routines run only while a coordinator runs", skipped.join("; ")));
         }
     }
 
     (out, healthy)
+}
+
+fn routine_no_coordinator_notes(project: &project::Project, states: &crate::routine::States, now: &jiff::Zoned) -> Vec<String> {
+    let mut skipped = Vec::new();
+    for r in crate::routine::load_all(project).0.iter().filter(|r| r.enabled) {
+        for (lane, state) in crate::routine::matching_states(r, states) {
+            if state.no_coordinator > 0 {
+                let composite = states.contains_key(&format!("{}:{lane}", r.name));
+                let label = if r.lane.as_deref() == Some(crate::routine::ALL_OPEN_LANES) || composite {
+                    format!("{} ({lane})", r.name)
+                } else {
+                    r.name.clone()
+                };
+                skipped.push(format!("{label}: {}", crate::routine::when_text(r, Some(state), now)));
+            }
+        }
+    }
+    skipped
 }
 
 /// A recorded session id that cannot belong to the harness configured for its
@@ -1525,5 +1538,31 @@ mod tests {
         // Second check is clean (no output).
         assert!(lanes_registry_line(&project, false).is_none());
         assert!(lanes_registry_line(&project, true).is_none());
+    }
+
+    #[test]
+    fn doctor_reports_no_coordinator_for_all_open_routine_composite_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project::create(dir.path(), "demo", vec![]).unwrap();
+        std::fs::create_dir_all(project.dir().join("routines")).unwrap();
+        std::fs::write(
+            project.dir().join("routines/sweep.md"),
+            "+++\nschedule = \"every 20m\"\nlane = \"all-open\"\n+++\nCheck.\n",
+        )
+        .unwrap();
+        let mut states = crate::routine::States::new();
+        states.insert(
+            "sweep:c-1".into(),
+            crate::routine::State { last_run: "2026-09-24T09:50:00Z".into(), no_coordinator: 0, ..Default::default() },
+        );
+        states.insert(
+            "sweep:c-2".into(),
+            crate::routine::State { last_run: "2026-09-24T09:40:00Z".into(), no_coordinator: 3, ..Default::default() },
+        );
+        let now: jiff::Zoned = "2026-09-24T10:00:00+00:00[UTC]".parse().unwrap();
+        let notes = routine_no_coordinator_notes(&project, &states, &now);
+        assert_eq!(notes.len(), 1, "{notes:#?}");
+        assert!(notes[0].starts_with("sweep (c-2): "), "{}", notes[0]);
+        assert!(notes[0].contains("skipped: no coordinator (3 run(s))"), "{}", notes[0]);
     }
 }

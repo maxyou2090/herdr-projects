@@ -130,10 +130,10 @@ enum Command {
         #[arg(long)]
         needs_you: bool,
         /// Machine-readable JSON summary of projects, lanes, threads, and unhandled inbox items (read only)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "wait")]
         json: bool,
         /// Wait for Enter before exiting (only when on a terminal; for a person running it by hand)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "json")]
         wait: bool,
     },
     /// Inbox items
@@ -331,13 +331,16 @@ enum TaskCommand {
         slug: String,
         title: String,
         /// Replace the task's notes with TEXT (a literal \n starts another line)
-        #[arg(long, value_name = "TEXT", conflicts_with_all = ["append", "clear"], required_unless_present_any = ["append", "clear"])]
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["append", "clear", "text_file"], required_unless_present_any = ["append", "clear", "text_file"])]
         set: Option<String>,
         /// Append TEXT as new indented note line(s) under the task (a literal \n starts another line)
-        #[arg(long, value_name = "TEXT", conflicts_with_all = ["set", "clear"], required_unless_present_any = ["set", "clear"])]
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["set", "clear", "text_file"], required_unless_present_any = ["set", "clear", "text_file"])]
         append: Option<String>,
+        /// Replace the task's notes verbatim from FILE (`-` reads standard input)
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["set", "append", "clear"], required_unless_present_any = ["set", "append", "clear"])]
+        text_file: Option<String>,
         /// Remove all indented notes under the task
-        #[arg(long, conflicts_with_all = ["set", "append"], required_unless_present_any = ["set", "append"])]
+        #[arg(long, conflicts_with_all = ["set", "append", "text_file"], required_unless_present_any = ["set", "append", "text_file"])]
         clear: bool,
         /// Operate as this lane (by id, name or label) instead of the caller's own
         #[arg(long, value_name = "LANE")]
@@ -347,6 +350,22 @@ enum TaskCommand {
 
 #[derive(Subcommand)]
 enum InboxCommand {
+    /// List unhandled (or archived `--done`) inbox items (read only)
+    List {
+        slug: String,
+        /// Show only items belonging to this lane (by id, name or label)
+        #[arg(long, value_name = "LANE", conflicts_with = "all_lanes")]
+        lane: Option<String>,
+        /// Show items across all lanes (default)
+        #[arg(long, conflicts_with = "lane")]
+        all_lanes: bool,
+        /// List archived items in inbox/done/ instead of unhandled items
+        #[arg(long)]
+        done: bool,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// Move handled items to inbox/done/
     Done {
         slug: String,
@@ -582,6 +601,15 @@ enum ThreadCommand {
         /// Show threads across all lanes (default)
         #[arg(long, conflicts_with = "lane")]
         all_lanes: bool,
+        /// Exclude resolved threads
+        #[arg(long, conflicts_with_all = ["needs_you", "group"])]
+        open: bool,
+        /// Show only threads needing attention (waiting-on-you or ready-for-review)
+        #[arg(long, conflicts_with_all = ["open", "group"])]
+        needs_you: bool,
+        /// Show only threads in this group (ready-for-review, waiting-on-you, working, landing, queued, idle, resolved)
+        #[arg(long, value_name = "GROUP", conflicts_with_all = ["open", "needs_you"])]
+        group: Option<String>,
     },
     /// Show one thread's record, group, note and Next list
     Show {
@@ -1034,6 +1062,10 @@ pub fn run() -> Result<()> {
         Command::Assignable { slug, check } => crate::assign::run(&ctx, &slug, check.as_deref()),
         Command::Overview { slug, all, needs_you, json, wait } => overview::run(&ctx, slug.as_deref(), all, wait, needs_you, json),
         Command::Inbox { command } => match command {
+            InboxCommand::List { slug, lane, all_lanes, done, json } => {
+                let project = Project::load(&ctx.root, &slug)?;
+                inbox::print_list(&project, lane.as_deref(), all_lanes, done, json)
+            }
             InboxCommand::Done { slug, ids, all, seen, lane, all_lanes, force } => {
                 if !all && !seen && lane.is_some() {
                     bail!("--lane requires --all or --seen");
@@ -1076,8 +1108,10 @@ pub fn run() -> Result<()> {
                     (None, Some(inline)) => inline,
                     (None, None) => bail!("pass --text-file <file> or --text <text>"),
                 };
-                let (reply_id, target_slug) = coordinator::reply_handoff(&ctx, &slug, &id, &body)?;
-                println!("replied with handoff {reply_id} in `{target_slug}` (archived {id})");
+                let project = Project::load(&ctx.root, &slug)?;
+                let (resolved_id, _) = inbox::resolve_id(&project, &id, true)?;
+                let (reply_id, target_slug) = coordinator::reply_handoff(&ctx, &slug, &resolved_id, &body)?;
+                println!("replied with handoff {reply_id} in `{target_slug}` (archived {resolved_id})");
                 Ok(())
             }
         },
@@ -1124,17 +1158,20 @@ pub fn run() -> Result<()> {
                 println!("{}", crate::tasks::record_thread(&project, &title, &options, lane.as_deref())?);
                 Ok(())
             }
-            TaskCommand::Notes { slug, title, set, append, clear, lane } => {
+            TaskCommand::Notes { slug, title, set, append, text_file, clear, lane } => {
                 let project = Project::load(&ctx.root, &slug)?;
                 let lane = resolve_task_lane(&ctx, &project, lane.as_deref())?;
+                let file_text = text_file.as_deref().map(read_text).transpose()?;
                 let change = if clear {
                     crate::tasks::NotesChange::Clear
+                } else if let Some(text) = file_text.as_deref() {
+                    crate::tasks::NotesChange::SetVerbatim(text)
                 } else if let Some(text) = set.as_deref() {
                     crate::tasks::NotesChange::Set(text)
                 } else if let Some(text) = append.as_deref() {
                     crate::tasks::NotesChange::Append(text)
                 } else {
-                    bail!("pass --set <text>, --append <text>, or --clear");
+                    bail!("pass --set <text>, --append <text>, --text-file <file>, or --clear");
                 };
                 println!("{}", crate::tasks::notes(&project, &title, change, lane.as_deref())?);
                 Ok(())
@@ -1237,7 +1274,18 @@ pub fn run() -> Result<()> {
                 println!("{}", serde_json::json!({ "id": thread.id, "kind": thread.kind, "pane_id": thread.pane_id, "prompt_pending": thread.prompt_pending }));
                 Ok(())
             }
-            ThreadCommand::List { slug, json, lane, all_lanes } => threads::print_list(&ctx, &slug, json, lane.as_deref(), all_lanes),
+            ThreadCommand::List { slug, json, lane, all_lanes, open, needs_you, group } => {
+                let filter = if open {
+                    threads::ListFilter::Open
+                } else if needs_you {
+                    threads::ListFilter::NeedsYou
+                } else if let Some(token) = group.as_deref() {
+                    threads::ListFilter::Group(threads::parse_group_token(token)?)
+                } else {
+                    threads::ListFilter::All
+                };
+                threads::print_list(&ctx, &slug, json, lane.as_deref(), all_lanes, filter)
+            }
             ThreadCommand::Show { slug, id, json } => threads::print_show(&ctx, &slug, &id, json),
             ThreadCommand::Audit { slug, json } => crate::audit::run(&ctx, slug.as_deref(), json),
             ThreadCommand::Ack { slug, id } => threads::ack(&ctx, &slug, &id),
@@ -1534,5 +1582,23 @@ mod tests {
         assert!(Cli::try_parse_from(["hp", "thread", "unqueue", "demo", "t-0001"]).is_ok());
         assert!(Cli::try_parse_from(["hp", "thread", "unqueue", "demo", "t-0001", "--cancel"]).is_ok());
         assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--all-lanes", "--force"]).is_ok());
+    }
+
+    #[test]
+    fn wave4_cli_flags_parse_and_validate_conflicts() {
+        assert!(Cli::try_parse_from(["hp", "thread", "list", "demo", "--open"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "thread", "list", "demo", "--needs-you", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "thread", "list", "demo", "--group", "ready-for-review"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "thread", "list", "demo", "--open", "--needs-you"]).is_err());
+
+        assert!(Cli::try_parse_from(["hp", "inbox", "list", "demo"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "inbox", "list", "demo", "--lane", "books", "--done", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "inbox", "list", "demo", "--lane", "books", "--all-lanes"]).is_err());
+
+        assert!(Cli::try_parse_from(["hp", "overview", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "overview", "--json", "--wait"]).is_err());
+
+        assert!(Cli::try_parse_from(["hp", "task", "notes", "demo", "Title", "--text-file", "-"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "task", "notes", "demo", "Title", "--text-file", "-", "--set", "x"]).is_err());
     }
 }

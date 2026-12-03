@@ -1678,35 +1678,66 @@ pub fn row_json(project: &Project, row: &Row) -> serde_json::Value {
     value
 }
 
-pub fn list_rows(ctx: &Ctx, project: &Project, lane: Option<&str>, all_lanes: bool) -> Result<Vec<Row>> {
-    let mut rows = rows(ctx, project);
-    if all_lanes {
-        return Ok(rows);
-    }
-    if let Some(handle) = lane {
-        if let Some(registry) = crate::lanes::Registry::load(project) {
-            let found = registry
-                .find(handle)
-                .with_context(|| format!("no lane `{handle}` in `{}`; `hp lane list {}` shows its lanes", project.slug, project.slug))?;
-            let default_lane = registry
-                .default_lane()
-                .map(|l| l.id.clone())
-                .unwrap_or_else(|| crate::lanes::FALLBACK_ID.to_string());
-            let scope = crate::lanes::Scope {
-                lane: found.id.clone(),
-                default_lane,
-            };
-            rows.retain(|r| scope.admits(&r.thread.lane));
-        } else if handle != crate::lanes::FALLBACK_ID && handle != crate::lanes::DEFAULT_NAME {
-            bail!("no lane `{handle}` in `{}`; `{}` has no lanes yet", project.slug, project.slug);
-        }
-    }
-    Ok(rows)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ListFilter {
+    #[default]
+    All,
+    Open,
+    NeedsYou,
+    Group(Group),
 }
 
-pub fn print_list(ctx: &Ctx, slug: &str, json: bool, lane: Option<&str>, all_lanes: bool) -> Result<()> {
+pub fn parse_group_token(token: &str) -> Result<Group> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "ready-for-review" => Ok(Group::ReadyForReview),
+        "waiting-on-you" => Ok(Group::WaitingOnYou),
+        "working" => Ok(Group::Working),
+        "landing" => Ok(Group::Landing),
+        "queued" => Ok(Group::Queued),
+        "idle" => Ok(Group::Idle),
+        "resolved" => Ok(Group::Resolved),
+        _ => bail!("unknown group `{token}`; expected one of: ready-for-review, waiting-on-you, working, landing, queued, idle, resolved"),
+    }
+}
+
+pub fn filter_rows(mut rows: Vec<Row>, filter: ListFilter) -> Vec<Row> {
+    match filter {
+        ListFilter::All => {}
+        ListFilter::Open => rows.retain(|r| r.group != Group::Resolved),
+        ListFilter::NeedsYou => rows.retain(|r| crate::labels::needs_you(r.group)),
+        ListFilter::Group(g) => rows.retain(|r| r.group == g),
+    }
+    rows
+}
+
+pub fn list_rows(ctx: &Ctx, project: &Project, lane: Option<&str>, all_lanes: bool, filter: ListFilter) -> Result<Vec<Row>> {
+    let mut rows = rows(ctx, project);
+    if !all_lanes {
+        if let Some(handle) = lane {
+            if let Some(registry) = crate::lanes::Registry::load(project) {
+                let found = registry
+                    .find(handle)
+                    .with_context(|| format!("no lane `{handle}` in `{}`; `hp lane list {}` shows its lanes", project.slug, project.slug))?;
+                let default_lane = registry
+                    .default_lane()
+                    .map(|l| l.id.clone())
+                    .unwrap_or_else(|| crate::lanes::FALLBACK_ID.to_string());
+                let scope = crate::lanes::Scope {
+                    lane: found.id.clone(),
+                    default_lane,
+                };
+                rows.retain(|r| scope.admits(&r.thread.lane));
+            } else if handle != crate::lanes::FALLBACK_ID && handle != crate::lanes::DEFAULT_NAME {
+                bail!("no lane `{handle}` in `{}`; `{}` has no lanes yet", project.slug, project.slug);
+            }
+        }
+    }
+    Ok(filter_rows(rows, filter))
+}
+
+pub fn print_list(ctx: &Ctx, slug: &str, json: bool, lane: Option<&str>, all_lanes: bool, filter: ListFilter) -> Result<()> {
     let project = Project::load(&ctx.root, slug)?;
-    let rows = list_rows(ctx, &project, lane, all_lanes)?;
+    let rows = list_rows(ctx, &project, lane, all_lanes, filter)?;
     if json {
         let values: Vec<serde_json::Value> = rows.iter().map(|r| row_json(&project, r)).collect();
         println!("{}", serde_json::to_string_pretty(&values)?);
@@ -3248,5 +3279,33 @@ mod coordinator_caller_tests {
         assert!(called_from_owning_coordinator(&ctx_c1, &project, "c-1"));
         assert!(called_from_owning_coordinator(&ctx_c1, &project, ""));
         assert!(!called_from_owning_coordinator(&ctx_c1, &project, "c-2"));
+    }
+
+    #[test]
+    fn list_filter_supports_open_needs_you_and_group() {
+        let make = |id: &str, group: Group| Row {
+            thread: Thread { id: id.into(), ..Thread::default() },
+            group,
+            note: String::new(),
+        };
+        let all = || {
+            vec![
+                make("t-0001", Group::WaitingOnYou),
+                make("t-0002", Group::ReadyForReview),
+                make("t-0003", Group::Working),
+                make("t-0004", Group::Queued),
+                make("t-0005", Group::Resolved),
+            ]
+        };
+        let ids = |rows: Vec<Row>| rows.into_iter().map(|r| r.thread.id).collect::<Vec<_>>();
+        assert_eq!(ids(filter_rows(all(), ListFilter::All)), vec!["t-0001", "t-0002", "t-0003", "t-0004", "t-0005"]);
+        assert_eq!(ids(filter_rows(all(), ListFilter::Open)), vec!["t-0001", "t-0002", "t-0003", "t-0004"]);
+        assert_eq!(ids(filter_rows(all(), ListFilter::NeedsYou)), vec!["t-0001", "t-0002"]);
+        assert_eq!(
+            ids(filter_rows(all(), ListFilter::Group(parse_group_token("ready-for-review").unwrap()))),
+            vec!["t-0002"]
+        );
+        assert_eq!(ids(filter_rows(all(), ListFilter::Group(parse_group_token("RESOLVED").unwrap()))), vec!["t-0005"]);
+        assert!(parse_group_token("bogus").is_err());
     }
 }

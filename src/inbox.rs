@@ -1,9 +1,9 @@
 //! Inbox items: events the ticker leaves for the coordinator.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::project::{self, Project};
@@ -321,9 +321,8 @@ pub fn prune_done(project: &Project, days: u64) {
     }
 }
 
-/// Unhandled items, oldest first (ids start with a UTC timestamp).
-pub fn unhandled(project: &Project) -> Vec<Item> {
-    let Ok(entries) = std::fs::read_dir(inbox_dir(project)) else {
+fn read_items_in(dir: &Path) -> Vec<Item> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut items: Vec<Item> = entries
@@ -334,6 +333,59 @@ pub fn unhandled(project: &Project) -> Vec<Item> {
         .collect();
     items.sort_by(|a, b| a.id.cmp(&b.id));
     items
+}
+
+/// Unhandled items, oldest first (ids start with a UTC timestamp).
+pub fn unhandled(project: &Project) -> Vec<Item> {
+    read_items_in(&inbox_dir(project))
+}
+
+/// Archived items in `inbox/done/`, oldest first.
+pub fn done_items(project: &Project) -> Vec<Item> {
+    read_items_in(&inbox_dir(project).join("done"))
+}
+
+/// Lists unhandled (or archived when `archived` is true) inbox items, optionally
+/// filtered to one lane. Read-only: never modifies seen state.
+pub fn list_items(project: &Project, lane: Option<&str>, all_lanes: bool, archived: bool) -> Result<Vec<(Item, ItemStatus)>> {
+    let status = if archived { ItemStatus::Done } else { ItemStatus::Unhandled };
+    let mut items = if archived { done_items(project) } else { unhandled(project) };
+    if !all_lanes {
+        if let Some(handle) = lane {
+            if let Some(registry) = crate::lanes::Registry::load(project) {
+                let found = registry
+                    .find(handle)
+                    .with_context(|| format!("no lane `{handle}` in `{}`; `hp lane list {}` shows its lanes", project.slug, project.slug))?;
+                let default_lane = registry
+                    .default_lane()
+                    .map(|l| l.id.clone())
+                    .unwrap_or_else(|| crate::lanes::FALLBACK_ID.to_string());
+                let scope = crate::lanes::Scope {
+                    lane: found.id.clone(),
+                    default_lane,
+                };
+                items.retain(|item| scope.admits(&item.lane));
+            } else if handle != crate::lanes::FALLBACK_ID && handle != crate::lanes::DEFAULT_NAME {
+                bail!("no lane `{handle}` in `{}`; `{}` has no lanes yet", project.slug, project.slug);
+            }
+        }
+    }
+    Ok(items.into_iter().map(|item| (item, status)).collect())
+}
+
+/// Prints `hp inbox list` in plain text or JSON.
+pub fn print_list(project: &Project, lane: Option<&str>, all_lanes: bool, archived: bool, json: bool) -> Result<()> {
+    let items = list_items(project, lane, all_lanes, archived)?;
+    if json {
+        let values: Vec<serde_json::Value> = items.iter().map(|(item, status)| show_json(item, *status)).collect();
+        println!("{}", serde_json::to_string_pretty(&values)?);
+        return Ok(());
+    }
+    for (item, _status) in items {
+        let lane_col = if item.lane.is_empty() { "-" } else { item.lane.as_str() };
+        println!("{}\t{}\t{}\t{}\t{}", item.id, lane_col, item.kind, item.subject, item.summary);
+    }
+    Ok(())
 }
 
 /// The unhandled items addressed to one lane. An empty item lane is the
@@ -409,13 +461,104 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+enum IdMatch {
+    Exact(String, ItemStatus),
+    Unique(String, ItemStatus),
+    Ambiguous(Vec<(String, ItemStatus)>),
+    None,
+}
+
+fn list_item_ids(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_str()?;
+            s.strip_suffix(".md").map(str::to_string)
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn resolve_id_match(project: &Project, query: &str, include_done: bool) -> Result<IdMatch> {
+    validate_id(query)?;
+    let dir = inbox_dir(project);
+    let file = format!("{query}.md");
+    if dir.join(&file).is_file() {
+        return Ok(IdMatch::Exact(query.to_string(), ItemStatus::Unhandled));
+    }
+    if include_done && dir.join("done").join(&file).is_file() {
+        return Ok(IdMatch::Exact(query.to_string(), ItemStatus::Done));
+    }
+
+    let mut all: Vec<(String, ItemStatus)> = list_item_ids(&dir)
+        .into_iter()
+        .map(|id| (id, ItemStatus::Unhandled))
+        .collect();
+    if include_done {
+        all.extend(list_item_ids(&dir.join("done")).into_iter().map(|id| (id, ItemStatus::Done)));
+    }
+
+    let suffix: Vec<(String, ItemStatus)> = all.iter().filter(|(id, _)| id.ends_with(query)).cloned().collect();
+    if suffix.len() == 1 {
+        let (id, status) = suffix.into_iter().next().unwrap();
+        return Ok(IdMatch::Unique(id, status));
+    }
+    if suffix.len() > 1 {
+        return Ok(IdMatch::Ambiguous(suffix));
+    }
+
+    let substr: Vec<(String, ItemStatus)> = all.into_iter().filter(|(id, _)| id.contains(query)).collect();
+    if substr.len() == 1 {
+        let (id, status) = substr.into_iter().next().unwrap();
+        return Ok(IdMatch::Unique(id, status));
+    }
+    if substr.len() > 1 {
+        return Ok(IdMatch::Ambiguous(substr));
+    }
+    Ok(IdMatch::None)
+}
+
+fn format_ambiguous_error(project: &Project, query: &str, candidates: &[(String, ItemStatus)], include_done: bool) -> anyhow::Error {
+    let mut lines = Vec::new();
+    for (id, status) in candidates.iter().take(10) {
+        if include_done {
+            lines.push(format!("  {id} ({})", status.as_str()));
+        } else {
+            lines.push(format!("  {id}"));
+        }
+    }
+    if candidates.len() > 10 {
+        lines.push(format!("  ... and {} more", candidates.len() - 10));
+    }
+    anyhow::anyhow!(
+        "ambiguous inbox item id `{query}` in `{}`; matches:\n{}",
+        project.slug,
+        lines.join("\n")
+    )
+}
+
+/// Resolves an exact inbox item id or a unique suffix/substring match.
+/// When `include_done` is true, searches both `inbox/` and `inbox/done/`.
+pub fn resolve_id(project: &Project, query: &str, include_done: bool) -> Result<(String, ItemStatus)> {
+    match resolve_id_match(project, query, include_done)? {
+        IdMatch::Exact(id, status) | IdMatch::Unique(id, status) => Ok((id, status)),
+        IdMatch::Ambiguous(candidates) => Err(format_ambiguous_error(project, query, &candidates, include_done)),
+        IdMatch::None => bail!("no inbox item `{query}` in `{}`", project.slug),
+    }
+}
+
 /// Moves items to `inbox/done/`. Returns how many moved.
 ///
 /// When `all` is true:
 /// - `lane = Some(id)` archives only that lane's unhandled items (via [`unhandled_in`]).
 /// - `lane = None` archives every unhandled item across all lanes.
 pub fn done_in(project: &Project, ids: &[String], all: bool, lane: Option<&str>) -> Result<usize> {
-    let ids: Vec<String> = if all {
+    let queries: Vec<String> = if all {
         match lane {
             Some(lane) => unhandled_in(project, lane),
             None => unhandled(project),
@@ -426,13 +569,33 @@ pub fn done_in(project: &Project, ids: &[String], all: bool, lane: Option<&str>)
     } else {
         ids.to_vec()
     };
-    for id in &ids {
+    for id in &queries {
         validate_id(id)?;
     }
     let _lock = project.lock()?;
     let dir = inbox_dir(project);
+    let mut resolved = Vec::with_capacity(queries.len());
+    for query in &queries {
+        if all {
+            resolved.push(query.clone());
+            continue;
+        }
+        match resolve_id_match(project, query, false)? {
+            IdMatch::Exact(id, _) | IdMatch::Unique(id, _) => {
+                if !resolved.contains(&id) {
+                    resolved.push(id);
+                }
+            }
+            IdMatch::Ambiguous(candidates) => {
+                return Err(format_ambiguous_error(project, query, &candidates, false));
+            }
+            IdMatch::None => {
+                eprintln!("no unhandled item `{query}`");
+            }
+        }
+    }
     let mut moved = 0;
-    for id in &ids {
+    for id in &resolved {
         let from = dir.join(format!("{id}.md"));
         if !from.is_file() {
             eprintln!("no unhandled item `{id}`");
@@ -472,23 +635,18 @@ pub fn done_seen(project: &Project, lane: Option<&str>) -> Result<usize> {
     done_in(project, &ids, false, None)
 }
 
-/// Loads one inbox item by id from `inbox/<id>.md` (unhandled) or
-/// `inbox/done/<id>.md` (done). Read-only: never modifies seen state.
+/// Loads one inbox item by exact id or unique suffix/substring from `inbox/<id>.md`
+/// (unhandled) or `inbox/done/<id>.md` (done). Read-only: never modifies seen state.
 pub fn load_item(project: &Project, id: &str) -> Result<(Item, ItemStatus)> {
-    validate_id(id)?;
+    let (resolved, status) = resolve_id(project, id, true)?;
     let dir = inbox_dir(project);
-    let file = format!("{id}.md");
-    for (path, status) in [
-        (dir.join(&file), ItemStatus::Unhandled),
-        (dir.join("done").join(&file), ItemStatus::Done),
-    ] {
-        if path.is_file() {
-            let text = std::fs::read_to_string(&path)?;
-            let item = parse(&text).ok_or_else(|| anyhow::anyhow!("inbox item `{id}` could not be parsed"))?;
-            return Ok((item, status));
-        }
-    }
-    bail!("no inbox item `{id}` in `{}`", project.slug)
+    let path = match status {
+        ItemStatus::Unhandled => dir.join(format!("{resolved}.md")),
+        ItemStatus::Done => dir.join("done").join(format!("{resolved}.md")),
+    };
+    let text = std::fs::read_to_string(&path)?;
+    let item = parse(&text).ok_or_else(|| anyhow::anyhow!("inbox item `{resolved}` could not be parsed"))?;
+    Ok((item, status))
 }
 
 /// Formats an inbox item for `hp inbox show` (plain text).
@@ -797,5 +955,59 @@ mod tests {
         assert_eq!(left_c1, vec![c1_new]);
         let left_c2: Vec<String> = unhandled_in(&project, "c-2").into_iter().map(|i| i.id).collect();
         assert_eq!(left_c2, vec![c2_seen]);
+    }
+
+    #[test]
+    fn list_items_filters_by_lane_and_done_status() {
+        let (_root, project) = two_lane_project();
+        let c1_a = write_in(&project, "c-1", "thread-state", "t-0001", "idle", "c1 a", "").unwrap();
+        let c2_a = write_in(&project, "c-2", "thread-state", "t-0002", "idle", "c2 a", "").unwrap();
+
+        let all = list_items(&project, None, false, false).unwrap();
+        assert_eq!(all.len(), 2);
+        let only_c2 = list_items(&project, Some("books"), false, false).unwrap();
+        assert_eq!(only_c2.len(), 1);
+        assert_eq!(only_c2[0].0.id, c2_a);
+        assert_eq!(only_c2[0].1, ItemStatus::Unhandled);
+
+        // Archive c1_a and check `--done` listing.
+        assert_eq!(done_in(&project, std::slice::from_ref(&c1_a), false, None).unwrap(), 1);
+        let archived = list_items(&project, None, true, true).unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].0.id, c1_a);
+        assert_eq!(archived[0].1, ItemStatus::Done);
+        // `list_items` is read-only and never touches seen state.
+        assert!(seen_in(&project, "c-1").is_empty());
+        assert!(seen_in(&project, "c-2").is_empty());
+    }
+
+    #[test]
+    fn resolve_id_supports_unique_suffix_and_substring_and_rejects_ambiguous() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        write_item(&project, "20261203T000001Z-handoff-alpha-1", "alpha");
+        write_item(&project, "20261203T000002Z-handoff-beta-2", "beta");
+
+        // Unique suffix
+        let (id, status) = resolve_id(&project, "alpha-1", true).unwrap();
+        assert_eq!(id, "20261203T000001Z-handoff-alpha-1");
+        assert_eq!(status, ItemStatus::Unhandled);
+
+        // Unique substring
+        let (item, _) = load_item(&project, "beta").unwrap();
+        assert_eq!(item.id, "20261203T000002Z-handoff-beta-2");
+
+        // Ambiguous substring errors and lists candidates
+        let err = resolve_id(&project, "handoff", true).unwrap_err().to_string();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(err.contains("20261203T000001Z-handoff-alpha-1"), "{err}");
+        assert!(err.contains("20261203T000002Z-handoff-beta-2"), "{err}");
+
+        // done_in rejects ambiguous and archives unique suffix
+        assert!(done_in(&project, &["handoff".into()], false, None).is_err());
+        assert_eq!(done_in(&project, &["alpha-1".into()], false, None).unwrap(), 1);
+        let (done_id, done_status) = resolve_id(&project, "alpha-1", true).unwrap();
+        assert_eq!(done_id, "20261203T000001Z-handoff-alpha-1");
+        assert_eq!(done_status, ItemStatus::Done);
     }
 }

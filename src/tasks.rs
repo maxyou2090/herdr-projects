@@ -548,7 +548,7 @@ pub fn add(project: &Project, list: &str, title: &str, options: &AddOptions<'_>)
                 found.display_list(registry.as_ref())
             );
         }
-        let block = task_block(&title, owner.as_ref(), options.notes, &document.newline());
+        let block = task_block(&title, owner.as_ref(), options.notes, &document.newline())?;
         if let Some(section) = document
             .sections(registry.as_ref())
             .into_iter()
@@ -740,8 +740,45 @@ pub fn delete(project: &Project, title: &str, lane: Option<&str>) -> Result<Stri
 /// What `hp task notes` should do to a task's indented note block.
 pub enum NotesChange<'a> {
     Set(&'a str),
+    /// Replace notes verbatim (from `--text-file`), without expanding literal `\n`.
+    SetVerbatim(&'a str),
     Append(&'a str),
     Clear,
+}
+
+/// Normalizes and validates indented note lines for `TASKS.md`:
+/// - expands literal `\n` when `expand_escapes` is true (inline CLI args),
+/// - trims leading and trailing blank lines so stray blank lines cannot escape
+///   the task's indented body,
+/// - rejects `- [ ]` / `- [x]` checkbox lines that would inject a new task.
+fn normalize_note_lines(raw: &str, expand_escapes: bool, note_indent: &str, newline: &str) -> Result<Vec<RawLine>> {
+    let text = if expand_escapes {
+        raw.replace("\\n", "\n")
+    } else {
+        raw.to_string()
+    };
+    let mut raw_lines: Vec<&str> = text.lines().collect();
+    while raw_lines.first().is_some_and(|l| l.trim().is_empty()) {
+        raw_lines.remove(0);
+    }
+    while raw_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        raw_lines.pop();
+    }
+    let mut out = Vec::with_capacity(raw_lines.len());
+    for line in raw_lines {
+        if is_task_line(line) {
+            bail!("note lines may not contain `- [ ]` / `- [x]` checkboxes (that would start a separate task)");
+        }
+        out.push(RawLine {
+            text: if line.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{note_indent}{line}")
+            },
+            ending: newline.to_string(),
+        });
+    }
+    Ok(out)
 }
 
 /// `hp task notes`: set, append to, or clear the indented notes under a
@@ -757,25 +794,6 @@ pub fn notes(project: &Project, title: &str, change: NotesChange<'_>, lane: Opti
         let newline = document.newline();
         let note_indent = " ".repeat(indent(&document.lines[task.start].text) + 2);
 
-        let build_lines = |raw: &str| -> Result<Vec<RawLine>> {
-            let expanded = raw.replace("\\n", "\n");
-            let mut out = Vec::new();
-            for line in expanded.lines() {
-                if is_task_line(line) {
-                    bail!("note lines may not contain `- [ ]` / `- [x]` checkboxes (that would start a separate task)");
-                }
-                out.push(RawLine {
-                    text: if line.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{note_indent}{line}")
-                    },
-                    ending: newline.clone(),
-                });
-            }
-            Ok(out)
-        };
-
         match change {
             NotesChange::Clear => {
                 if task.start + 1 == task.end {
@@ -785,10 +803,21 @@ pub fn notes(project: &Project, title: &str, change: NotesChange<'_>, lane: Opti
                 Ok(format!("cleared notes on \"{}\" in \"{display}\"", task.title))
             }
             NotesChange::Set(text) => {
-                if text.trim().is_empty() {
+                let new_lines = normalize_note_lines(text, true, &note_indent, &newline)?;
+                if new_lines.is_empty() {
                     bail!("--set text is empty; pass --clear to remove notes");
                 }
-                let new_lines = build_lines(text)?;
+                if document.lines[task.start].ending.is_empty() {
+                    document.lines[task.start].ending = newline;
+                }
+                document.lines.splice(task.start + 1..task.end, new_lines);
+                Ok(format!("updated notes on \"{}\" in \"{display}\"", task.title))
+            }
+            NotesChange::SetVerbatim(text) => {
+                let new_lines = normalize_note_lines(text, false, &note_indent, &newline)?;
+                if new_lines.is_empty() {
+                    bail!("--text-file text is empty; pass --clear to remove notes");
+                }
                 if document.lines[task.start].ending.is_empty() {
                     document.lines[task.start].ending = newline;
                 }
@@ -796,10 +825,10 @@ pub fn notes(project: &Project, title: &str, change: NotesChange<'_>, lane: Opti
                 Ok(format!("updated notes on \"{}\" in \"{display}\"", task.title))
             }
             NotesChange::Append(text) => {
-                if text.trim().is_empty() {
+                let new_lines = normalize_note_lines(text, true, &note_indent, &newline)?;
+                if new_lines.is_empty() {
                     bail!("--append text is empty");
                 }
-                let new_lines = build_lines(text)?;
                 if document.lines[task.end - 1].ending.is_empty() {
                     document.lines[task.end - 1].ending = newline;
                 }
@@ -1520,7 +1549,7 @@ fn task_block(
     owner: Option<&Owner>,
     notes: Option<&str>,
     newline: &str,
-) -> Vec<RawLine> {
+) -> Result<Vec<RawLine>> {
     let mut line = format!("- [ ] {title}");
     if let Some(owner) = owner {
         line.push_str(&format!(" ({owner})"));
@@ -1530,18 +1559,9 @@ fn task_block(
         ending: newline.to_string(),
     }];
     if let Some(notes) = notes {
-        for note in notes.lines() {
-            lines.push(RawLine {
-                text: if note.is_empty() {
-                    String::new()
-                } else {
-                    format!("  {note}")
-                },
-                ending: newline.to_string(),
-            });
-        }
+        lines.extend(normalize_note_lines(notes, true, "  ", newline)?);
     }
-    lines
+    Ok(lines)
 }
 
 /// TASKS.md as its bytes are; a missing file is an empty one.
@@ -2790,5 +2810,31 @@ mod tests {
 
         // Checkbox inside notes is refused.
         assert!(notes(&project, "Shared task", NotesChange::Set("- [ ] nested"), Some("c-1")).is_err());
+
+        // Escaped blank-only `--set` is rejected; trailing blank lines are stripped.
+        assert!(notes(&project, "Shared task", NotesChange::Set("\\n\\n"), Some("c-1")).is_err());
+        notes(&project, "Shared task", NotesChange::Set("\\nkept\\n\\n"), Some("c-1")).unwrap();
+        assert!(read_tasks(&project).contains("- [ ] Shared task\n  kept\n\n## 收藏/Backlog"), "{}", read_tasks(&project));
+
+        // Verbatim notes preserve literal `\n` and strip trailing blank lines.
+        notes(&project, "Shared task", NotesChange::SetVerbatim("literal \\n stays\nsecond line\n\n"), Some("c-1")).unwrap();
+        assert!(
+            read_tasks(&project).contains("- [ ] Shared task\n  literal \\n stays\n  second line\n\n## 收藏/Backlog"),
+            "{}",
+            read_tasks(&project)
+        );
+    }
+
+    #[test]
+    fn task_add_notes_expands_newlines_strips_trailing_blanks_and_rejects_checkboxes() {
+        let (_home, project) = temp_project("demo");
+        write_tasks(&project, "# Tasks\n\n## Backlog\n");
+
+        // Checkbox injection via `task add --notes` is rejected.
+        assert!(add(&project, "Backlog", "Bad task", &AddOptions { owner: None, lane: None, notes: Some("ok\\n- [ ] injected") }).is_err());
+
+        // Literal `\n` expands and trailing blank lines are stripped.
+        add(&project, "Backlog", "Good task", &AddOptions { owner: None, lane: None, notes: Some("line 1\\nline 2\\n\\n") }).unwrap();
+        assert_eq!(read_tasks(&project), "# Tasks\n\n## Backlog\n- [ ] Good task\n  line 1\n  line 2\n");
     }
 }

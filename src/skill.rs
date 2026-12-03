@@ -88,12 +88,14 @@ fn walk_command(cmd: &Command, path: &str, skill_text: &str, missing: &mut Vec<S
         return;
     }
 
-    // Leaf command: check that its command path appears in the skill text.
-    if !command_mentioned(path, skill_text) {
+    // Leaf command: collect the text windows in `skill_text` that mention this
+    // command, then check its notable long flags within those windows only.
+    let windows = command_windows(path, skill_text);
+    if windows.is_empty() {
         missing.push(format!("subcommand `hp {path}`"));
     }
 
-    // Check notable long flags on this leaf command.
+    // Check notable long flags on this leaf command within its own windows.
     for arg in cmd.get_arguments() {
         let Some(long) = arg.get_long() else {
             continue;
@@ -105,31 +107,119 @@ fn walk_command(cmd: &Command, path: &str, skill_text: &str, missing: &mut Vec<S
         if IGNORED_COMMAND_FLAGS.contains(&(path, flag.as_str())) {
             continue;
         }
-        if !skill_text.contains(&flag) {
+        if !windows.iter().any(|w| contains_token(w, &flag)) {
             missing.push(format!("flag `{flag}` on `hp {path}`"));
         }
     }
 }
 
-/// Returns true if `path` (e.g. `"inbox show"` or `"context"`) is referenced in
-/// `skill_text`, accepting either the exact path or `hp <path>`.
-fn command_mentioned(path: &str, skill_text: &str) -> bool {
-    if skill_text.contains(path) {
-        return true;
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// Returns true if `needle` appears in `haystack` with non-identifier
+/// boundaries on both sides (so `--all` does not match `--all-lanes`,
+/// `--text` does not match `--text-file`, and `set` does not match `settings`).
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
     }
-    // Also allow forms like `hp task` followed by the subcommand name in a list,
-    // e.g. `hp task` — `add`, `move`, ..., `notes`, or `lane close`/`open`.
-    if let Some((parent, child)) = path.split_once(' ') {
-        let slash = format!("lane {child}");
-        if parent == "lane" && skill_text.contains(&slash) {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !is_ident_char(bytes[abs - 1]);
+        let after_pos = abs + nlen;
+        let after_ok = after_pos == bytes.len() || !is_ident_char(bytes[after_pos]);
+        if before_ok && after_ok {
             return true;
         }
-        let backtick_child = format!("`{child}`");
-        if skill_text.contains(&format!("hp {parent}")) && skill_text.contains(&backtick_child) {
+        start = abs + 1;
+    }
+    false
+}
+
+/// Returns true if a single line references command `path`.
+/// - Single-word top-level commands require `hp <name>` (with word boundaries)
+///   so ordinary English words like "set", "open", or "delete" do not match.
+/// - Two-word subcommands (`<parent> <child>`) match `hp <parent> <child>`,
+///   bare `<parent> <child>`, or `hp <parent>` paired with `` `<child>` `` on
+///   the same line (e.g. `` `hp task` — `add`, `move`, ... ``).
+fn line_mentions_command(path: &str, line: &str) -> bool {
+    if contains_token(line, &format!("hp {path}")) {
+        return true;
+    }
+    if let Some((parent, child)) = path.split_once(' ') {
+        if contains_token(line, path) {
+            return true;
+        }
+        if (contains_token(line, &format!("hp {parent}")) || contains_token(line, &format!("`{parent}")))
+            && line.contains(&format!("`{child}`"))
+        {
             return true;
         }
     }
     false
+}
+
+/// Collects the command-scoped text windows in `skill_text` that describe `path`.
+/// Each matching line forms a window with any immediately following indented
+/// continuation lines; when the match is inside a fenced code block, the window
+/// also includes the rest of the code block and any bullet list immediately
+/// following it.
+fn command_windows(path: &str, skill_text: &str) -> Vec<String> {
+    let lines: Vec<&str> = skill_text.lines().collect();
+    let mut in_fence = vec![false; lines.len()];
+    let mut fenced = false;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            in_fence[i] = true;
+        } else {
+            in_fence[i] = fenced;
+        }
+    }
+
+    let mut windows = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if !line_mentions_command(path, line) {
+            continue;
+        }
+        let mut buf = String::from(*line);
+        if in_fence[i] {
+            let mut j = i + 1;
+            while j < lines.len() && in_fence[j] {
+                buf.push('\n');
+                buf.push_str(lines[j]);
+                j += 1;
+            }
+            if j < lines.len() && lines[j].trim().is_empty() {
+                j += 1;
+            }
+            while j < lines.len() && (lines[j].starts_with("- ") || lines[j].starts_with("  ")) {
+                buf.push('\n');
+                buf.push_str(lines[j]);
+                j += 1;
+            }
+        } else {
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].starts_with("  ") {
+                buf.push('\n');
+                buf.push_str(lines[j]);
+                j += 1;
+            }
+        }
+        windows.push(buf);
+    }
+    windows
+}
+
+/// Returns true if `path` (e.g. `"inbox show"` or `"context"`) is referenced in
+/// `skill_text`.
+#[cfg(test)]
+fn command_mentioned(path: &str, skill_text: &str) -> bool {
+    !command_windows(path, skill_text).is_empty()
 }
 
 /// Checks the live CLI definition against the embedded `skill/COORDINATOR.md`.
@@ -164,6 +254,26 @@ mod tests {
         assert!(missing.iter().any(|m| m.contains("hp lane send")), "{missing:?}");
         assert!(missing.iter().any(|m| m.contains("--after")), "{missing:?}");
         assert!(missing.iter().any(|m| m.contains("--section")), "{missing:?}");
+    }
+
+    #[test]
+    fn check_against_enforces_command_windows_and_word_boundaries() {
+        let cmd = crate::cli::command();
+        // `--clear` appears only on `hp task notes`, not `hp task thread`.
+        // `--all-lanes` appears on `hp inbox done`, not `--all`.
+        // Plain English "settings" must not satisfy `hp set`.
+        let doc = "\
+Use `hp task notes <slug> <title> --set <t> --append <t> --text-file <f> --clear --lane <l>`.
+Use `hp task thread <slug> <title> <id> --owner <o> --lane <l>`.
+Use `hp inbox done <slug> --all-lanes --seen --lane <l> --force`.
+Check your settings first.
+";
+        let missing = check_against(&cmd, doc);
+        assert!(missing.iter().any(|m| m == "flag `--clear` on `hp task thread`"), "{missing:?}");
+        assert!(missing.iter().any(|m| m == "flag `--all` on `hp inbox done`"), "{missing:?}");
+        assert!(missing.iter().any(|m| m == "subcommand `hp set`"), "{missing:?}");
+        assert!(!command_mentioned("set", "Check your settings first."));
+        assert!(command_mentioned("set", "Run `hp set demo base main`."));
     }
 
     #[test]
