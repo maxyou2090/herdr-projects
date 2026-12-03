@@ -56,11 +56,10 @@ pub fn empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mut Thre
     let (Ok(workspaces), Ok(panes), Ok(agents)) = (herdr.workspace_list(), herdr.pane_list(), herdr.agent_list()) else {
         return Vec::new();
     };
-    // The records are read **after** the three listings, so a placement that
-    // finished while they ran is seen rather than missed. The lock is what makes
-    // the whole step one snapshot; this ordering keeps a caller that has none
-    // (`hp sweep`, which only lists) from judging with records older than its
-    // panes.
+    // Always re-read thread records from disk **after** the three listings
+    // (using a fresh `ThreadCache`), so a placement that finished while they
+    // ran — or since an earlier tick stage — is seen rather than missed.
+    let mut fresh = ThreadCache::new();
     let mut in_use = Vec::new();
     // The panes of open threads, across every project: the project's thread
     // Space is shared by all of them, so a Space is "in use" when one of **their
@@ -73,7 +72,7 @@ pub fn empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mut Thre
         let Ok(other) = Project::load(&ctx.root, &slug) else {
             continue;
         };
-        for t in threads.get(&other).iter().filter(|t| t.status != Status::Resolved) {
+        for t in fresh.get(&other).iter().filter(|t| t.status != Status::Resolved) {
             if !t.workspace_id.is_empty() {
                 in_use.push(t.workspace_id.clone());
             }
@@ -211,7 +210,11 @@ pub fn close_empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mu
                 return CloseOutcome { closed: 0, errors };
             }
         };
-        for space in empty_with(ctx, project, herdr, threads) {
+        // Use a fresh `ThreadCache` under `project.lock()` rather than reusing
+        // a potentially stale cache from `tick_cheap`, so a `thread start` that
+        // landed before we acquired the lock is never missed.
+        let mut fresh = ThreadCache::new();
+        for space in empty_with(ctx, project, herdr, &mut fresh) {
             match close(herdr, &space) {
                 Ok(()) => {
                     forget(project, &space.id);
@@ -467,5 +470,63 @@ mod tests {
         assert_eq!(spaces.iter().find(|(id, _)| id == &sp1).map(|(_, n)| n.as_str()), Some("REXA"));
         assert_eq!(spaces.iter().find(|(id, _)| id == &sp2).map(|(_, n)| n.as_str()), Some("REXA"));
         assert_eq!(spaces.iter().find(|(id, _)| id == &sp3).map(|(_, n)| n.as_str()), Some("closed-3"), "closed lane Space is untouched");
+    }
+
+    #[test]
+    fn close_empty_with_ignores_stale_thread_cache_and_keeps_new_thread_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let project = project::create(&root, "rexa", vec![]).unwrap();
+        let home_dir = project.canonical_dir().to_string_lossy().into_owned();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        let home_space = app.shown_space("REXA");
+        let thread_space = app.shown_space("REXA Threads");
+        core.terminal("t-new", &home_dir, &[("hp_ws", thread_space.as_str()), (L_WS_LABEL, "REXA Threads")]);
+
+        project
+            .update_coordinator(|c| {
+                c.socket = "fake-session".into();
+                c.workspace_id = home_space.clone();
+                c.cwd = home_dir.clone();
+            })
+            .unwrap();
+
+        // Populate `stale_cache` with a resolved thread pointing at `thread_space`
+        // BEFORE a new open thread is written to disk.
+        thread::allocate(&project, |t| {
+            t.title = "Old resolved".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Resolved;
+            t.workspace_id = thread_space.clone();
+        })
+        .unwrap();
+
+        let mut stale_cache = ThreadCache::new();
+        let _ = stale_cache.get(&project);
+
+        // Now a new open thread lands in `thread_space` on disk (not in `stale_cache`).
+        thread::allocate(&project, |t| {
+            t.title = "Just started".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Open;
+            t.workspace_id = thread_space.clone();
+            t.pane_id = "t-new".into();
+        })
+        .unwrap();
+
+        let env = crate::paths::Env::for_test(dir.path(), &[]);
+        let ctx = Ctx {
+            env: &env,
+            root,
+            config_dir: dir.path().join("cfg"),
+            runner: &app,
+            detached_ticker: false,
+        };
+        let herdr = Core::new("hc", "", &app);
+        let outcome = close_empty_with(&ctx, &project, &herdr, &mut stale_cache);
+        assert_eq!(outcome.closed, 0, "must not close Space used by newly started thread on disk");
+        assert!(app.spaces.borrow().iter().any(|(id, _)| id == &thread_space));
     }
 }

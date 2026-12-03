@@ -115,9 +115,15 @@ pub fn find_with_cache<'a>(ctx: &'a Ctx, project: &Project, sessions: &mut threa
                 continue;
             }
             let merged = threads.iter().any(|t| {
+                let head_oid = if !t.pr_head_oid.is_empty() {
+                    t.pr_head_oid.as_str()
+                } else {
+                    state.prs.get(&t.id).map(|s| s.head_oid.as_str()).unwrap_or("")
+                };
                 t.branch == branch && t.status == Status::Resolved && t.pr_state.eq_ignore_ascii_case("merged")
                     // Only when the local tip is what was merged.
-                    && state.prs.get(&t.id).is_some_and(|s| !s.head_oid.is_empty() && git(ctx, repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_some_and(|tip| tip.trim() == s.head_oid))
+                    && !head_oid.is_empty()
+                    && git(ctx, repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_some_and(|tip| tip.trim() == head_oid)
             });
             if merged {
                 orphans.push(Orphan::Branch { repo: repo.clone(), branch: branch.to_string() });
@@ -271,6 +277,55 @@ pub fn run(ctx: &Ctx, slug: &str, dry_run: bool, yes: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merged_branch_still_found_after_state_prs_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let project = crate::project::create(&root, "demo", vec![crate::project::Repo { path: repo_str.clone(), base: String::new() }]).unwrap();
+        thread::allocate(&project, |t| {
+            t.title = "Merged work".into();
+            t.kind = thread::Kind::Worktree;
+            t.repo = repo_str.clone();
+            t.branch = "hp/demo/t-0001-merged".into();
+            t.status = Status::Resolved;
+            t.pr_state = "MERGED".into();
+            t.pr_head_oid = "deadbeef1234567890".into();
+        })
+        .unwrap();
+
+        // Simulate `State::prune_closed_threads`: state.prs has NO entry for t-0001.
+        let mut state = crate::steps::State::default();
+        state.prune_closed_threads(&std::collections::BTreeSet::new());
+        crate::steps::save_state(&project, &state).unwrap();
+
+        let runner = crate::runner::fake::FakeRunner::new();
+        runner.on("worktree list --porcelain", crate::runner::fake::ok(""));
+        runner.on("for-each-ref", crate::runner::fake::ok("hp/demo/t-0001-merged\n"));
+        runner.on("rev-parse --verify --quiet refs/heads/hp/demo/t-0001-merged", crate::runner::fake::ok("deadbeef1234567890\n"));
+        runner.on("hc ", crate::runner::fake::fail(1, "no herdr"));
+
+        let env = crate::paths::Env::for_test(dir.path(), &[]);
+        let ctx = Ctx {
+            env: &env,
+            root,
+            config_dir: dir.path().join("cfg"),
+            runner: &runner,
+            detached_ticker: false,
+        };
+        let mut sessions = threads::SessionCache::new();
+        let orphans = find_with_cache(&ctx, &project, &mut sessions);
+        assert!(
+            orphans.contains(&Orphan::Branch {
+                repo: repo_str,
+                branch: "hp/demo/t-0001-merged".into(),
+            }),
+            "expected merged-PR branch orphan after state.prs prune: {orphans:?}"
+        );
+    }
 
     #[test]
     fn porcelain_worktrees_are_parsed() {

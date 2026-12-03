@@ -142,6 +142,11 @@ pub struct Thread {
     pub pr: String,
     pub pr_state: String,
     pub pr_review: String,
+    /// Head commit OID of the tracked pull request when last observed (persisted
+    /// on the thread record so `sweep` still recognizes merged-PR orphan branches
+    /// after `State::prune_closed_threads` drops `state.prs` for resolved threads).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pr_head_oid: String,
     pub resolved_reason: String,
     /// Set by `clean` when the thread was resolved but its agent was still
     /// listed after the cleanup: the record keeps the fact, so a resolve that
@@ -853,7 +858,7 @@ fn trim_memory_index_line(line: &str, max_bytes: usize) -> String {
     format!("{cut}{ellipsis}")
 }
 
-fn trim_memory_index(index: &str, memory_md_path: &str) -> String {
+pub(crate) fn trim_memory_index(index: &str, memory_md_path: &str) -> String {
     let trimmed = index.trim();
     if trimmed.is_empty() {
         return String::new();

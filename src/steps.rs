@@ -597,10 +597,13 @@ pub fn interrupt_long_turns(project: &Project, state: &mut State, settings: &Set
         let Some(secs) = turn_clock(state, &pane.pane_id, now).and_then(|clock| clock.working_secs) else {
             continue;
         };
-        // Do not read the screen every 15s for ordinary short turns: only start
-        // watching once the turn approaches `limit` within `REPEAT_WINDOW_SECS`,
-        // which still captures the full repeat window before `limit` is reached.
-        if secs < limit.saturating_sub(REPEAT_WINDOW_SECS) {
+        // Do not read the screen every 15s for ordinary short turns when the
+        // configured limit exceeds the watch window: start watching once the
+        // turn approaches `limit` within `max(SCREEN_STUCK_SECS, REPEAT_WINDOW_SECS)`
+        // so both the 10-minute stuck-screen guarantee and the repeat window
+        // are fully observed by the time `limit` is reached.
+        let watch_lead = SCREEN_STUCK_SECS.max(REPEAT_WINDOW_SECS);
+        if secs < limit.saturating_sub(watch_lead) {
             continue;
         }
         // Read before the limit is applied: "unchanged for ten minutes" only
@@ -2196,10 +2199,13 @@ pub fn pull_requests_with(
                 if old.as_ref() == Some(&summary) {
                     continue;
                 }
-                let (pr_state, pr_review) = (summary.state.clone(), summary.review_decision.clone());
+                let (pr_state, pr_review, pr_head_oid) = (summary.state.clone(), summary.review_decision.clone(), summary.head_oid.clone());
                 match thread::update(project, &t.id, |t| {
                     t.pr_state = pr_state;
                     t.pr_review = pr_review;
+                    if !pr_head_oid.is_empty() {
+                        t.pr_head_oid = pr_head_oid;
+                    }
                 }) {
                     Ok(updated) => thread_cache.put_thread(&project.slug, updated),
                     Err(error) => errors.push(error),
@@ -2318,7 +2324,13 @@ pub fn resolve_merged_with(
         if !merged_thread_may_resolve(&t, &seen, now) || other_pr_open(ctx, project, &t, memory.as_deref_mut(), now) {
             continue;
         }
-        let head = state.prs.get(&t.id).map(|s| s.head_oid.clone()).unwrap_or_default();
+        let head = state
+            .prs
+            .get(&t.id)
+            .map(|s| s.head_oid.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&t.pr_head_oid)
+            .to_string();
         match resolve_after_copy(ctx, project, &t, "merged", head) {
             Ok(resolved) => {
                 thread_cache.put_thread(&project.slug, resolved);
@@ -2361,20 +2373,24 @@ fn other_pr_open(ctx: &Ctx, project: &Project, t: &Thread, mut memory: Option<&m
     for (repo, named) in pr::report_refs(&report, &t.origin, &t.pr) {
         let key = (host.clone(), repo.clone());
         let open = if let Some(mem) = memory.as_deref_mut() {
-            let cached = mem
+            // Positive cache hit (a named follow-up PR is already known open):
+            // return immediately without calling `gh pr list` every 15s.
+            // Negative (empty/disjoint) cache hits are bypassed before allowing
+            // auto-resolve so a newly opened follow-up PR is never missed.
+            let cached_open = mem
                 .open_own_prs
                 .get(&key)
                 .filter(|(fetched_at, _)| now.as_second() - fetched_at.as_second() < PR_INTERVAL_SECS)
-                .map(|(_, numbers)| numbers.clone());
-            match cached {
-                Some(numbers) => Ok(numbers),
-                None => match pr::open_own_numbers(ctx.runner, &repo, &host) {
-                    Ok(numbers) => {
-                        mem.open_own_prs.insert(key, (now, numbers.clone()));
-                        Ok(numbers)
-                    }
-                    Err(error) => Err(error),
-                },
+                .is_some_and(|(_, numbers)| !numbers.is_disjoint(&named));
+            if cached_open {
+                return true;
+            }
+            match pr::open_own_numbers(ctx.runner, &repo, &host) {
+                Ok(numbers) => {
+                    mem.open_own_prs.insert(key, (now, numbers.clone()));
+                    Ok(numbers)
+                }
+                Err(error) => Err(error),
             }
         } else {
             pr::open_own_numbers(ctx.runner, &repo, &host)
@@ -4652,7 +4668,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupt_long_turns_skips_screen_reads_before_repeat_window_lead() {
+    fn interrupt_long_turns_skips_screen_reads_before_watch_lead_and_stops_stuck_at_10m() {
         let root = tempfile::tempdir().unwrap();
         let project = project::create(root.path(), "rexa", vec![]).unwrap();
         let pane = "hp-rexa-coordinator";
@@ -4662,18 +4678,30 @@ mod tests {
         core.set_turn(pane, 7);
         core.set_screen(pane, "$ cargo build\n");
         let hc = crate::core::Core::new("hc", "", &core);
-        let panes = [live_coordinator(pane, "working", 7, "2026-11-21T07:00:00Z")];
-        let mut state = turn_started_at(pane, "2026-11-21T07:00:00Z");
+        let panes = [live_coordinator(pane, "working", 7, "2026-11-21T06:58:00Z")];
 
-        // 3 minutes into a 10-minute limit (< 7m): no screen read yet.
-        let stops = interrupt_long_turns(&project, &mut state, &Settings::default(), &hc, &panes, at("2026-11-21T07:03:00Z"));
+        // With a 20-minute limit, watching starts at limit - SCREEN_STUCK_SECS (10m).
+        let long_limit = Settings {
+            coordinator_turn_limit: crate::project::TurnLimit::parse("20m").unwrap(),
+            ..Settings::default()
+        };
+        let mut state = turn_started_at(pane, "2026-11-21T07:00:00Z");
+        let stops = interrupt_long_turns(&project, &mut state, &long_limit, &hc, &panes, at("2026-11-21T07:05:00Z"));
         assert!(stops.stopped.is_empty());
         assert!(!core.calls.borrow().iter().any(|c| c.contains(" read ")), "too early to read screen: {:?}", core.calls.borrow());
 
-        // 7 minutes in (== limit - REPEAT_WINDOW_SECS): screen watching starts.
-        let stops = interrupt_long_turns(&project, &mut state, &Settings::default(), &hc, &panes, at("2026-11-21T07:07:00Z"));
+        let stops = interrupt_long_turns(&project, &mut state, &long_limit, &hc, &panes, at("2026-11-21T07:10:00Z"));
         assert!(stops.stopped.is_empty());
         assert_eq!(core.calls.borrow().iter().filter(|c| c.contains(" read ")).count(), 1);
+
+        // With the default 10-minute limit, a screen stuck from the start of the
+        // turn (07:00) is stopped right at 07:10 (10m), not delayed to ~17m.
+        let mut state_default = turn_started_at(pane, "2026-11-21T07:00:00Z");
+        let stops = interrupt_long_turns(&project, &mut state_default, &Settings::default(), &hc, &panes, at("2026-11-21T07:00:15Z"));
+        assert!(stops.stopped.is_empty());
+        let stops = interrupt_long_turns(&project, &mut state_default, &Settings::default(), &hc, &panes, at("2026-11-21T07:10:15Z"));
+        assert_eq!(stops.stopped.len(), 1, "stuck screen should stop at 10m limit");
+        assert!(matches!(stops.stopped[0].cause, Cause::Stuck { unchanged_secs } if unchanged_secs >= SCREEN_STUCK_SECS));
     }
 
     #[test]
@@ -4729,6 +4757,35 @@ mod tests {
 
         // After PR_INTERVAL_SECS (300s): refreshes via `gh pr list`.
         assert!(other_pr_open(&ctx, &project, &t, Some(&mut memory), at("2026-11-23T10:05:00Z")));
+        assert_eq!(runner.count("gh pr list"), 2);
+    }
+
+    #[test]
+    fn other_pr_open_bypasses_negative_cache_before_auto_resolve() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let env = crate::paths::Env::for_test(root.path(), &[]);
+        let runner = FakeRunner::new();
+        runner.on("gh pr list", ok("[]"));
+        let ctx = Ctx { env: &env, root: root.path().to_path_buf(), config_dir: root.path().join("cfg"), runner: &runner, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+
+        let t = Thread {
+            id: "t-0001".into(),
+            origin: "https://github.com/o/r.git".into(),
+            pr: "https://github.com/o/r/pull/10".into(),
+            ..Thread::default()
+        };
+        std::fs::create_dir_all(project.dir().join("threads")).unwrap();
+        std::fs::write(thread::home_report_path(&project, "t-0001"), "PR: https://github.com/o/r/pull/10\nFollow-up: https://github.com/o/r/pull/42\n").unwrap();
+
+        let t0 = at("2026-11-23T10:00:00Z");
+        assert!(!other_pr_open(&ctx, &project, &t, Some(&mut memory), t0));
+        assert_eq!(runner.count("gh pr list"), 1);
+
+        // Even 15s later, a negative (empty) cache entry is bypassed before
+        // returning `false` so a newly opened follow-up PR is never missed.
+        assert!(!other_pr_open(&ctx, &project, &t, Some(&mut memory), at("2026-11-23T10:00:15Z")));
         assert_eq!(runner.count("gh pr list"), 2);
     }
 

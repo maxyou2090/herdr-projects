@@ -735,12 +735,11 @@ do.
 | `hp lane rename <lane> <label> [--name <name>] [--project <slug>]` | Change the display label, and optionally the CLI handle. The `id` never changes, so thread and inbox ownership never move. | 改显示名（可选改命令里的 handle）。`id` 不变，所以线程与 inbox 的归属不变。 |
 | `hp lane close <lane> [--project <slug>]` | Retire a lane: refused while any of its threads is `open`/`starting`; otherwise `status = closed`. A closed lane gets no `context` section, its threads leave `hp overview` and it gets no nudge, and its record and id stay. The coordinator process is left alone (§6.4). | 收起来：该 lane 还有 open/starting 线程就拒绝并列出；全部 resolve 后 `status = closed`。closed 的 lane 不再有 context 分区、其线程不再出现在 `hp overview`、也不再有 nudge，记录和 id 保留；**不杀协调器进程**（§6.4）。 |
 | `hp lane open <lane> [--project <slug>]` | Undo a close: `status = open` again, and nothing else — no agent is started and no session is resumed. The output names the next step. | 恢复一个 closed 的 lane：只改 `status = open`，**不启动代理、不续 session**，输出会给出下一步。 |
+| `hp lane send <project> [--lane <L>] --subject <topic> (--text-file F \| --text T)` | Send an asynchronous `handoff` inbox item to a lane (offline-safe, never blocked by drafts); recipient inspects with `hp inbox show` and replies with `hp inbox reply`. | 向指定 lane 投递异步 `handoff` inbox 条目（离线安全、不被草稿阻塞）；接收方用 `hp inbox show` 查看、`hp inbox reply` 回复。 |
 
-`lane rename` changes only the registry. `TASKS.md` headings are attributed by a
-lane's **current** `label` (then `name`), so headings written with the old label
-stop matching and become shared lists: the tasks are not lost, but their lane
-attribution changes. Rewrite those headings when the user asks, or keep the old
-label as the `--name` handle.
+`lane rename` updates the registry and rewrites matching `## <old-label>/<list>`
+(and `## <old-name>/<list>`) headings in `TASKS.md` under `project.lock()` so
+the lane's task lists stay bound to it.
 
 Ownership moves belong to the user. Neither `open`, nor `adopt`, nor the ticker
 ever rewrites `Thread.lane`:
@@ -1107,10 +1106,11 @@ Explicitly out of scope for plan B:
   file) is where this goes next —
   including the "not inlined because over the cap" line in `brief_for` (`src/thread.rs`),
   which two lanes will hit faster than one. Not designed here.
-- **Routines per lane.** `routine::Routine` (`src/routine.rs`) has no lane
-  field; every routine fires for the project. A `pr-followup` for one lane's
-  threads is a reasonable want; it is a separate change (routine state
-  `States`, `routine::load_all`, the `pr` trigger's thread filter).
+- **Routines per lane (implemented in PR #105).** `routine::Routine` (`src/routine.rs`)
+  now supports an optional `lane` field: `lane = "<id|name|label>"` delivers the
+  due inbox item to that open lane, `lane = "all-open"` delivers one item to
+  every open lane, and omitting `lane` keeps the default-lane behavior. Per-lane
+  `pr` trigger filtering remains a separate future step if needed.
 - **A lane-scoped view.** Tasks show shared lists plus every open lane's lists,
   with a heading per lane (§8), but no command scopes a whole view to one lane:
   `hp context` is already its reader's lane and `hp overview` is the whole

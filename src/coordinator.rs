@@ -1893,6 +1893,68 @@ pub fn send_handoff(ctx: &Ctx, target_slug: &str, target_lane: Option<&str>, sub
     Ok(HandoffSent { id, lane: dest_lane })
 }
 
+/// `hp inbox reply <slug> <id> (--text-file <file> | --text <text>)`:
+/// reads `from_project`/`from_lane` from an inbox item, writes a reply handoff
+/// with `in_reply_to`, and archives the original item if it is still unhandled.
+/// Returns `(reply_item_id, target_project_slug)`.
+pub fn reply_handoff(ctx: &Ctx, slug: &str, item_id: &str, text: &str) -> Result<(String, String)> {
+    let body = text.trim();
+    if body.is_empty() {
+        bail!("the reply text is empty");
+    }
+    let project = Project::load(&ctx.root, slug)?;
+    let (item, status) = inbox::load_item(&project, item_id)?;
+    let target_slug = item.from_project.trim();
+    if target_slug.is_empty() {
+        bail!("inbox item `{item_id}` has no sender project (`from_project`); cannot reply");
+    }
+    let target = Project::load(&ctx.root, target_slug)?;
+    let dest_lane = if !item.from_lane.trim().is_empty() {
+        let handle = item.from_lane.trim();
+        if let Some(registry) = crate::lanes::Registry::load(&target) {
+            let found = registry
+                .find(handle)
+                .with_context(|| format!("sender lane `{handle}` no longer exists in `{target_slug}`"))?;
+            if !found.is_open() {
+                let name = if found.label.is_empty() { &found.name } else { &found.label };
+                bail!("sender lane `{name}` ({}) in `{target_slug}` is closed; reopen it with `lane open {}` first", found.id, found.id);
+            }
+            found.id.clone()
+        } else {
+            String::new()
+        }
+    } else if crate::lanes::split_in_use(&target) {
+        crate::lanes::default_lane_id(&target)
+    } else {
+        String::new()
+    };
+    let reply_subject = if item.subject.to_ascii_lowercase().starts_with("re:") {
+        item.subject.clone()
+    } else {
+        format!("Re: {}", item.subject)
+    };
+    let from_lane = if !item.lane.is_empty() {
+        item.lane.clone()
+    } else if crate::lanes::split_in_use(&project) {
+        crate::lanes::default_lane_id(&project)
+    } else {
+        String::new()
+    };
+    let reply_id = inbox::write_handoff_with_reply(
+        &target,
+        &dest_lane,
+        &reply_subject,
+        &project.slug,
+        &from_lane,
+        &item.id,
+        body,
+    )?;
+    if status == inbox::ItemStatus::Unhandled {
+        inbox::done_in(&project, std::slice::from_ref(&item.id), false, None)?;
+    }
+    Ok((reply_id, target.slug))
+}
+
 /// The lane a prompt goes to (§5.2, §12 commit 3): the caller's own, resolved
 /// from `HC_TERMINAL_ID` through the same five rules.
 ///
@@ -1937,11 +1999,13 @@ impl ContextSection {
     pub fn parse_list(values: &[String]) -> Result<Vec<ContextSection>> {
         let mut out = Vec::new();
         for raw in values {
+            let mut any = false;
             for part in raw.split(',') {
                 let name = part.trim().to_ascii_lowercase();
                 if name.is_empty() {
                     continue;
                 }
+                any = true;
                 let section = match name.as_str() {
                     "inbox" => ContextSection::Inbox,
                     "threads" => ContextSection::Threads,
@@ -1953,6 +2017,9 @@ impl ContextSection {
                 if !out.contains(&section) {
                     out.push(section);
                 }
+            }
+            if !any {
+                bail!("empty `--section` value; expected one or more of: inbox, threads, tasks, memory, routines");
             }
         }
         Ok(out)
@@ -1981,36 +2048,61 @@ struct DigestOutput {
 }
 
 const MEMORY_HASH_FILE: &str = "context-memory-hash.json";
+const MEMORY_HASH_TTL_SECS: i64 = 6 * 3600;
 
-fn memory_hash_key(this_pane: &str, lane: &str) -> String {
-    match (!lane.is_empty(), !this_pane.is_empty()) {
-        (true, true) => format!("{lane}:{this_pane}"),
-        (false, true) => format!("pane:{this_pane}"),
-        (true, false) => format!("lane:{lane}"),
-        (false, false) => "default".to_string(),
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct MemoryHashEntry {
+    hash: String,
+    #[serde(default)]
+    recorded_at: String,
+}
+
+fn memory_hash_key(this_pane: &str, lane: &str, session: &str) -> Option<String> {
+    if this_pane.is_empty() {
+        return None;
+    }
+    let scope = if lane.is_empty() {
+        format!("pane:{this_pane}")
+    } else {
+        format!("{lane}:{this_pane}")
+    };
+    if session.is_empty() {
+        Some(scope)
+    } else {
+        Some(format!("{scope}:{session}"))
     }
 }
 
-fn saved_memory_hash(project: &Project, key: &str) -> Option<String> {
-    let map: BTreeMap<String, String> = project::read_json(&project.state_dir().join(MEMORY_HASH_FILE))?;
-    map.get(key).cloned()
+fn saved_memory_hash(project: &Project, key: &str, now: jiff::Timestamp) -> Option<String> {
+    let map: BTreeMap<String, MemoryHashEntry> = project::read_json(&project.state_dir().join(MEMORY_HASH_FILE))?;
+    let entry = map.get(key)?;
+    let recorded: jiff::Timestamp = entry.recorded_at.parse().ok()?;
+    let age = now.as_second() - recorded.as_second();
+    if age < 0 || age >= MEMORY_HASH_TTL_SECS {
+        return None;
+    }
+    Some(entry.hash.clone())
 }
 
-fn record_memory_hash(project: &Project, key: &str, hash: &str) -> Result<()> {
+fn record_memory_hash(project: &Project, key: &str, hash: &str, now: jiff::Timestamp) -> Result<()> {
     let _lock = project.lock()?;
     let path = project.state_dir().join(MEMORY_HASH_FILE);
-    let mut map: BTreeMap<String, String> = project::read_json(&path).unwrap_or_default();
-    if map.get(key).map(String::as_str) == Some(hash) {
-        return Ok(());
-    }
-    map.insert(key.to_string(), hash.to_string());
+    let mut map: BTreeMap<String, MemoryHashEntry> = project::read_json(&path).unwrap_or_default();
+    map.insert(
+        key.to_string(),
+        MemoryHashEntry {
+            hash: hash.to_string(),
+            recorded_at: now.to_string(),
+        },
+    );
     project::write_json(&path, &map)
 }
 
 pub fn context(ctx: &Ctx, slug: &str, options: &ContextOptions) -> Result<()> {
     let project = Project::load(&ctx.root, slug)?;
     let prefix = current_prefix(&ctx.root)?;
-    let digest = digest_for_with_options(ctx, &project, &prefix, options)?;
+    let now = jiff::Timestamp::now();
+    let digest = digest_for_with_options_at(ctx, &project, &prefix, options, now)?;
     print!("{}", digest.text);
     if !options.peek {
         if options.includes(ContextSection::Inbox) {
@@ -2021,10 +2113,8 @@ pub fn context(ctx: &Ctx, slug: &str, options: &ContextOptions) -> Result<()> {
                 None => inbox::mark_seen(&project, &digest.shown_inbox)?,
             }
         }
-        if !options.full
-            && let Some((key, hash)) = digest.memory_hash
-        {
-            record_memory_hash(&project, &key, &hash)?;
+        if let Some((key, hash)) = digest.memory_hash {
+            record_memory_hash(&project, &key, &hash, now)?;
         }
     }
     Ok(())
@@ -2038,7 +2128,34 @@ fn digest_for(ctx: &Ctx, project: &Project, prefix: &str) -> Result<(String, Vec
     Ok((digest.text, digest.shown_inbox, digest.scope))
 }
 
+const HANDOFF_PREVIEW_CHARS: usize = 300;
+const HANDOFF_PREVIEW_LINES: usize = 6;
+
+/// Caps a handoff body in `hp context` (unless `--full` is passed) so long
+/// handoffs never bloat the coordinator digest, pointing to `hp inbox show`.
+fn preview_handoff_body(body: &str, slug: &str, id: &str) -> String {
+    let lines: Vec<&str> = body.lines().collect();
+    if lines.len() <= HANDOFF_PREVIEW_LINES && body.chars().count() <= HANDOFF_PREVIEW_CHARS {
+        return body.to_string();
+    }
+    let joined = lines.into_iter().take(HANDOFF_PREVIEW_LINES).collect::<Vec<_>>().join("\n");
+    let preview: String = if joined.chars().count() > HANDOFF_PREVIEW_CHARS {
+        joined.chars().take(HANDOFF_PREVIEW_CHARS).collect()
+    } else {
+        joined
+    };
+    format!(
+        "{}\n... (truncated; run `hp inbox show {slug} {id}` for full handoff)",
+        preview.trim_end()
+    )
+}
+
+#[cfg(test)]
 fn digest_for_with_options(ctx: &Ctx, project: &Project, prefix: &str, options: &ContextOptions) -> Result<DigestOutput> {
+    digest_for_with_options_at(ctx, project, prefix, options, jiff::Timestamp::now())
+}
+
+fn digest_for_with_options_at(ctx: &Ctx, project: &Project, prefix: &str, options: &ContextOptions, now: jiff::Timestamp) -> Result<DigestOutput> {
     let mut out = String::new();
     let slug = &project.slug;
     let _ = writeln!(out, "Commands: {prefix}");
@@ -2127,8 +2244,14 @@ fn digest_for_with_options(ctx: &Ctx, project: &Project, prefix: &str, options: 
         let _ = writeln!(out, "\n{}", inbox_heading(project, lane, items.len()));
         for item in &items {
             let _ = writeln!(out, "- {} [{}] {}: {}", item.id, item.kind, item.subject, item.summary);
-            if matches!(item.kind.as_str(), "routine" | "handoff") && !item.body.is_empty() {
+            if item.kind == "routine" && !item.body.is_empty() {
                 let _ = writeln!(out, "{}", item.body);
+            } else if item.kind == "handoff" && !item.body.is_empty() {
+                if options.full {
+                    let _ = writeln!(out, "{}", item.body);
+                } else {
+                    let _ = writeln!(out, "{}", preview_handoff_body(&item.body, slug, &item.id));
+                }
             }
         }
         items.into_iter().map(|i| i.id).collect()
@@ -2179,16 +2302,41 @@ fn digest_for_with_options(ctx: &Ctx, project: &Project, prefix: &str, options: 
         let _ = writeln!(out, "\n## Memory index (MEMORY.md)");
         let memory = std::fs::read_to_string(project.dir().join("MEMORY.md")).unwrap_or_default();
         let hash = crate::thread::sha256_hex(memory.as_bytes());
-        let key = memory_hash_key(&identity_view.this_pane, lane);
-        let unchanged = !options.full && saved_memory_hash(project, &key).as_deref() == Some(hash.as_str());
+        let session = if identity_view.this_pane.is_empty() {
+            ""
+        } else {
+            identity_view
+                .agents
+                .iter()
+                .find(|a| a.pane_id == identity_view.this_pane)
+                .map(|a| a.session_id())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    view.as_ref()
+                        .and_then(|v| v.panes.iter().find(|p| p.pane_id == identity_view.this_pane))
+                        .and_then(|p| p.tokens.get(crate::core::L_SESSION))
+                        .map(String::as_str)
+                })
+                .unwrap_or("")
+        };
+        let key = memory_hash_key(&identity_view.this_pane, lane, session);
+        let unchanged = !options.full
+            && key
+                .as_deref()
+                .is_some_and(|k| saved_memory_hash(project, k, now).as_deref() == Some(hash.as_str()));
         if unchanged {
             let line_count = memory.lines().count();
             let kb = memory.len() as f64 / 1024.0;
             let _ = writeln!(out, "Memory index: unchanged — {line_count} lines, {kb:.1} KB (hp context --full to print)");
-        } else {
+            None
+        } else if options.full {
             let _ = writeln!(out, "{}", memory.trim());
+            key.map(|k| (k, hash))
+        } else {
+            let memory_path = project.dir().join("MEMORY.md").display().to_string();
+            let _ = writeln!(out, "{}", crate::thread::trim_memory_index(&memory, &memory_path));
+            key.map(|k| (k, hash))
         }
-        Some((key, hash))
     } else {
         None
     };
@@ -2337,13 +2485,47 @@ mod tests {
         assert!(!only_tasks.text.contains("## Routines"), "{}", only_tasks.text);
         assert!(only_tasks.memory_hash.is_none());
 
+        // --section "" is rejected with a clear error.
+        assert!(ContextSection::parse_list(&[String::new()]).is_err());
+        assert!(ContextSection::parse_list(&[" , ".to_string()]).is_err());
+
+        // Without `this_pane` (standalone CLI call outside a coordinator pane),
+        // `unchanged` suppression is skipped and no memory hash is written.
+        context(&ctx, &project.slug, &ContextOptions::default()).unwrap();
+        assert!(!project.state_dir().join(MEMORY_HASH_FILE).exists(), "empty this_pane must not write memory hash");
+        let no_pane_again = digest_for_with_options(&ctx, &project, "/bin/hp --root /r", &ContextOptions::default()).unwrap();
+        assert!(no_pane_again.text.contains("important detail"), "{}", no_pane_again.text);
+        assert!(!no_pane_again.text.contains("Memory index: unchanged"), "{}", no_pane_again.text);
+
+        // Now run inside a coordinator pane with an `hp_session` label.
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let term = core.terminal(
+            "hpc-demo",
+            &dir,
+            &[("hp_agent", "hpc-demo"), ("hp_kind", "pi"), ("hp_project", "demo"), ("hp_session", "sess-1")],
+        );
+        project
+            .update_coordinator(|c| {
+                c.pane_id = "hpc-demo".into();
+                c.agent_name = "hpc-demo".into();
+            })
+            .unwrap();
+        let pane_env = crate::paths::Env::for_test(root.path(), &[("HC_TERMINAL_ID", term.address.as_str())]);
+        let pane_ctx = Ctx {
+            env: &pane_env,
+            root: project.root.clone(),
+            config_dir: root.path().join("cfg"),
+            runner: &core,
+            detached_ticker: false,
+        };
+
         // --peek does not record memory hash.
-        context(&ctx, &project.slug, &ContextOptions { peek: true, full: false, sections: vec![] }).unwrap();
+        context(&pane_ctx, &project.slug, &ContextOptions { peek: true, full: false, sections: vec![] }).unwrap();
         assert!(!project.state_dir().join(MEMORY_HASH_FILE).exists(), "--peek must not write memory hash");
 
-        // --full shows done tasks and full memory, and does not write memory hash.
+        // Non-peek --full prints full memory AND updates the stored hash.
         let full_digest = digest_for_with_options(
-            &ctx,
+            &pane_ctx,
             &project,
             "/bin/hp --root /r",
             &ContextOptions { peek: false, full: true, sections: vec![] },
@@ -2351,24 +2533,19 @@ mod tests {
         .unwrap();
         assert!(full_digest.text.contains("- [x] Old done task"), "{}", full_digest.text);
         assert!(full_digest.text.contains("important detail"), "{}", full_digest.text);
-        context(&ctx, &project.slug, &ContextOptions { peek: false, full: true, sections: vec![] }).unwrap();
-        assert!(!project.state_dir().join(MEMORY_HASH_FILE).exists(), "--full must not write memory hash");
-
-        // First normal context prints full memory and records its hash.
-        let first = digest_for_with_options(&ctx, &project, "/bin/hp --root /r", &ContextOptions::default()).unwrap();
-        assert!(first.text.contains("important detail"), "{}", first.text);
-        context(&ctx, &project.slug, &ContextOptions::default()).unwrap();
-        assert!(project.state_dir().join(MEMORY_HASH_FILE).is_file());
+        context(&pane_ctx, &project.slug, &ContextOptions { peek: false, full: true, sections: vec![] }).unwrap();
+        assert!(project.state_dir().join(MEMORY_HASH_FILE).is_file(), "non-peek --full should record memory hash");
 
         // Second digest sees unchanged memory hash and prints the one-line summary.
-        let second = digest_for_with_options(&ctx, &project, "/bin/hp --root /r", &ContextOptions::default()).unwrap();
+        let second = digest_for_with_options(&pane_ctx, &project, "/bin/hp --root /r", &ContextOptions::default()).unwrap();
         assert!(second.text.contains("Memory index: unchanged — 3 lines,"), "{}", second.text);
         assert!(second.text.contains("(hp context --full to print)"), "{}", second.text);
         assert!(!second.text.contains("important detail"), "{}", second.text);
+        assert!(second.memory_hash.is_none(), "unchanged digest must not refresh recorded_at");
 
         // --full still prints full memory even when hash matches.
         let forced = digest_for_with_options(
-            &ctx,
+            &pane_ctx,
             &project,
             "/bin/hp --root /r",
             &ContextOptions { peek: false, full: true, sections: vec![] },
@@ -2377,13 +2554,32 @@ mod tests {
         assert!(forced.text.contains("important detail"), "{}", forced.text);
         assert!(!forced.text.contains("Memory index: unchanged"), "{}", forced.text);
 
+        // After the 6h TTL expires, MEMORY.md is printed again.
+        let later = jiff::Timestamp::now().checked_add(jiff::SignedDuration::from_secs(MEMORY_HASH_TTL_SECS)).unwrap();
+        let expired = digest_for_with_options_at(&pane_ctx, &project, "/bin/hp --root /r", &ContextOptions::default(), later).unwrap();
+        assert!(expired.text.contains("important detail"), "{}", expired.text);
+        assert!(!expired.text.contains("Memory index: unchanged"), "{}", expired.text);
+
+        // Switching conversation (`hp_session` changes in the same pane) prints full memory again.
+        core.terminals
+            .borrow_mut()
+            .iter_mut()
+            .find(|t| t.name == "hpc-demo")
+            .unwrap()
+            .labels
+            .insert("hp_session".into(), "sess-2".into());
+        let new_session = digest_for_with_options(&pane_ctx, &project, "/bin/hp --root /r", &ContextOptions::default()).unwrap();
+        assert!(new_session.text.contains("important detail"), "{}", new_session.text);
+        assert!(!new_session.text.contains("Memory index: unchanged"), "{}", new_session.text);
+        context(&pane_ctx, &project.slug, &ContextOptions::default()).unwrap();
+
         // Updating MEMORY.md invalidates the hash and prints full memory again.
         std::fs::write(
             project.dir().join("MEMORY.md"),
             "# Memory\n\n- [Fact](memory/fact.md): updated detail\n",
         )
         .unwrap();
-        let updated = digest_for_with_options(&ctx, &project, "/bin/hp --root /r", &ContextOptions::default()).unwrap();
+        let updated = digest_for_with_options(&pane_ctx, &project, "/bin/hp --root /r", &ContextOptions::default()).unwrap();
         assert!(updated.text.contains("updated detail"), "{}", updated.text);
         assert!(!updated.text.contains("Memory index: unchanged"), "{}", updated.text);
     }
@@ -4623,5 +4819,98 @@ mod default_line_tests {
 
         // Closed or unknown lanes are refused.
         assert!(send_handoff(&ctx, "target", Some("missing"), "x", "y").is_err());
+    }
+
+    #[test]
+    fn reply_handoff_routes_back_to_sender_and_archives_original() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let sender = crate::project::create(&root, "alpha", vec![]).unwrap();
+        let receiver = crate::project::create(&root, "beta", vec![]).unwrap();
+        crate::lanes::Registry::ensure_written(&sender).unwrap();
+        let mut sreg = crate::lanes::Registry::load(&sender).unwrap();
+        sreg.create("ops", "Ops");
+        sreg.save(&sender).unwrap();
+        crate::lanes::Registry::ensure_written(&receiver).unwrap();
+
+        let orig_id = inbox::write_handoff(
+            &receiver,
+            "c-1",
+            "contract-check",
+            "alpha",
+            "c-2",
+            "Please review the schema.",
+        )
+        .unwrap();
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let runner = crate::runner::fake::FakeRunner::new();
+        let ctx = Ctx {
+            env: &env,
+            root: root.clone(),
+            config_dir: home.path().join("cfg"),
+            runner: &runner,
+            detached_ticker: false,
+        };
+
+        let (reply_id, target_slug) = reply_handoff(&ctx, "beta", &orig_id, "Looks good, approved.").unwrap();
+        assert_eq!(target_slug, "alpha");
+        // Original item in beta is archived.
+        assert!(inbox::unhandled(&receiver).is_empty());
+        let (_, orig_status) = inbox::load_item(&receiver, &orig_id).unwrap();
+        assert_eq!(orig_status, inbox::ItemStatus::Done);
+        // Reply landed in alpha's c-2 lane with Re: subject and in_reply_to.
+        let replies = inbox::unhandled_in(&sender, "c-2");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, reply_id);
+        assert_eq!(replies[0].subject, "Re: contract-check");
+        assert_eq!(replies[0].from_project, "beta");
+        assert_eq!(replies[0].from_lane, "c-1");
+        assert_eq!(replies[0].in_reply_to, orig_id);
+        assert_eq!(replies[0].body, "Looks good, approved.");
+    }
+
+    #[test]
+    fn context_caps_long_handoff_preview_and_trims_huge_memory_unless_full() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let project = crate::project::create(&root, "demo", vec![]).unwrap();
+        let long_body = (1..=12).map(|i| format!("Line {i}: {}", "x".repeat(40))).collect::<Vec<_>>().join("\n");
+        let handoff_id = inbox::write_handoff(&project, "", "big-handoff", "other", "c-1", &long_body).unwrap();
+
+        let mut huge_mem = String::from("# Memory\n\n");
+        for i in 0..120 {
+            huge_mem.push_str(&format!("- [Topic {i}](memory/t{i}.md): {}\n", "detail ".repeat(40)));
+        }
+        std::fs::write(project.dir().join("MEMORY.md"), &huge_mem).unwrap();
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let runner = crate::runner::fake::FakeRunner::new();
+        let ctx = Ctx {
+            env: &env,
+            root: root.clone(),
+            config_dir: home.path().join("cfg"),
+            runner: &runner,
+            detached_ticker: false,
+        };
+
+        let compact = digest_for_with_options(&ctx, &project, "hp", &ContextOptions::default()).unwrap();
+        assert!(
+            compact.text.contains(&format!("hp inbox show demo {handoff_id}")),
+            "long handoff must be truncated with show hint: {}",
+            compact.text
+        );
+        assert!(!compact.text.contains("Line 12:"), "line 12 should be cut");
+        assert!(compact.text.contains("more line(s) omitted"), "huge MEMORY.md must be trimmed");
+
+        let full = digest_for_with_options(
+            &ctx,
+            &project,
+            "hp",
+            &ContextOptions { peek: true, full: true, sections: Vec::new() },
+        )
+        .unwrap();
+        assert!(full.text.contains("Line 12:"), "--full must show full handoff body");
+        assert!(full.text.contains("Topic 119"), "--full must show full MEMORY.md");
     }
 }

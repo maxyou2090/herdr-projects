@@ -702,6 +702,79 @@ pub fn delete(project: &Project, title: &str, lane: Option<&str>) -> Result<Stri
     })
 }
 
+/// What `hp task notes` should do to a task's indented note block.
+pub enum NotesChange<'a> {
+    Set(&'a str),
+    Append(&'a str),
+    Clear,
+}
+
+/// `hp task notes`: set, append to, or clear the indented notes under a
+/// uniquely titled task without touching any other byte of `TASKS.md`.
+pub fn notes(project: &Project, title: &str, change: NotesChange<'_>, lane: Option<&str>) -> Result<String> {
+    let title = clean_title(title)?;
+    let registry = Registry::load(project);
+    with_tasks(project, |document| {
+        let tasks = located_tasks(&document.lines, registry.as_ref());
+        let task = unique_task(&tasks, &title, registry.as_ref())?;
+        guard_task_lane(registry.as_ref(), task.lane.as_deref(), lane, &title, "notes")?;
+        let display = task.display_list(registry.as_ref());
+        let newline = document.newline();
+        let note_indent = " ".repeat(indent(&document.lines[task.start].text) + 2);
+
+        let build_lines = |raw: &str| -> Result<Vec<RawLine>> {
+            let expanded = raw.replace("\\n", "\n");
+            let mut out = Vec::new();
+            for line in expanded.lines() {
+                if is_task_line(line) {
+                    bail!("note lines may not contain `- [ ]` / `- [x]` checkboxes (that would start a separate task)");
+                }
+                out.push(RawLine {
+                    text: if line.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{note_indent}{line}")
+                    },
+                    ending: newline.clone(),
+                });
+            }
+            Ok(out)
+        };
+
+        match change {
+            NotesChange::Clear => {
+                if task.start + 1 == task.end {
+                    return Ok(format!("\"{}\" in \"{display}\" already has no notes; nothing was changed", task.title));
+                }
+                document.lines.drain(task.start + 1..task.end);
+                Ok(format!("cleared notes on \"{}\" in \"{display}\"", task.title))
+            }
+            NotesChange::Set(text) => {
+                if text.trim().is_empty() {
+                    bail!("--set text is empty; pass --clear to remove notes");
+                }
+                let new_lines = build_lines(text)?;
+                if document.lines[task.start].ending.is_empty() {
+                    document.lines[task.start].ending = newline;
+                }
+                document.lines.splice(task.start + 1..task.end, new_lines);
+                Ok(format!("updated notes on \"{}\" in \"{display}\"", task.title))
+            }
+            NotesChange::Append(text) => {
+                if text.trim().is_empty() {
+                    bail!("--append text is empty");
+                }
+                let new_lines = build_lines(text)?;
+                if document.lines[task.end - 1].ending.is_empty() {
+                    document.lines[task.end - 1].ending = newline;
+                }
+                document.lines.splice(task.end..task.end, new_lines);
+                Ok(format!("appended notes to \"{}\" in \"{display}\"", task.title))
+            }
+        }
+    })
+}
+
 /// Rewrites `## <old-label>/<list>` (and `## <old-name>/<list>` when the CLI
 /// name also changed) in `TASKS.md` after a lane rename so the lane's task
 /// lists stay bound to the lane instead of silently degrading into shared
@@ -2643,5 +2716,44 @@ mod tests {
         let slim = compact(md);
         assert!(slim.contains("## Notes\nKeep this explanation.\n### Details\n_1 done hidden_"), "{slim}");
         assert!(slim.contains("## Pure Done (all done, 1)\n\n## Backlog"), "{slim}");
+    }
+
+    #[test]
+    fn task_notes_set_append_clear_and_lane_guard() {
+        let (_home, project) = temp_project("demo");
+        crate::lanes::Registry::ensure_written(&project).unwrap();
+        let mut reg = crate::lanes::Registry::load(&project).unwrap();
+        reg.create("books", "收藏");
+        reg.save(&project).unwrap();
+        write_tasks(
+            &project,
+            "# Tasks\n\n## Backlog\n- [ ] Shared task\n\n## 收藏/Backlog\n- [ ] Book task\n  old note\n",
+        );
+
+        // Set notes on a shared task.
+        let msg = notes(&project, "Shared task", NotesChange::Set("first\\nsecond"), Some("c-1")).unwrap();
+        assert!(msg.contains("updated notes"), "{msg}");
+        assert!(read_tasks(&project).contains("- [ ] Shared task\n  first\n  second\n"), "{}", read_tasks(&project));
+
+        // Append notes on the same task.
+        notes(&project, "Shared task", NotesChange::Append("third"), Some("c-1")).unwrap();
+        assert!(
+            read_tasks(&project).contains("- [ ] Shared task\n  first\n  second\n  third\n"),
+            "{}",
+            read_tasks(&project)
+        );
+
+        // Clear notes.
+        notes(&project, "Shared task", NotesChange::Clear, Some("c-1")).unwrap();
+        assert!(!read_tasks(&project).contains("  first"), "{}", read_tasks(&project));
+        assert!(read_tasks(&project).contains("- [ ] Shared task\n"), "{}", read_tasks(&project));
+
+        // Cross-lane guard: c-1 cannot edit c-2's task, c-2 can.
+        assert!(notes(&project, "Book task", NotesChange::Append("nope"), Some("c-1")).is_err());
+        notes(&project, "Book task", NotesChange::Set("new note"), Some("c-2")).unwrap();
+        assert!(read_tasks(&project).contains("- [ ] Book task\n  new note\n"), "{}", read_tasks(&project));
+
+        // Checkbox inside notes is refused.
+        assert!(notes(&project, "Shared task", NotesChange::Set("- [ ] nested"), Some("c-1")).is_err());
     }
 }

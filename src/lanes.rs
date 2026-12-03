@@ -282,6 +282,24 @@ pub struct Registry {
     pub next: u32,
 }
 
+/// Atomically copies pre-lane `.state/inbox-seen.json` into
+/// `.state/inbox-seen/c-1.json` when the per-lane file does not yet exist.
+/// Called under `project.lock()` before publishing `lanes.json`.
+fn migrate_inbox_seen(project: &Project) -> Result<()> {
+    let old_seen = project.state_dir().join("inbox-seen.json");
+    let new_seen_dir = project.state_dir().join("inbox-seen");
+    let new_seen = new_seen_dir.join(format!("{FALLBACK_ID}.json"));
+    if old_seen.is_file() && !new_seen.exists() {
+        let bytes = std::fs::read(&old_seen)
+            .with_context(|| format!("could not read {}", old_seen.display()))?;
+        std::fs::create_dir_all(&new_seen_dir)
+            .with_context(|| format!("could not create {}", new_seen_dir.display()))?;
+        project::write_atomic(&new_seen, &bytes)
+            .with_context(|| format!("could not write {}", new_seen.display()))?;
+    }
+    Ok(())
+}
+
 impl Registry {
     /// Reads `.state/lanes.json`, or `None` when there is no registry — the
     /// project is a pre-lane one — or when the file does not parse. A broken
@@ -347,6 +365,9 @@ impl Registry {
         if exists(project) {
             return Ok(false);
         }
+        // Preserve pre-lane inbox-seen state under the default lane *before*
+        // publishing `lanes.json`, so seen items are not nudged a second time.
+        migrate_inbox_seen(project)?;
         registry.save(project)?;
         Ok(true)
     }
@@ -2664,6 +2685,19 @@ mod tests {
         assert!(!Registry::ensure_written(&project).unwrap());
         assert_eq!(Registry::load(&project).unwrap().next, 9);
         assert!(exists(&project));
+    }
+
+    #[test]
+    fn ensure_written_migrates_inbox_seen_atomically() {
+        let (_world, project) = temp_project("demo");
+        let old_seen = project.state_dir().join("inbox-seen.json");
+        std::fs::create_dir_all(project.state_dir()).unwrap();
+        std::fs::write(&old_seen, r#"{"seen":["item-1"]}"#).unwrap();
+
+        assert!(Registry::ensure_written(&project).unwrap());
+        let new_seen = project.state_dir().join("inbox-seen").join(format!("{FALLBACK_ID}.json"));
+        assert!(new_seen.is_file(), "pre-lane inbox-seen.json must be migrated to c-1.json");
+        assert_eq!(std::fs::read_to_string(&new_seen).unwrap(), r#"{"seen":["item-1"]}"#);
     }
 
     #[test]

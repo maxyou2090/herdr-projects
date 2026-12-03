@@ -35,6 +35,24 @@ pub struct Item {
     /// for all other kinds.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub from_lane: String,
+    /// Original inbox item id this handoff replies to; empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub in_reply_to: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemStatus {
+    Unhandled,
+    Done,
+}
+
+impl ItemStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemStatus::Unhandled => "unhandled",
+            ItemStatus::Done => "done",
+        }
+    }
 }
 
 fn inbox_dir(project: &Project) -> PathBuf {
@@ -73,7 +91,7 @@ pub fn write(project: &Project, kind: &str, subject: &str, event: &str, summary:
 /// default lane, which is what every project-level event (`session`, `space`,
 /// `outage`, `routine`, `rename`, `config-error`) writes.
 pub fn write_in(project: &Project, lane: &str, kind: &str, subject: &str, event: &str, summary: &str, body: &str) -> Result<String> {
-    write_item(project, lane, kind, subject, event, summary, body, "", "")
+    write_item(project, lane, kind, subject, event, summary, body, "", "", "")
 }
 
 /// Writes an asynchronous `handoff` inbox item to a target lane (empty means
@@ -86,6 +104,20 @@ pub fn write_handoff(
     subject: &str,
     from_project: &str,
     from_lane: &str,
+    body: &str,
+) -> Result<String> {
+    write_handoff_with_reply(project, lane, subject, from_project, from_lane, "", body)
+}
+
+/// Writes an asynchronous `handoff` inbox item with an optional `in_reply_to`
+/// original item id.
+pub fn write_handoff_with_reply(
+    project: &Project,
+    lane: &str,
+    subject: &str,
+    from_project: &str,
+    from_lane: &str,
+    in_reply_to: &str,
     body: &str,
 ) -> Result<String> {
     let first_line = body
@@ -107,9 +139,21 @@ pub fn write_handoff(
         (proj, flane) => format!("from {proj}/{flane}: "),
     };
     let summary = format!("{origin}{preview}");
-    write_item(project, lane, "handoff", subject, "handoff", &summary, body, from_project.trim(), from_lane.trim())
+    write_item(
+        project,
+        lane,
+        "handoff",
+        subject,
+        "handoff",
+        &summary,
+        body,
+        from_project.trim(),
+        from_lane.trim(),
+        in_reply_to.trim(),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_item(
     project: &Project,
     lane: &str,
@@ -120,6 +164,7 @@ fn write_item(
     body: &str,
     from_project: &str,
     from_lane: &str,
+    in_reply_to: &str,
 ) -> Result<String> {
     let _lock = project.lock()?;
     let counter_path = project.state_dir().join("inbox-counter.json");
@@ -139,6 +184,7 @@ fn write_item(
         lane: lane.to_string(),
         from_project: from_project.to_string(),
         from_lane: from_lane.to_string(),
+        in_reply_to: in_reply_to.to_string(),
     };
     let mut text = format!("+++\n{}+++\n", toml::to_string(&item)?);
     if !body.is_empty() {
@@ -334,6 +380,101 @@ pub fn done_in(project: &Project, ids: &[String], all: bool, lane: Option<&str>)
 /// Moves items to `inbox/done/` (across all lanes when `all` is true). Returns how many moved.
 pub fn done(project: &Project, ids: &[String], all: bool) -> Result<usize> {
     done_in(project, ids, all, None)
+}
+
+/// Archives unhandled items that were already marked seen by the last `hp context`
+/// for `lane` (or across the default/unsplit inbox when `lane` is `None`).
+pub fn done_seen(project: &Project, lane: Option<&str>) -> Result<usize> {
+    let seen_lane = lane.unwrap_or(crate::lanes::FALLBACK_ID);
+    let seen = seen_in(project, seen_lane);
+    if seen.is_empty() {
+        return Ok(0);
+    }
+    let items = match lane {
+        Some(l) => unhandled_in(project, l),
+        None => unhandled(project),
+    };
+    let ids: Vec<String> = items
+        .into_iter()
+        .filter(|item| seen.contains(&item.id))
+        .map(|item| item.id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    done_in(project, &ids, false, None)
+}
+
+/// Loads one inbox item by id from `inbox/<id>.md` (unhandled) or
+/// `inbox/done/<id>.md` (done). Read-only: never modifies seen state.
+pub fn load_item(project: &Project, id: &str) -> Result<(Item, ItemStatus)> {
+    validate_id(id)?;
+    let dir = inbox_dir(project);
+    let file = format!("{id}.md");
+    for (path, status) in [
+        (dir.join(&file), ItemStatus::Unhandled),
+        (dir.join("done").join(&file), ItemStatus::Done),
+    ] {
+        if path.is_file() {
+            let text = std::fs::read_to_string(&path)?;
+            let item = parse(&text).ok_or_else(|| anyhow::anyhow!("inbox item `{id}` could not be parsed"))?;
+            return Ok((item, status));
+        }
+    }
+    bail!("no inbox item `{id}` in `{}`", project.slug)
+}
+
+/// Formats an inbox item for `hp inbox show` (plain text).
+pub fn show_text(item: &Item, status: ItemStatus) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "id: {}", item.id);
+    let _ = writeln!(out, "status: {}", status.as_str());
+    let _ = writeln!(out, "kind: {}", item.kind);
+    let _ = writeln!(out, "subject: {}", item.subject);
+    let _ = writeln!(out, "created: {}", item.created);
+    if !item.lane.is_empty() {
+        let _ = writeln!(out, "lane: {}", item.lane);
+    }
+    if !item.event.is_empty() {
+        let _ = writeln!(out, "event: {}", item.event);
+    }
+    if !item.from_project.is_empty() || !item.from_lane.is_empty() {
+        let from = match (item.from_project.as_str(), item.from_lane.as_str()) {
+            (p, "") => p.to_string(),
+            ("", l) => l.to_string(),
+            (p, l) => format!("{p}/{l}"),
+        };
+        let _ = writeln!(out, "from: {from}");
+    }
+    if !item.in_reply_to.is_empty() {
+        let _ = writeln!(out, "in_reply_to: {}", item.in_reply_to);
+    }
+    if !item.summary.is_empty() {
+        let _ = writeln!(out, "summary: {}", item.summary);
+    }
+    if !item.body.is_empty() {
+        let _ = writeln!(out, "\n{}", item.body);
+    }
+    out
+}
+
+/// Formats an inbox item for `hp inbox show --json`.
+pub fn show_json(item: &Item, status: ItemStatus) -> serde_json::Value {
+    serde_json::json!({
+        "id": item.id,
+        "status": status.as_str(),
+        "kind": item.kind,
+        "subject": item.subject,
+        "created": item.created,
+        "lane": item.lane,
+        "event": item.event,
+        "from_project": item.from_project,
+        "from_lane": item.from_lane,
+        "in_reply_to": item.in_reply_to,
+        "summary": item.summary,
+        "body": item.body,
+    })
 }
 
 #[cfg(test)]
@@ -532,5 +673,58 @@ mod tests {
         assert_eq!(item.from_lane, "c-1");
         assert!(item.summary.contains("from upstream-proj/c-1: First line of handoff."), "{}", item.summary);
         assert_eq!(item.body, "First line of handoff.\nSecond line with details.");
+    }
+
+    #[test]
+    fn load_item_reads_unhandled_and_done_and_formats_text_and_json() {
+        let (_root, project) = two_lane_project();
+        let id = write_handoff_with_reply(
+            &project,
+            "c-2",
+            "Re: api",
+            "sender-proj",
+            "c-1",
+            "20261203T000000Z-handoff-api-1",
+            "Full reply body\nLine 2",
+        )
+        .unwrap();
+
+        let (item, status) = load_item(&project, &id).unwrap();
+        assert_eq!(status, ItemStatus::Unhandled);
+        assert_eq!(item.in_reply_to, "20261203T000000Z-handoff-api-1");
+        let text = show_text(&item, status);
+        assert!(text.contains("status: unhandled"), "{text}");
+        assert!(text.contains("from: sender-proj/c-1"), "{text}");
+        assert!(text.contains("in_reply_to: 20261203T000000Z-handoff-api-1"), "{text}");
+        assert!(text.contains("Full reply body\nLine 2"), "{text}");
+
+        let json = show_json(&item, status);
+        assert_eq!(json["status"], "unhandled");
+        assert_eq!(json["in_reply_to"], "20261203T000000Z-handoff-api-1");
+        assert_eq!(json["body"], "Full reply body\nLine 2");
+
+        // Archiving moves it to done, and load_item still finds it as Done.
+        assert_eq!(done_in(&project, std::slice::from_ref(&id), false, None).unwrap(), 1);
+        let (_, status_after) = load_item(&project, &id).unwrap();
+        assert_eq!(status_after, ItemStatus::Done);
+        assert!(load_item(&project, "20261203T000000Z-missing-1").is_err());
+    }
+
+    #[test]
+    fn done_seen_archives_only_seen_items_in_target_lane() {
+        let (_root, project) = two_lane_project();
+        let c1_seen = write_in(&project, "c-1", "thread-state", "t-0001", "idle", "seen", "").unwrap();
+        let c1_new = write_in(&project, "c-1", "thread-state", "t-0002", "idle", "new", "").unwrap();
+        let c2_seen = write_in(&project, "c-2", "thread-state", "t-0003", "idle", "c2", "").unwrap();
+
+        mark_seen_in(&project, "c-1", std::slice::from_ref(&c1_seen)).unwrap();
+        mark_seen_in(&project, "c-2", std::slice::from_ref(&c2_seen)).unwrap();
+
+        // Only c1_seen is archived when running done_seen on c-1; c1_new and c2_seen remain.
+        assert_eq!(done_seen(&project, Some("c-1")).unwrap(), 1);
+        let left_c1: Vec<String> = unhandled_in(&project, "c-1").into_iter().map(|i| i.id).collect();
+        assert_eq!(left_c1, vec![c1_new]);
+        let left_c2: Vec<String> = unhandled_in(&project, "c-2").into_iter().map(|i| i.id).collect();
+        assert_eq!(left_c2, vec![c2_seen]);
     }
 }
