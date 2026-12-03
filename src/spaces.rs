@@ -7,11 +7,14 @@
 //! itself once its last thread and shell are gone. Both are closed here, once
 //! nothing runs in them and nobody looks at them.
 
-use crate::core::{Core, L_TAB_LABEL, Pane, Workspace};
+use std::collections::{HashMap, HashSet};
+
+use crate::core::{Core, L_APP_SPACE, L_APP_TAB, L_TAB, L_TAB_LABEL, L_WS, L_WS_LABEL, Pane, Workspace};
 use crate::paths::Ctx;
 use crate::project::{self, Project};
-use crate::steps::ThreadCache;
-use crate::thread::{self, Status};
+use crate::runner::Runner;
+use crate::steps::{HeadlessAttachAttempt, ThreadCache};
+use crate::thread::{self, Status, Thread};
 
 /// An empty Space that nothing uses any more.
 #[derive(Debug, Clone, PartialEq)]
@@ -322,6 +325,270 @@ fn sync_home_label_in(project: &Project, herdr: &Core, workspaces: &[Workspace])
     }
 }
 
+/// Cooldown between failed headless-thread attach retries for the same thread.
+const HEADLESS_ATTACH_COOLDOWN_SECS: i64 = 120;
+/// Maximum consecutive failed attach attempts per thread in one ticker lifetime.
+const HEADLESS_ATTACH_MAX_ATTEMPTS: u32 = 5;
+
+/// One headless-fallback (`hpw-*`) thread that was attached into a real `herdr-app` Space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedThread {
+    pub thread_id: String,
+    pub space_id: String,
+    pub tab_id: String,
+}
+
+/// Outcome of [`attach_headless_threads`].
+#[derive(Debug, Default)]
+pub struct AttachOutcome {
+    pub attached: Vec<AttachedThread>,
+    pub errors: Vec<anyhow::Error>,
+}
+
+fn record_attach_failure(attempts: &mut HashMap<String, HeadlessAttachAttempt>, key: &str, now: jiff::Timestamp) {
+    let entry = attempts.entry(key.to_string()).or_insert(HeadlessAttachAttempt { attempts: 0, last_attempt: now });
+    entry.attempts = entry.attempts.saturating_add(1);
+    entry.last_attempt = now;
+}
+
+fn attach_backoff_active(attempts: &HashMap<String, HeadlessAttachAttempt>, key: &str, now: jiff::Timestamp) -> bool {
+    attempts.get(key).is_some_and(|prev| {
+        prev.attempts >= HEADLESS_ATTACH_MAX_ATTEMPTS || now.as_second() - prev.last_attempt.as_second() < HEADLESS_ATTACH_COOLDOWN_SECS
+    })
+}
+
+fn ls_contains_terminal(ls: &serde_json::Value, terminal: &str) -> bool {
+    ls["spaces"].as_array().is_some_and(|spaces| {
+        spaces.iter().any(|space| {
+            space["tabs"].as_array().is_some_and(|tabs| {
+                tabs.iter().any(|tab| {
+                    tab["terminals"]
+                        .as_array()
+                        .is_some_and(|terms| terms.iter().any(|t| t["terminal"].as_str() == Some(terminal)))
+                })
+            })
+        })
+    })
+}
+
+fn find_existing_threads_space(
+    open: &[Thread],
+    ls_spaces: &[(String, String)],
+    ws_label: &str,
+    homes: &[String],
+) -> Option<String> {
+    // 1. Reuse a real `sp...` Space already named by another open thread of this project.
+    for t in open {
+        if t.workspace_id.starts_with("sp")
+            && !homes.contains(&t.workspace_id)
+            && ls_spaces.iter().any(|(id, _)| id == &t.workspace_id)
+        {
+            return Some(t.workspace_id.clone());
+        }
+    }
+    // 2. Reuse a real Space currently named `<display_name> Threads`.
+    ls_spaces
+        .iter()
+        .find(|(id, name)| name == ws_label && !homes.contains(id))
+        .map(|(id, _)| id.clone())
+}
+
+/// Self-healing step for threads placed while `herdr-app` was unavailable:
+/// when `herdr-app` is running again, attaches live headless-fallback (`hpw-*`
+/// or missing `herdr.space`) open threads into the project's real
+/// `<display_name> Threads` Space without interrupting their terminals.
+///
+/// Zero overhead when every live open thread already carries a real Space:
+/// neither `herdr-app status` nor `herdr-app ls` is invoked on the fast path.
+/// Never holds `project.lock()` across `herdr-app` or `hc` calls.
+pub fn attach_headless_threads(
+    project: &Project,
+    herdr: &Core,
+    runner: &dyn Runner,
+    panes: &[Pane],
+    threads: &mut ThreadCache,
+    attempts: &mut HashMap<String, HeadlessAttachAttempt>,
+    now: jiff::Timestamp,
+) -> AttachOutcome {
+    let mut outcome = AttachOutcome::default();
+    let open: Vec<Thread> = threads
+        .get(project)
+        .iter()
+        .filter(|t| t.status == Status::Open && !t.pane_id.is_empty())
+        .cloned()
+        .collect();
+    if open.is_empty() {
+        return outcome;
+    }
+
+    // Fast path: collect only live open threads that could possibly be headless.
+    let mut candidates: Vec<(&Thread, &Pane)> = Vec::new();
+    for t in &open {
+        let Some(pane) = panes.iter().find(|p| p.pane_id == t.pane_id) else {
+            continue;
+        };
+        let key = format!("{}\0{}", project.slug, t.id);
+        if attach_backoff_active(attempts, &key, now) {
+            continue;
+        }
+        let has_app_space = pane.tokens.get(L_APP_SPACE).is_some_and(|v| !v.is_empty());
+        if !t.workspace_id.starts_with("hpw-") && has_app_space {
+            continue;
+        }
+        candidates.push((t, pane));
+    }
+    if candidates.is_empty() {
+        return outcome;
+    }
+
+    if !crate::app::running(runner) {
+        return outcome;
+    }
+    let Some(ls) = crate::app::ls(runner) else {
+        return outcome;
+    };
+    let ls_spaces: Vec<(String, String)> = ls["spaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| Some((s["id"].as_str()?.to_string(), s["name"].as_str().unwrap_or_default().to_string())))
+        .collect();
+    let ls_space_ids: HashSet<&str> = ls_spaces.iter().map(|(id, _)| id.as_str()).collect();
+
+    let mut to_attach: Vec<(&Thread, &Pane)> = Vec::new();
+    for (t, pane) in candidates {
+        let terminal = if !pane.terminal_id.is_empty() { pane.terminal_id.as_str() } else { pane.pane_id.as_str() };
+        if ls_contains_terminal(&ls, terminal) {
+            continue;
+        }
+        let has_app_space = pane.tokens.get(L_APP_SPACE).is_some_and(|v| !v.is_empty());
+        let hp_ws = pane
+            .tokens
+            .get(L_WS)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(pane.workspace_id.as_str());
+        let is_headless = t.workspace_id.starts_with("hpw-")
+            || (!has_app_space && (hp_ws.starts_with("hpw-") || hp_ws.is_empty() || !ls_space_ids.contains(hp_ws)));
+        if is_headless {
+            to_attach.push((t, pane));
+        }
+    }
+    if to_attach.is_empty() {
+        return outcome;
+    }
+
+    let ws_label = crate::labels::threads_space_label(&project.display_name());
+    let homes = crate::coordinator::coordinator_space_ids(project);
+    let mut target_space = find_existing_threads_space(&open, &ls_spaces, &ws_label, &homes);
+
+    for (t, pane) in to_attach {
+        let key = format!("{}\0{}", project.slug, t.id);
+        let terminal = if !pane.terminal_id.is_empty() { pane.terminal_id.as_str() } else { pane.pane_id.as_str() };
+        let tab_label = crate::labels::thread_tab_label(&t.id);
+
+        let (space_id, placeholder_tab) = match target_space.as_ref() {
+            Some(existing) => (existing.clone(), None),
+            None => {
+                let project_dir = project.dir();
+                let cwd = if !pane.cwd.is_empty() {
+                    pane.cwd.as_str()
+                } else if !t.cwd.is_empty() {
+                    t.cwd.as_str()
+                } else {
+                    project_dir.to_str().unwrap_or("")
+                };
+                let Some(placed) = crate::app::space_new(runner, &ws_label, cwd) else {
+                    record_attach_failure(attempts, &key, now);
+                    continue;
+                };
+                (placed.space, Some(placed.tab))
+            }
+        };
+
+        let where_label = format!("{ws_label} / {tab_label}");
+        let label_pairs = vec![
+            (L_APP_SPACE.to_string(), space_id.clone()),
+            (L_WS.to_string(), space_id.clone()),
+            (L_WS_LABEL.to_string(), ws_label.clone()),
+            (L_TAB_LABEL.to_string(), tab_label.clone()),
+            ("where".to_string(), where_label),
+        ];
+        if herdr.set_labels(&t.pane_id, &label_pairs).is_err() {
+            if placeholder_tab.is_some() {
+                let _ = crate::app::space_close(runner, &space_id);
+            }
+            record_attach_failure(attempts, &key, now);
+            continue;
+        }
+
+        let mut adopted_tab: Option<String> = None;
+        let _ = crate::app::retry(|| {
+            if let Some(tab) = crate::app::tab_of(runner, terminal) {
+                adopted_tab = Some(tab);
+                true
+            } else {
+                false
+            }
+        });
+        let Some(adopted_tab) = adopted_tab else {
+            record_attach_failure(attempts, &key, now);
+            continue;
+        };
+
+        // Space now holds our adopted terminal: safe to reuse for subsequent
+        // headless threads in this project and safe to close the placeholder tab.
+        target_space = Some(space_id.clone());
+        let _ = crate::app::retry(|| crate::app::tab_rename(runner, &adopted_tab, &tab_label));
+        if let Some(placeholder) = placeholder_tab.as_deref() {
+            let _ = crate::app::retry(|| crate::app::tab_close(runner, placeholder));
+        }
+        let _ = herdr.set_labels(
+            &t.pane_id,
+            &[
+                (L_APP_TAB.to_string(), adopted_tab.clone()),
+                (L_TAB.to_string(), adopted_tab.clone()),
+            ],
+        );
+
+        // Persist updated Space/tab ids under `project.lock()` only if the thread
+        // is still Open with the same pane_id (never clobber a concurrent resolve).
+        let persist: anyhow::Result<Option<Thread>> = (|| {
+            let _lock = project.lock()?;
+            let current = thread::load(project, &t.id)?;
+            if current.status == Status::Open && current.pane_id == t.pane_id {
+                let updated = thread::update_locked(project, &t.id, |rec| {
+                    rec.workspace_id = space_id.clone();
+                    rec.tab_id = adopted_tab.clone();
+                })?;
+                Ok(Some(updated))
+            } else {
+                Ok(None)
+            }
+        })();
+        match persist {
+            Ok(Some(updated)) => {
+                threads.put_thread(&project.slug, updated);
+                attempts.remove(&key);
+                outcome.attached.push(AttachedThread {
+                    thread_id: t.id.clone(),
+                    space_id: space_id.clone(),
+                    tab_id: adopted_tab,
+                });
+            }
+            Ok(None) => {
+                attempts.remove(&key);
+            }
+            Err(error) => {
+                record_attach_failure(attempts, &key, now);
+                outcome.errors.push(error.context(format!("{}: persist attached Space", t.id)));
+            }
+        }
+    }
+
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,5 +865,278 @@ mod tests {
         // entry was reused (still 1, not re-parsed from disk).
         assert_eq!(cache.get(&p1).len(), 2);
         assert_eq!(cache.get(&p2).len(), 1, "other projects must reuse caller ThreadCache instead of rescanning disk");
+    }
+
+    #[test]
+    fn headless_hpw_thread_attaches_to_new_threads_space_and_updates_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let project = project::create(&root, "REXA", vec![]).unwrap();
+        let home_dir = project.canonical_dir().to_string_lossy().into_owned();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        // Simulate a thread created while `herdr-app` was restarting:
+        // synthetic `hpw-...` workspace and no `herdr.space` label.
+        let term = core.terminal(
+            "hp-rexa-threads-1",
+            &home_dir,
+            &[(L_WS, "hpw-rexa-threads-abc1"), (L_WS_LABEL, "REXA Threads"), (L_TAB, "hpw-rexa-threads-abc1-t"), (L_TAB_LABEL, "t-0001")],
+        );
+        let rec = thread::allocate(&project, |t| {
+            t.title = "Headless task".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Open;
+            t.workspace_id = "hpw-rexa-threads-abc1".into();
+            t.tab_id = "hpw-rexa-threads-abc1-t".into();
+            t.pane_id = term.name.clone();
+            t.cwd = home_dir.clone();
+        })
+        .unwrap();
+
+        let herdr = Core::new("hc", "", &app);
+        let panes = herdr.pane_list().unwrap();
+        let mut cache = ThreadCache::new();
+        let mut attempts = HashMap::new();
+        let now = jiff::Timestamp::now();
+
+        let outcome = attach_headless_threads(&project, &herdr, &app, &panes, &mut cache, &mut attempts, now);
+        assert!(outcome.errors.is_empty(), "unexpected errors: {:?}", outcome.errors);
+        assert_eq!(outcome.attached.len(), 1);
+        let attached = &outcome.attached[0];
+        assert_eq!(attached.thread_id, rec.id);
+        assert!(attached.space_id.starts_with("sp"), "must attach to a real sp... Space: {}", attached.space_id);
+
+        // New Space named `<display> Threads` was created, placeholder tab was closed,
+        // and adopted tab was renamed to `<thread_id>`.
+        let spaces = app.spaces.borrow();
+        assert_eq!(spaces.len(), 1);
+        assert_eq!(spaces[0], (attached.space_id.clone(), "REXA Threads".to_string()));
+        let expected_placeholder = format!("placeholder-{}", attached.space_id);
+        assert!(
+            app.calls.borrow().iter().any(|c| c.contains("tab.close") && c.contains(&expected_placeholder)),
+            "placeholder tab must be closed: {:?}",
+            app.calls.borrow()
+        );
+        assert!(
+            app.renamed.borrow().iter().any(|(tab, name)| tab == &attached.tab_id && name == &rec.id),
+            "adopted tab must be renamed to thread id: {:?}",
+            app.renamed.borrow()
+        );
+
+        // Terminal labels in herdr-core are updated.
+        let labels = core.terminals.borrow()[0].labels.clone();
+        assert_eq!(labels.get(L_APP_SPACE).map(String::as_str), Some(attached.space_id.as_str()));
+        assert_eq!(labels.get(L_WS).map(String::as_str), Some(attached.space_id.as_str()));
+        assert_eq!(labels.get(L_APP_TAB).map(String::as_str), Some(attached.tab_id.as_str()));
+        assert_eq!(labels.get(L_TAB).map(String::as_str), Some(attached.tab_id.as_str()));
+        assert_eq!(labels.get("where").map(String::as_str), Some(format!("REXA Threads / {}", rec.id).as_str()));
+
+        // Thread record on disk and in cache is updated.
+        let reloaded = thread::load(&project, &rec.id).unwrap();
+        assert_eq!(reloaded.workspace_id, attached.space_id);
+        assert_eq!(reloaded.tab_id, attached.tab_id);
+        let cached = cache.get(&project).iter().find(|t| t.id == rec.id).unwrap();
+        assert_eq!(cached.workspace_id, attached.space_id);
+        assert_eq!(cached.tab_id, attached.tab_id);
+    }
+
+    #[test]
+    fn second_headless_thread_reuses_existing_threads_space_without_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let project = project::create(&root, "REXA", vec![]).unwrap();
+        let home_dir = project.canonical_dir().to_string_lossy().into_owned();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        let existing_space = app.shown_space("REXA Threads");
+        let t1 = core.terminal(
+            "hp-rexa-threads-1",
+            &home_dir,
+            &[(L_WS, "hpw-rexa-threads-1111"), (L_WS_LABEL, "REXA Threads"), (L_TAB, "hpw-1-t"), (L_TAB_LABEL, "t-0001")],
+        );
+        let t2 = core.terminal(
+            "hp-rexa-threads-2",
+            &home_dir,
+            &[(L_WS, "hpw-rexa-threads-2222"), (L_WS_LABEL, "REXA Threads"), (L_TAB, "hpw-2-t"), (L_TAB_LABEL, "t-0002")],
+        );
+        let r1 = thread::allocate(&project, |t| {
+            t.title = "First headless".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Open;
+            t.workspace_id = "hpw-rexa-threads-1111".into();
+            t.tab_id = "hpw-1-t".into();
+            t.pane_id = t1.name.clone();
+            t.cwd = home_dir.clone();
+        })
+        .unwrap();
+        let r2 = thread::allocate(&project, |t| {
+            t.title = "Second headless".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Open;
+            t.workspace_id = "hpw-rexa-threads-2222".into();
+            t.tab_id = "hpw-2-t".into();
+            t.pane_id = t2.name.clone();
+            t.cwd = home_dir.clone();
+        })
+        .unwrap();
+
+        let herdr = Core::new("hc", "", &app);
+        let panes = herdr.pane_list().unwrap();
+        let mut cache = ThreadCache::new();
+        let mut attempts = HashMap::new();
+        let now = jiff::Timestamp::now();
+
+        let outcome = attach_headless_threads(&project, &herdr, &app, &panes, &mut cache, &mut attempts, now);
+        assert!(outcome.errors.is_empty());
+        assert_eq!(outcome.attached.len(), 2);
+        assert!(outcome.attached.iter().all(|a| a.space_id == existing_space));
+        assert_eq!(app.spaces.borrow().len(), 1, "must reuse existing REXA Threads Space");
+        assert!(
+            !app.calls.borrow().iter().any(|c| c.contains("space.new")),
+            "must not call space.new when REXA Threads already exists: {:?}",
+            app.calls.borrow()
+        );
+        assert_eq!(thread::load(&project, &r1.id).unwrap().workspace_id, existing_space);
+        assert_eq!(thread::load(&project, &r2.id).unwrap().workspace_id, existing_space);
+    }
+
+    #[test]
+    fn already_visible_threads_are_untouched_with_zero_space_new_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let project = project::create(&root, "REXA", vec![]).unwrap();
+        let home_dir = project.canonical_dir().to_string_lossy().into_owned();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        let real_space = app.shown_space("REXA Threads");
+        let term = core.terminal(
+            "hp-rexa-threads-1",
+            &home_dir,
+            &[(L_WS, real_space.as_str()), (L_APP_SPACE, real_space.as_str()), (L_WS_LABEL, "REXA Threads"), (L_TAB, "tb1"), (L_TAB_LABEL, "t-0001")],
+        );
+        let rec = thread::allocate(&project, |t| {
+            t.title = "Already visible".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Open;
+            t.workspace_id = real_space.clone();
+            t.tab_id = "tb1".into();
+            t.pane_id = term.name.clone();
+            t.cwd = home_dir.clone();
+        })
+        .unwrap();
+
+        let herdr = Core::new("hc", "", &app);
+        let panes = herdr.pane_list().unwrap();
+        app.calls.borrow_mut().clear();
+        let mut cache = ThreadCache::new();
+        let mut attempts = HashMap::new();
+        let now = jiff::Timestamp::now();
+
+        let outcome = attach_headless_threads(&project, &herdr, &app, &panes, &mut cache, &mut attempts, now);
+        assert!(outcome.attached.is_empty());
+        assert!(outcome.errors.is_empty());
+        assert!(
+            app.calls.borrow().is_empty(),
+            "fast path must make zero herdr-app calls when all threads already have real Spaces: {:?}",
+            app.calls.borrow()
+        );
+        let reloaded = thread::load(&project, &rec.id).unwrap();
+        assert_eq!(reloaded.workspace_id, real_space);
+        assert_eq!(reloaded.tab_id, "tb1");
+    }
+
+    #[test]
+    fn attach_headless_threads_is_noop_when_herdr_app_is_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let project = project::create(&root, "REXA", vec![]).unwrap();
+        let home_dir = project.canonical_dir().to_string_lossy().into_owned();
+
+        // Plain `FakeCore` does not answer `herdr-app status`, simulating no app running.
+        let core = FakeCore::new();
+        let term = core.terminal(
+            "hp-rexa-threads-1",
+            &home_dir,
+            &[(L_WS, "hpw-rexa-threads-abc1"), (L_WS_LABEL, "REXA Threads"), (L_TAB, "hpw-abc1-t"), (L_TAB_LABEL, "t-0001")],
+        );
+        let rec = thread::allocate(&project, |t| {
+            t.title = "Headless while app down".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Open;
+            t.workspace_id = "hpw-rexa-threads-abc1".into();
+            t.tab_id = "hpw-abc1-t".into();
+            t.pane_id = term.name.clone();
+            t.cwd = home_dir.clone();
+        })
+        .unwrap();
+
+        let herdr = Core::new("hc", "", &core);
+        let panes = herdr.pane_list().unwrap();
+        let mut cache = ThreadCache::new();
+        let mut attempts = HashMap::new();
+        let now = jiff::Timestamp::now();
+
+        let outcome = attach_headless_threads(&project, &herdr, &core, &panes, &mut cache, &mut attempts, now);
+        assert!(outcome.attached.is_empty());
+        assert!(outcome.errors.is_empty());
+        assert!(attempts.is_empty(), "app-not-running is not a per-thread failure");
+        let reloaded = thread::load(&project, &rec.id).unwrap();
+        assert_eq!(reloaded.workspace_id, "hpw-rexa-threads-abc1");
+        assert!(core.terminals.borrow()[0].labels.get(L_APP_SPACE).is_none());
+    }
+
+    #[test]
+    fn failed_attach_backs_off_before_retrying() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let project = project::create(&root, "REXA", vec![]).unwrap();
+        let home_dir = project.canonical_dir().to_string_lossy().into_owned();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        *app.refuse.borrow_mut() = Some("space.new".into());
+        let term = core.terminal(
+            "hp-rexa-threads-1",
+            &home_dir,
+            &[(L_WS, "hpw-rexa-threads-abc1"), (L_WS_LABEL, "REXA Threads"), (L_TAB, "hpw-abc1-t"), (L_TAB_LABEL, "t-0001")],
+        );
+        let rec = thread::allocate(&project, |t| {
+            t.title = "Headless retry".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Open;
+            t.workspace_id = "hpw-rexa-threads-abc1".into();
+            t.tab_id = "hpw-abc1-t".into();
+            t.pane_id = term.name.clone();
+            t.cwd = home_dir.clone();
+        })
+        .unwrap();
+
+        let herdr = Core::new("hc", "", &app);
+        let panes = herdr.pane_list().unwrap();
+        let mut cache = ThreadCache::new();
+        let mut attempts = HashMap::new();
+        let t0 = jiff::Timestamp::from_second(1_700_000_000).unwrap();
+
+        // First attempt fails (`space.new` refused) and records backoff.
+        let out1 = attach_headless_threads(&project, &herdr, &app, &panes, &mut cache, &mut attempts, t0);
+        assert!(out1.attached.is_empty());
+        assert_eq!(app.calls.borrow().iter().filter(|c| c.contains("space.new")).count(), 1);
+        assert_eq!(attempts.get(&format!("{}\0{}", project.slug, rec.id)).map(|a| a.attempts), Some(1));
+
+        // Immediate retry within cooldown is skipped (no tight loop).
+        let t1 = jiff::Timestamp::from_second(1_700_000_030).unwrap();
+        let out2 = attach_headless_threads(&project, &herdr, &app, &panes, &mut cache, &mut attempts, t1);
+        assert!(out2.attached.is_empty());
+        assert_eq!(app.calls.borrow().iter().filter(|c| c.contains("space.new")).count(), 1);
+
+        // After cooldown elapses and app recovers, retry succeeds.
+        *app.refuse.borrow_mut() = None;
+        let t2 = jiff::Timestamp::from_second(1_700_000_200).unwrap();
+        let out3 = attach_headless_threads(&project, &herdr, &app, &panes, &mut cache, &mut attempts, t2);
+        assert_eq!(out3.attached.len(), 1);
+        assert!(attempts.is_empty(), "successful attach clears backoff entry");
     }
 }

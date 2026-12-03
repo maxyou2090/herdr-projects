@@ -1284,6 +1284,14 @@ pub fn should_prune_inbox_done(last: Option<jiff::Timestamp>, now: jiff::Timesta
     last.is_none_or(|then| now.as_second() - then.as_second() >= INBOX_PRUNE_INTERVAL_SECS)
 }
 
+/// Per-thread retry backoff for attaching headless (`hpw-*`) threads to
+/// `herdr-app` once the app window is running again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadlessAttachAttempt {
+    pub attempts: u32,
+    pub last_attempt: jiff::Timestamp,
+}
+
 /// What the ticker process remembers between ticks (not persisted).
 pub struct Memory {
     pub started: jiff::Timestamp,
@@ -1307,6 +1315,8 @@ pub struct Memory {
     pub space_checks: std::collections::HashMap<String, SpaceCheck>,
     /// project slug -> last `inbox::prune_done` timestamp.
     pub last_inbox_prune: std::collections::HashMap<String, jiff::Timestamp>,
+    /// `"{slug}\0{thread_id}"` -> backoff state for failed headless-thread attach attempts.
+    pub headless_attach: std::collections::HashMap<String, HeadlessAttachAttempt>,
 }
 
 impl Memory {
@@ -1324,6 +1334,7 @@ impl Memory {
             network_screen: Default::default(),
             space_checks: Default::default(),
             last_inbox_prune: Default::default(),
+            headless_attach: Default::default(),
         }
     }
 

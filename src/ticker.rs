@@ -2610,6 +2610,23 @@ fn tick_slow(
         Ok(_) => {}
         Err(error) => errors.push(error.context("archiving items of resolved threads")),
     }
+    // Self-healing: attach live headless-fallback (`hpw-*`) open threads into
+    // `herdr-app` once the app window is running again. Runs before
+    // `close_empty_with` so a newly created/reused thread Space is seen as in use.
+    timings.stage(slug, "attach_headless");
+    let attached = crate::spaces::attach_headless_threads(
+        project,
+        &herdr,
+        ctx.runner,
+        &seen.panes,
+        thread_cache,
+        &mut memory.headless_attach,
+        now,
+    );
+    for item in &attached.attached {
+        log.line(&format!("{}: attached headless thread {} to Space {}", project.slug, item.thread_id, item.space_id));
+    }
+    errors.extend(attached.errors);
     // Orphan home Spaces and the thread Space once empty. Throttled to run when
     // the open thread count changed, the previous check closed a Space, or 5
     // minutes have elapsed. Refresh the held view at most once per round when
