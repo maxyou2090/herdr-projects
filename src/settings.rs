@@ -11,13 +11,14 @@ use crate::paths::Ctx;
 use crate::project::{self, Project, Settings};
 
 /// The keys `set` accepts, with what they hold.
-pub const KEYS: [(&str, &str); 10] = [
+pub const KEYS: [(&str, &str); 11] = [
     ("name", "text"),
     ("coordinator_profile", "profile name"),
     ("thread_profile", "profile name"),
     ("auto_resolve_days", "number (0 = never)"),
     ("auto_resolve_nopr", "15m, 30m or off"),
     ("nudge", "true/false"),
+    ("auto_resume_network", "true/false"),
     ("coordinator_turn_limit", "10m, 5m or off"),
     ("base", "git ref a worktree thread starts from"),
     ("repos.add", "PATH"),
@@ -93,7 +94,7 @@ pub fn set_in(text: &str, key: &str, value: &str) -> Result<String> {
             let n: i64 = value.parse().ok().filter(|n: &i64| *n >= 0 && *n <= 1000).with_context(|| format!("`{value}` is not a number from 0 to 1000"))?;
             doc[key] = toml_edit::value(n);
         }
-        "nudge" => doc[key] = toml_edit::value(parse_bool(value)?),
+        "nudge" | "auto_resume_network" => doc[key] = toml_edit::value(parse_bool(value)?),
         "auto_resolve_nopr" => {
             let window = crate::project::NoprWindow::parse(value).map_err(|why| anyhow::anyhow!(why))?;
             doc[key] = toml_edit::value(window.text());
@@ -303,6 +304,15 @@ mod tests {
         assert_eq!(project::parse_project_md(&set_in(&based, "base", "origin/main").unwrap()).unwrap().0.base, "origin/main", "set again in place");
         assert!(set_in(MD, "base", "").is_err(), "an empty base is refused, not written");
         assert!(set_in(MD, "base", "port herdr core").is_err(), "a git ref has no whitespace");
+        // `auto_resume_network` defaults to true and accepts on/true and off/false.
+        assert!(project::parse_project_md(MD).unwrap().0.auto_resume_network);
+        let net_off = set_in(MD, "auto_resume_network", "off").unwrap();
+        assert!(!project::parse_project_md(&net_off).unwrap().0.auto_resume_network);
+        let net_on = set_in(&net_off, "auto_resume_network", "on").unwrap();
+        assert!(project::parse_project_md(&net_on).unwrap().0.auto_resume_network);
+        let net_false = set_in(&net_on, "auto_resume_network", "false").unwrap();
+        assert!(!project::parse_project_md(&net_false).unwrap().0.auto_resume_network);
+        assert!(set_in(MD, "auto_resume_network", "maybe").is_err());
     }
 
     #[test]

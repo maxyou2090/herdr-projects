@@ -1293,18 +1293,22 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
     let mut unreachable = Vec::new();
     let mut sessions = Sessions::new(ctx);
     let mut thread_cache = steps::ThreadCache::new();
+    let mut net_probe = steps::NetProbe::default_probe();
     for slug in project::list_slugs(&ctx.root) {
         timings.stage(&slug, "load");
         let Ok(project) = Project::load(&ctx.root, &slug) else {
             continue;
         };
-        match tick_cheap(ctx, &project, &mut sessions, memory, &mut thread_cache, timings) {
+        match tick_cheap(ctx, &project, &mut sessions, memory, &mut thread_cache, &mut net_probe, timings) {
             Ok(Some(seen)) => {
                 if let Some(line) = update_held_log(memory, &slug, &seen.nudge_held, jiff::Timestamp::now()) {
                     log.line(&line);
                 }
                 for error in &seen.nudge_errors {
                     log.line(&format!("{slug}: {error:#}"));
+                }
+                for note in &seen.notes {
+                    log.line(&format!("{slug}: {note}"));
                 }
                 for fixed in &seen.repaired {
                     log.line(&format!("{slug}: lane {}'s coordinator repaired on pane {}: {}", fixed.lane, fixed.pane, fixed.why));
@@ -1634,9 +1638,12 @@ pub struct Seen {
     /// verdict on one lane cannot hide behind another lane's delivery (§12
     /// commit 3, the shape of the 2026-10-18 stall).
     nudge_held: std::collections::BTreeMap<String, String>,
-    /// Non-fatal per-lane nudge errors logged in `tick_with` without skipping
-    /// this project's `tick_slow`.
+    /// Non-fatal per-lane nudge and auto-resume errors logged in `tick_with`
+    /// without skipping this project's `tick_slow`.
     nudge_errors: Vec<anyhow::Error>,
+    /// Informational lines from nudge/auto-resume (e.g. agy survey dismissal,
+    /// automatic network-error recovery) written to `.ticker.log`.
+    notes: Vec<String>,
     /// lane id -> one line about a coordinator whose recorded terminal is gone
     /// and whose agent could not be found either, for the `coordinator` item.
     lost_coordinators: std::collections::BTreeMap<String, String>,
@@ -1749,7 +1756,8 @@ pub fn tick_project_with(ctx: &Ctx, project: &Project, memory: &mut Memory) -> R
     let mut timings = Timings::off();
     let mut sessions = Sessions::new(ctx);
     let mut thread_cache = steps::ThreadCache::new();
-    match tick_cheap(ctx, project, &mut sessions, memory, &mut thread_cache, &mut timings)? {
+    let mut net_probe = steps::NetProbe::default_probe();
+    match tick_cheap(ctx, project, &mut sessions, memory, &mut thread_cache, &mut net_probe, &mut timings)? {
         Some(seen) => {
             sessions.prune_progress(&ctx.root);
             match tick_slow(ctx, project, &seen, memory, &mut thread_cache, &Log::at(std::env::temp_dir().join("hp-test-tick.log")), &mut timings).into_iter().next() {
@@ -2199,18 +2207,20 @@ fn should_save_cheap_state(before: &steps::State, after: &steps::State, now: jif
 /// changed or at least [`TICK_AT_FLUSH_SECS`] elapsed since the last persisted
 /// `tick_at`. `hp context` runs in another process, so the persisted state is
 /// the only place the two meet.
+#[allow(clippy::too_many_arguments)]
 fn tick_cheap(
     ctx: &Ctx,
     project: &Project,
     sessions: &mut Sessions,
     memory: &mut Memory,
     thread_cache: &mut steps::ThreadCache,
+    net_probe: &mut steps::NetProbe<'_>,
     timings: &mut Timings,
 ) -> Result<Option<Seen>> {
     timings.stage(&project.slug, "state");
     let mut state = steps::load_state(project);
     let before = state.clone();
-    let result = tick_cheap_body(ctx, project, sessions, memory, thread_cache, &mut state, timings);
+    let result = tick_cheap_body(ctx, project, sessions, memory, thread_cache, &mut state, net_probe, timings);
     let now = jiff::Timestamp::now();
     let should_save = should_save_cheap_state(&before, &state, now);
     if should_save {
@@ -2227,6 +2237,7 @@ fn tick_cheap(
 /// Returns `Ok(None)` when the project's session cannot be reached, or it has
 /// no record and no agent works in its folder: then no state is read, so
 /// nothing is ever reported as gone.
+#[allow(clippy::too_many_arguments)]
 fn tick_cheap_body(
     ctx: &Ctx,
     project: &Project,
@@ -2234,6 +2245,7 @@ fn tick_cheap_body(
     memory: &mut Memory,
     thread_cache: &mut steps::ThreadCache,
     state: &mut steps::State,
+    net_probe: &mut steps::NetProbe<'_>,
     timings: &mut Timings,
 ) -> Result<Option<Seen>> {
     let recorded = project.coordinator();
@@ -2377,6 +2389,7 @@ fn tick_cheap_body(
     // a coordinator reads: `hp context` is (see `steps::held_note`).
     let mut nudge_held: std::collections::BTreeMap<String, String> = Default::default();
     let mut nudge_errors: Vec<anyhow::Error> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     timings.stage(slug, "nudge");
     if let Ok((settings, _)) = project.read_project_md() {
         let now = jiff::Timestamp::now();
@@ -2389,7 +2402,7 @@ fn tick_cheap_body(
             // reporting `working`, `steps::nudge` only reads its screen when
             // inbox items are actually waiting to check for a background timer.
             let target = targets.get(&lane).or_else(|| agy_timer_targets.get(&lane)).copied();
-            match steps::nudge(project, state, &settings, &herdr, &lane, target, now) {
+            match steps::nudge_with_notes(project, state, &settings, &herdr, &lane, target, now, &mut notes) {
                 Ok(steps::NudgeOutcome::Delivered) | Ok(steps::NudgeOutcome::Quiet) => state.released(&lane),
                 Ok(steps::NudgeOutcome::Held(why)) => {
                     // "No coordinator is idle enough" is the wrong reason when
@@ -2406,6 +2419,23 @@ fn tick_cheap_body(
                 }
             }
         }
+        timings.stage(slug, "auto_resume");
+        let open_now = thread_cache.open(project);
+        let resumed = steps::auto_resume_network(
+            project,
+            state,
+            &settings,
+            &herdr,
+            &open_now,
+            &coordinators,
+            &agents,
+            &panes,
+            memory,
+            net_probe,
+            now,
+        );
+        notes.extend(resumed.notes);
+        nudge_errors.extend(resumed.errors);
     }
 
     match first_error {
@@ -2420,6 +2450,7 @@ fn tick_cheap_body(
             session_lost: recorded_panes >= 2 && missing_panes == recorded_panes,
             nudge_held,
             nudge_errors,
+            notes,
             interrupted,
             lost_coordinators: repair.lost,
             repaired: repair.fixed,

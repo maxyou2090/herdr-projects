@@ -149,6 +149,9 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "nopr_is_off")]
     pub auto_resolve_nopr: NoprWindow,
     pub nudge: bool,
+    /// Automatically resume open threads and mid-turn coordinators interrupted
+    /// by a transient network error once connectivity returns (default: true).
+    pub auto_resume_network: bool,
     /// How far into one turn of the project's own coordinator the ticker starts
     /// judging it (`10m`, `5m`, `off`); a turn is only stopped when it has
     /// stopped moving, never for its length. See [`TurnLimit`].
@@ -361,6 +364,7 @@ impl Default for Settings {
             // empty for ten seconds, because on herdr 0.9.1 a prompt merges with
             // half-typed text (docs/history/herdr-notes-herdr1.md, stage 2).
             nudge: true,
+            auto_resume_network: true,
             coordinator_turn_limit: TurnLimit::default(),
             base: String::new(),
             repos: Vec::new(),

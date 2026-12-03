@@ -361,6 +361,37 @@ fn is_agy_active_turn_line(line: &[char]) -> bool {
         || status_lower.starts_with("working…")
 }
 
+/// True when `screen` shows `agy`'s bottom CLI feedback survey banner blocking
+/// the normal bordered `>` input box:
+///
+/// ```text
+///  How's the CLI experience so far? Help us improve:
+///  [1] Good  [2] Fine  [3] Bad  [0] Skip
+///
+/// ? for shortcuts    auto · Gemini 4 Neon · medium
+/// ```
+///
+/// When this banner is visible, [`check`] returns [`Draft::Unknown`] and holds
+/// nudges/auto-resume indefinitely; sending key `"0"` skips it and restores the
+/// `>` input box. Requires that the normal bordered `agy` input box is NOT
+/// already visible, so `"0"` is never sent into a restored prompt box.
+pub fn is_agy_feedback_survey(screen: &str) -> bool {
+    let lines = strip(screen);
+    if agy_box_bounds(&lines).is_some() {
+        return false;
+    }
+    let bottom: Vec<String> = lines
+        .iter()
+        .rev()
+        .map(|l| text(l))
+        .filter(|t| !t.trim().is_empty())
+        .take(8)
+        .collect();
+    let has_question = bottom.iter().any(|l| l.contains("How's the CLI experience so far?"));
+    let has_skip = bottom.iter().any(|l| l.contains("[0] Skip"));
+    has_question && has_skip
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,5 +782,52 @@ mod tests {
 auto · Gemini 4 Neon · medium · 1 task(s) · /tasks
 ";
         assert!(!is_agy_idle_with_background_timer(no_shortcuts));
+    }
+
+    #[test]
+    fn agy_feedback_survey_detector_matches_t1p0_and_rejects_t20c_and_normal_boxes() {
+        // Exact captured `t1p0` feedback survey banner blocking the prompt box.
+        let t1p0_survey = "\
+ How's the CLI experience so far? Help us improve:
+ [1] Good  [2] Fine  [3] Bad  [0] Skip
+
+? for shortcuts    auto · Gemini 4 Neon · medium
+";
+        assert_eq!(check("agy", t1p0_survey), Draft::Unknown);
+        assert!(is_agy_feedback_survey(t1p0_survey));
+
+        // Survey banner with preceding transcript lines still matches.
+        let t1p0_with_output = format!("Done with the previous turn.\n\n{t1p0_survey}");
+        assert!(is_agy_feedback_survey(&t1p0_with_output));
+
+        // Exact captured `t20c` network error screen has the normal `>` box => Empty, NOT survey.
+        let t20c_network_err = "\
+⚠ There was a network issue connecting to the server, please try again.
+Error ID: fda4d8bc-5638-4d31-8ab2-c9d8196b2598-96
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium
+";
+        assert_eq!(check("agy", t20c_network_err), Draft::Empty);
+        assert!(!is_agy_feedback_survey(t20c_network_err));
+
+        // Normal idle screen => false.
+        assert!(!is_agy_feedback_survey(&fixture("real-agy-idle.txt")));
+
+        // Transcript quoting the survey text above an already-restored `>` box => false
+        // (must never send "0" into an open input box).
+        let restored_box = format!(
+            " How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n{}",
+            fixture("real-agy-idle.txt")
+        );
+        assert_eq!(check("agy", &restored_box), Draft::Empty);
+        assert!(!is_agy_feedback_survey(&restored_box));
+
+        // Missing `[0] Skip` => false.
+        assert!(!is_agy_feedback_survey(" How's the CLI experience so far? Help us improve:\n"));
+        // Missing question => false.
+        assert!(!is_agy_feedback_survey(" [1] Good  [2] Fine  [3] Bad  [0] Skip\n"));
     }
 }
