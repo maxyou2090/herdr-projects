@@ -28,6 +28,7 @@ mod rename;
 mod routine;
 mod runner;
 mod safety;
+mod skill;
 mod skills;
 mod settings;
 mod labels;

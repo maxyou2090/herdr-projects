@@ -312,6 +312,26 @@ fn report(
         check(&mut out, ok, "command", detail);
     }
 
+    {
+        let drift = crate::skill::check_drift();
+        if drift.is_empty() {
+            check(&mut out, Some(true), "skill", "COORDINATOR.md matches CLI".into());
+        } else {
+            let preview: Vec<&str> = drift.iter().take(3).map(String::as_str).collect();
+            let more = if drift.len() > 3 { format!(" (+{} more)", drift.len() - 3) } else { String::new() };
+            check(
+                &mut out,
+                None,
+                "skill",
+                format!(
+                    "COORDINATOR.md is missing {} CLI item(s): {}{more}; run `hp skill --check`",
+                    drift.len(),
+                    preview.join(", ")
+                ),
+            );
+        }
+    }
+
     match paths::resolve_session(session, env) {
         Ok(found) => {
             let reachable = Core::new(&bin, &found.socket, runner).reachable();

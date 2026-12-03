@@ -2,7 +2,11 @@ use std::io::IsTerminal as _;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+
+pub fn command() -> clap::Command {
+    Cli::command()
+}
 
 use crate::coordinator::{self, OpenOptions};
 use crate::paths::{self, Ctx, Env, SessionFlags};
@@ -125,6 +129,9 @@ enum Command {
         /// Print only what waits on a person, across every project: the `Waiting on you` and `Ready for review` threads with how long they have waited, and each project's unhandled inbox items. Read only: nothing is marked seen
         #[arg(long)]
         needs_you: bool,
+        /// Machine-readable JSON summary of projects, lanes, threads, and unhandled inbox items (read only)
+        #[arg(long)]
+        json: bool,
         /// Wait for Enter before exiting (only when on a terminal; for a person running it by hand)
         #[arg(long)]
         wait: bool,
@@ -187,8 +194,12 @@ enum Command {
         #[command(subcommand)]
         command: SafetyCommand,
     },
-    /// Print the coordinator skill
-    Skill,
+    /// Print the coordinator skill, or check it against the CLI with --check
+    Skill {
+        /// Check that CLI subcommands and notable flags are documented in skill/COORDINATOR.md
+        #[arg(long)]
+        check: bool,
+    },
     /// Check the setup: versions, tools, root, ticker and each project's files and session
     Doctor {
         /// Repair what can be repaired: priming files, uploads/, stale binary paths
@@ -310,6 +321,23 @@ enum TaskCommand {
         #[arg(long, value_name = "LANE")]
         lane: Option<String>,
     },
+    /// Set, append to, or clear the indented notes under a task
+    Notes {
+        slug: String,
+        title: String,
+        /// Replace the task's notes with TEXT (a literal \n starts another line)
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["append", "clear"], required_unless_present_any = ["append", "clear"])]
+        set: Option<String>,
+        /// Append TEXT as new indented note line(s) under the task (a literal \n starts another line)
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["set", "clear"], required_unless_present_any = ["set", "clear"])]
+        append: Option<String>,
+        /// Remove all indented notes under the task
+        #[arg(long, conflicts_with_all = ["set", "append"], required_unless_present_any = ["set", "append"])]
+        clear: bool,
+        /// Operate as this lane (by id, name or label) instead of the caller's own
+        #[arg(long, value_name = "LANE")]
+        lane: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -317,17 +345,41 @@ enum InboxCommand {
     /// Move handled items to inbox/done/
     Done {
         slug: String,
-        #[arg(value_name = "ITEM_ID", required_unless_present_any = ["all", "all_lanes"])]
+        #[arg(value_name = "ITEM_ID", required_unless_present_any = ["all", "all_lanes", "seen"])]
         ids: Vec<String>,
         /// Archive unhandled items in the caller's lane (or `--lane`)
-        #[arg(long, conflicts_with = "ids")]
+        #[arg(long, conflicts_with_all = ["ids", "seen"])]
         all: bool,
+        /// Archive unhandled items already rendered in the last `hp context` for this lane (or `--lane`)
+        #[arg(long, conflicts_with_all = ["ids", "all", "all_lanes"])]
+        seen: bool,
         /// Archive unhandled items of this lane (by id, name or label) instead of the caller's own
-        #[arg(long, value_name = "LANE", requires = "all", conflicts_with_all = ["ids", "all_lanes"])]
+        #[arg(long, value_name = "LANE", conflicts_with_all = ["ids", "all_lanes"])]
         lane: Option<String>,
         /// Archive unhandled items across every lane
-        #[arg(long, conflicts_with = "ids")]
+        #[arg(long, conflicts_with_all = ["ids", "seen"])]
         all_lanes: bool,
+    },
+    /// Show the full metadata and body of one inbox item (unhandled or done; read only)
+    Show {
+        slug: String,
+        /// The inbox item id
+        id: String,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reply to a handoff inbox item (writes a reply handoff with `in_reply_to` and archives the original)
+    Reply {
+        slug: String,
+        /// The inbox item id to reply to
+        id: String,
+        /// The reply body; `-` reads standard input
+        #[arg(long, value_name = "FILE", conflicts_with = "text", required_unless_present = "text")]
+        text_file: Option<String>,
+        /// Inline reply body text
+        #[arg(long, value_name = "TEXT", conflicts_with = "text_file", required_unless_present = "text_file")]
+        text: Option<String>,
     },
 }
 
@@ -395,8 +447,11 @@ enum LaneCommand {
         #[arg(long, value_name = "TOPIC")]
         subject: String,
         /// The message body; `-` reads standard input
-        #[arg(long, value_name = "FILE")]
-        text_file: String,
+        #[arg(long, value_name = "FILE", conflicts_with = "text", required_unless_present = "text")]
+        text_file: Option<String>,
+        /// Inline message body text
+        #[arg(long, value_name = "TEXT", conflicts_with = "text_file", required_unless_present = "text_file")]
+        text: Option<String>,
     },
 }
 
@@ -950,18 +1005,46 @@ pub fn run() -> Result<()> {
             coordinator::context(&ctx, &slug, &coordinator::ContextOptions { peek, full, sections })
         }
         Command::Assignable { slug, check } => crate::assign::run(&ctx, &slug, check.as_deref()),
-        Command::Overview { slug, all, needs_you, wait } => overview::run(&ctx, slug.as_deref(), all, wait, needs_you),
+        Command::Overview { slug, all, needs_you, json, wait } => overview::run(&ctx, slug.as_deref(), all, wait, needs_you, json),
         Command::Inbox { command } => match command {
-            InboxCommand::Done { slug, ids, all, lane, all_lanes } => {
+            InboxCommand::Done { slug, ids, all, seen, lane, all_lanes } => {
+                if !all && !seen && lane.is_some() {
+                    bail!("--lane requires --all or --seen");
+                }
                 let project = Project::load(&ctx.root, &slug)?;
-                let archive_all = all || all_lanes;
-                let target_lane = if archive_all {
-                    resolve_inbox_done_lane(&ctx, &project, lane.as_deref(), all_lanes)?
+                let moved = if seen {
+                    let target_lane = resolve_inbox_done_lane(&ctx, &project, lane.as_deref(), false)?;
+                    inbox::done_seen(&project, target_lane.as_deref())?
                 } else {
-                    None
+                    let archive_all = all || all_lanes;
+                    let target_lane = if archive_all {
+                        resolve_inbox_done_lane(&ctx, &project, lane.as_deref(), all_lanes)?
+                    } else {
+                        None
+                    };
+                    inbox::done_in(&project, &ids, archive_all, target_lane.as_deref())?
                 };
-                let moved = inbox::done_in(&project, &ids, archive_all, target_lane.as_deref())?;
                 println!("{moved} item(s) moved to inbox/done");
+                Ok(())
+            }
+            InboxCommand::Show { slug, id, json } => {
+                let project = Project::load(&ctx.root, &slug)?;
+                let (item, status) = inbox::load_item(&project, &id)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&inbox::show_json(&item, status))?);
+                } else {
+                    print!("{}", inbox::show_text(&item, status));
+                }
+                Ok(())
+            }
+            InboxCommand::Reply { slug, id, text_file, text } => {
+                let body = match (text_file.as_deref(), text) {
+                    (Some(file), _) => read_text(file)?,
+                    (None, Some(inline)) => inline,
+                    (None, None) => bail!("pass --text-file <file> or --text <text>"),
+                };
+                let (reply_id, target_slug) = coordinator::reply_handoff(&ctx, &slug, &id, &body)?;
+                println!("replied with handoff {reply_id} in `{target_slug}` (archived {id})");
                 Ok(())
             }
         },
@@ -1008,6 +1091,21 @@ pub fn run() -> Result<()> {
                 println!("{}", crate::tasks::record_thread(&project, &title, &options, lane.as_deref())?);
                 Ok(())
             }
+            TaskCommand::Notes { slug, title, set, append, clear, lane } => {
+                let project = Project::load(&ctx.root, &slug)?;
+                let lane = resolve_task_lane(&ctx, &project, lane.as_deref())?;
+                let change = if clear {
+                    crate::tasks::NotesChange::Clear
+                } else if let Some(text) = set.as_deref() {
+                    crate::tasks::NotesChange::Set(text)
+                } else if let Some(text) = append.as_deref() {
+                    crate::tasks::NotesChange::Append(text)
+                } else {
+                    bail!("pass --set <text>, --append <text>, or --clear");
+                };
+                println!("{}", crate::tasks::notes(&project, &title, change, lane.as_deref())?);
+                Ok(())
+            }
         },
         Command::Lane { command } => match command {
             LaneCommand::List { slug, json } => lanes::lane_list(&ctx, &slug, json),
@@ -1028,9 +1126,13 @@ pub fn run() -> Result<()> {
                 let project = lanes::project_for_command(&ctx, &lane, project.as_deref())?;
                 lanes::lane_open(&ctx, &project, &lane)
             }
-            LaneCommand::Send { project, lane, subject, text_file } => {
-                let text = read_text(&text_file)?;
-                let id = coordinator::send_handoff(&ctx, &project, lane.as_deref(), &subject, &text)?;
+            LaneCommand::Send { project, lane, subject, text_file, text } => {
+                let body = match (text_file.as_deref(), text) {
+                    (Some(file), _) => read_text(file)?,
+                    (None, Some(inline)) => inline,
+                    (None, None) => bail!("pass --text-file <file> or --text <text>"),
+                };
+                let id = coordinator::send_handoff(&ctx, &project, lane.as_deref(), &subject, &body)?;
                 println!("queued handoff {id} in `{project}`");
                 Ok(())
             }
@@ -1146,12 +1248,15 @@ pub fn run() -> Result<()> {
             SafetyCommand::Yolo { target, state } => crate::safety::set_cli(&ctx, &target, "yolo", &[state]),
             SafetyCommand::Set { target, key, value } => crate::safety::set_cli(&ctx, &target, &key, &value),
         },
-        Command::Skill => {
+        Command::Skill { check } => {
+            if check {
+                return crate::skill::run_check();
+            }
             // The version is the first line so a coordinator that read this text
             // in an earlier turn can tell it holds an old copy: `context` prints
             // the same string on its `Skill:` line every turn.
             println!("Skill version {}", crate::VERSION);
-            print!("{}", include_str!("../skill/COORDINATOR.md"));
+            print!("{}", crate::skill::COORDINATOR_SKILL);
             // Every harness learns to report from this text; nothing is installed.
             let pane = crate::progress::current(ctx.env, ctx.runner).map(|p| p.pane_id);
             println!("\n## Progress\n\n{}", crate::progress::guidance(&crate::coordinator::current_prefix(&ctx.root)?, pane.as_deref()));
@@ -1279,9 +1384,33 @@ mod tests {
         assert!(matches!(
             send.command,
             Command::Lane {
-                command: LaneCommand::Send { ref project, ref lane, ref subject, ref text_file }
-            } if project == "demo" && lane.as_deref() == Some("books") && subject == "api" && text_file == "-"
+                command: LaneCommand::Send { ref project, ref lane, ref subject, ref text_file, ref text }
+            } if project == "demo" && lane.as_deref() == Some("books") && subject == "api" && text_file.as_deref() == Some("-") && text.is_none()
         ));
+        assert!(Cli::try_parse_from([
+            "hp", "lane", "send", "demo", "--subject", "api", "--text", "hello",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "hp", "lane", "send", "demo", "--subject", "api", "--text", "hello", "--text-file", "-",
+        ])
+        .is_err());
+
+        // `hp skill --check`, `hp overview --json`, `hp inbox show/reply/done --seen`, `hp task notes`
+        assert!(Cli::try_parse_from(["hp", "skill", "--check"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "overview", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "overview", "demo", "--json", "--needs-you"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "inbox", "show", "demo", "20261203T000000Z-handoff-x-1", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "inbox", "reply", "demo", "20261203T000000Z-handoff-x-1", "--text-file", "-"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "inbox", "reply", "demo", "20261203T000000Z-handoff-x-1", "--text", "ack"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--seen"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--seen", "--lane", "c-2"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "inbox", "done", "demo", "--seen", "--all"]).is_err());
+        assert!(Cli::try_parse_from(["hp", "task", "notes", "demo", "T", "--set", "line1"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "task", "notes", "demo", "T", "--append", "line2", "--lane", "c-2"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "task", "notes", "demo", "T", "--clear"]).is_ok());
+        assert!(Cli::try_parse_from(["hp", "task", "notes", "demo", "T"]).is_err());
+        assert!(Cli::try_parse_from(["hp", "task", "notes", "demo", "T", "--set", "a", "--clear"]).is_err());
 
         // `hp thread start --after ... --force`
         let start = Cli::try_parse_from([
