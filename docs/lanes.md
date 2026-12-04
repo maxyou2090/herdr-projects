@@ -590,18 +590,21 @@ The CLI keeps its shape: `hp` below is the printed prefix
   `another line: hp open <slug> --lane <name>` · `another coordinator on this
   line: hp open <slug> --new` — plus, when there is one, `closed lines can be
   reopened: hp lane open <id>`.
-- `--lane` with no value picks the line that has **no coordinator right now**:
-  **the default lane** when it has no live coordinator (close the tab, run it
-  again, and you are back on the line your tasks and threads are filed under),
-  else the lowest `coordinator<N>` lane that is open and idle, else the next new
-  one — the smallest N from 2 that no lane uses as its name or its label. **This
-  is the "open another coordinator" flag**: `hp open law --lane` twice gives two
-  coordinators (the default line, then `coordinator2`), a third call gives
-  `coordinator3`, and once the extra tab is closed the next call reuses that
-  empty line instead of adding one. A closed lane is never reopened this way
-  (`lane open` is), and when such a line exists the output says so:
-  `line coordinator2 (c-2) is closed; hp lane open c-2 reopens it`. A handle the
-  user chose is never automatic.
+- `--lane` with no value scans existing lanes in strict numeric order (`c-1` ->
+  `c-2` -> `c-3` -> ..., parsing the numeric suffix so `c-2` precedes `c-10`)
+  and picks the first slot that has **no live coordinator right now**:
+  - if that slot is currently `open`, it opens/starts it and resumes its saved
+    `agent_session`;
+  - if that slot is currently `closed`, it automatically reopens it in
+    `lanes.json` under `project.lock()` and clears its old `agent_session` /
+    `agent_session_kind` / `pane_id` so it starts a **fresh conversation**;
+  - only when every existing slot has a live coordinator does it create the next
+    sequential lane (`c-(N+1)`, with the smallest unused `coordinator<N>` handle
+    unless `--lane-name` sets a label).
+  **This is the "open another coordinator" flag**: `hp open law --lane` fills
+  slots sequentially without skipping closed lanes. Explicitly named
+  `hp open <slug> --lane <name|id>` keeps its existing behaviour (targets that
+  exact lane and refuses when closed).
 - `--lane <name>` that does not exist: create it (`c-<next>`), with
   `--lane-name` as its label if given, else the name as the label. Then open a
   coordinator for it — a new tab in the project's home Space when the default
@@ -728,7 +731,7 @@ do.
 
 | Command | Effect | 作用 |
 | --- | --- | --- |
-| `hp open <slug> --lane <name> [--lane-name <label>] [--profile P] [--new]` | Open or focus that lane's coordinator. A missing lane is created; an existing live one is focused. Without a name, `--lane` picks a line with no coordinator (the default line when idle, else the lowest idle `coordinator<N>`, else a new one); plain `open` focuses the default lane. | 打开或聚焦该 lane 的协调器：不存在就创建，存在且活着就聚焦。`--lane` 不带名字时选一条**现在没有协调器**的线（默认线空闲就用它，否则最低的空闲 `coordinator<N>`，都没有就新建）；不传 `--lane` 则聚焦默认 lane。 |
+| `hp open <slug> --lane <name> [--lane-name <label>] [--profile P] [--new]` | Open or focus that lane's coordinator. A missing lane is created; an existing live one is focused; an explicitly named closed lane is refused. Without a name, bare `--lane` scans existing slots in numeric order (`c-1` -> `c-2` -> ...) for the first without a live coordinator (resuming an open slot, or reopening a closed slot with a fresh session), creating the next lane only if all slots are live; plain `open` focuses the default lane. | 打开或聚焦该 lane 的协调器：不存在就创建，存在且活着就聚焦，显式指定已关闭 lane 时拒绝。不带名字的 `--lane` 按编号顺序（`c-1` -> `c-2` -> ...）选第一个没有运行中协调器的槽位（open 槽续接原会话，closed 槽自动重新打开并清空旧会话开新对话），仅在所有槽位都在运行时新建下一条；不传 `--lane` 则聚焦默认 lane。 |
 | `hp lane adopt <lane> [--project <slug>]` | Claim **the terminal this command runs in** as lane `<lane>`'s coordinator (reads `HC_TERMINAL_ID`, `HC_SESSION` and the agent session). For a tab the user started by hand. | 把**当前终端** 认领为 lane 的协调器（读 `HC_TERMINAL_ID`、`HC_SESSION` 和 agent session），用于用户手动开 tab 起 agent。 |
 | `hp lane list <slug> [--json]` | Every lane with the rule each live pane matched, thread and inbox counts, `last_active`, and `closed` lanes. | 列出所有 lane，含每个 live pane 命中的解析规则、线程数与 inbox 数、`last_active`，以及已 closed 的 lane。 |
 | `hp lane assign <lane> <pane> [--project <slug>]` | The explicit handover: point the lane (and its threads) at another coordinator pane. The **only** thing that moves ownership. | 显式接手：把该 lane 及其线程交给另一个协调器 pane。这是**唯一**会转移归属的命令。 |

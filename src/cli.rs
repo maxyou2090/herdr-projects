@@ -82,11 +82,12 @@ enum Command {
         /// Open or focus this lane's coordinator. `--lane <name>` names the
         /// line: created when it does not exist, focused when its coordinator
         /// runs, refused when it is closed (`lane open <id>` reopens it).
-        /// Without a name (`--lane`) it picks a line nobody coordinates right
-        /// now: the default lane when it is idle, else the lowest open
-        /// `coordinator<N>` line that has none, else a new `coordinator<N>` —
-        /// so running it twice gives two coordinators, while plain `open`
-        /// (no `--lane`) focuses the one that runs
+        /// Without a name (`--lane`) it picks the first slot in numeric order
+        /// (`c-1`, `c-2`, `c-3`, ...) with no live coordinator — resuming an
+        /// open slot's saved session, or reopening a closed slot with a fresh
+        /// conversation — and creates the next sequential lane only when every
+        /// existing slot is live. Plain `open` (no `--lane`) focuses the
+        /// default lane's coordinator
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
         lane: Option<String>,
         /// The display label when --lane creates a new lane (default: the name)
