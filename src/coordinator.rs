@@ -940,34 +940,47 @@ fn open_target(project: &Project, options: &OpenOptions, agents: &[Agent]) -> Re
     Ok((registry, lane))
 }
 
-/// `--lane` with no name: pick the line that has no coordinator right now, so
-/// the bare flag never starts a second one beside a running coordinator (plain
-/// `open` is the command that focuses).
+/// `--lane` with no name: pick the first lane slot in strict numeric order
+/// (`c-1` -> `c-2` -> `c-3` -> ...) that does not currently have a live running
+/// coordinator terminal, so the bare flag never starts a second one beside a
+/// running coordinator (plain `open` is the command that focuses).
 ///
-/// 1. The **default lane**, when it has no live coordinator. The everyday loop
-///    is "open it, close the tab, open it again", and the tasks and threads are
-///    filed under the default lane: a fresh `coordinator2` beside them would
-///    leave the new coordinator blind to all of it.
-/// 2. Else the lowest-numbered automatic lane (`coordinator<N>`) that has no
-///    live coordinator: a lane can be closed but never deleted, so "a new one
-///    every time" would fill `lane list` forever. This is the "open another
-///    coordinator" case: the default line is busy, so the next free (or the
-///    next new) `coordinator<N>` line is used.
-/// 3. Else a new lane: the smallest N from 2 that no lane uses as its `name` or
-///    its `label`, so a lane the user named by hand is never shadowed. Both name
-///    and label are that handle (unless `--lane-name` says otherwise).
-///
-/// So `hdlnew <slug>` twice really does give two coordinators, and once the
-/// extra tab is closed the third call reuses that lane instead of adding one.
-/// A closed lane is never reopened here — `lane open` is how it is undone —
-/// and `closed_lines_note` says so out loud.
+/// 1. Sort existing lanes by numeric lane number (`c-1`, `c-2`, ..., `c-10`).
+/// 2. Pick the first slot without a live coordinator:
+///    - If that slot is currently `open`, return it as-is so `open` resumes its
+///      saved `agent_session`.
+///    - If that slot is currently `closed`, automatically reopen it in
+///      `lanes.json` under `project.lock()` and clear its old `agent_session` /
+///      `agent_session_kind` / `pane_id` so it starts a fresh conversation.
+/// 3. Only if every existing lane slot has a live running coordinator, create
+///    the next sequential lane via `Registry::create` (using the smallest
+///    unused `coordinator<N>` handle, unless `--lane-name` sets a label).
 ///
 /// Under the project lock, like every other registry write.
 fn auto_lane(project: &Project, options: &OpenOptions, agents: &[Agent]) -> Result<(crate::lanes::Registry, crate::lanes::Lane)> {
     let _lock = project.lock()?;
     let mut registry = crate::lanes::Registry::load(project)
         .with_context(|| format!("could not read {}", crate::lanes::registry_path(project).display()))?;
-    if let Some(lane) = reusable_lane(&registry, project, agents).cloned() {
+    if let Some(index) = reusable_lane_index(&registry, project, agents) {
+        if !registry.lanes[index].is_open() {
+            let lane = &mut registry.lanes[index];
+            lane.status = crate::lanes::Status::Open;
+            lane.closed.clear();
+            lane.agent_session.clear();
+            lane.agent_session_kind.clear();
+            lane.pane_id.clear();
+            let lane_id = lane.id.clone();
+            let is_default = registry.is_default(&lane_id);
+            registry.save(project)?;
+            if is_default && project.coordinator_path().exists() {
+                let _ = project.update_coordinator_locked(|c| {
+                    c.pane_id.clear();
+                    c.agent_session.clear();
+                    c.agent_session_kind.clear();
+                });
+            }
+        }
+        let lane = registry.lanes[index].clone();
         return Ok((registry, lane));
     }
     let handle = free_lane_handle(&registry);
@@ -978,44 +991,30 @@ fn auto_lane(project: &Project, options: &OpenOptions, agents: &[Agent]) -> Resu
     Ok((registry, lane))
 }
 
-/// The lane a bare `--lane` reopens instead of making one (see [`auto_lane`] for
-/// the order). "No live coordinator" is `resolve` (§5.2) — the same answer the
-/// running branch uses, so the two never disagree. A closed lane is never
-/// reused: closing is the user's decision, and `lane open` is how it is undone.
-/// A name the user chose is never automatic, so it never matches step 2.
-fn reusable_lane<'a>(registry: &'a crate::lanes::Registry, project: &Project, agents: &[Agent]) -> Option<&'a crate::lanes::Lane> {
+/// Index of the first lane slot in strict numeric order (`c-1`, `c-2`, ...,
+/// `c-10`) that has no live coordinator. "No live coordinator" is `resolve`
+/// (§5.2) — the same answer the running branch uses, so the two never disagree.
+fn reusable_lane_index(registry: &crate::lanes::Registry, project: &Project, agents: &[Agent]) -> Option<usize> {
     let home = crate::lanes::project_home(project);
     let live: Vec<String> = agents
         .iter()
         .filter_map(|agent| crate::lanes::resolve(registry, agent, &home, &project.slug).lane_id().map(str::to_string))
         .collect();
-    // 1. The default line: where the tasks and threads live.
-    if let Some(lane) = registry.get(&registry.default)
-        && free_for_reuse(lane, &live)
-    {
-        return Some(lane);
-    }
-    // 2. The lowest-numbered automatic line nobody is running.
-    registry
-        .lanes
-        .iter()
-        .filter(|lane| free_for_reuse(lane, &live))
-        .filter_map(|lane| auto_lane_number(&lane.name).map(|n| (n, lane)))
-        .min_by_key(|(n, _)| *n)
-        .map(|(_, lane)| lane)
+    let mut order: Vec<usize> = (0..registry.lanes.len()).collect();
+    order.sort_by(|&a, &b| {
+        let la = &registry.lanes[a];
+        let lb = &registry.lanes[b];
+        lane_id_number(&la.id)
+            .unwrap_or(u32::MAX)
+            .cmp(&lane_id_number(&lb.id).unwrap_or(u32::MAX))
+            .then_with(|| la.id.cmp(&lb.id))
+    });
+    order.into_iter().find(|&idx| !live.iter().any(|id| id == &registry.lanes[idx].id))
 }
 
-/// Open, and no live pane resolves to it: the two conditions of a lane a bare
-/// `--lane` may take over.
-fn free_for_reuse(lane: &crate::lanes::Lane, live: &[String]) -> bool {
-    lane.is_open() && !live.iter().any(|id| id == &lane.id)
-}
-
-/// The N of an automatic handle (`coordinator<N>`), or `None` for a name the
-/// user chose: digits only, so `coordinator`, `coordinator2x` and `fixbug`
-/// never count as automatic.
-fn auto_lane_number(name: &str) -> Option<u32> {
-    crate::labels::auto_lane_number(name)
+/// Numeric suffix of a lane id (`c-<N>`), so `c-2` sorts before `c-10`.
+fn lane_id_number(id: &str) -> Option<u32> {
+    id.strip_prefix("c-").and_then(|rest| rest.parse::<u32>().ok())
 }
 
 /// The handle a bare `--lane` takes: the smallest `coordinator<N>`, N from 2,
@@ -1029,22 +1028,6 @@ fn free_lane_handle(registry: &crate::lanes::Registry) -> String {
         }
         n = n.saturating_add(1);
     }
-}
-
-/// The note a bare `--lane` prints when an automatic line is closed: it is
-/// about to use (or make) a different line, and this is the command that brings
-/// the closed one back. Closing is a person's decision, so `--lane` never
-/// undoes it — but losing `coordinator2` after closing its tab is exactly when
-/// the question "where did it go" is asked, and `lane open` is the answer.
-fn closed_lines_note(registry: &crate::lanes::Registry, prefix: &str) -> Option<String> {
-    let closed: Vec<String> = registry
-        .lanes
-        .iter()
-        .filter(|lane| !lane.is_open())
-        .filter(|lane| auto_lane_number(&lane.name).is_some())
-        .map(|lane| format!("line {} ({}) is closed; `{prefix} lane open {}` reopens it", lane.name, lane.id, lane.id))
-        .collect();
-    (!closed.is_empty()).then(|| closed.join("; "))
 }
 
 /// The one line `open` prints when it focused a running coordinator instead of
@@ -1187,14 +1170,6 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
     let profile = crate::profiles::resolve(&config, &safety, &settings, Role::Coordinator, options.profile.as_deref().or(lane_profile.as_deref()), slug)?;
     let kind = profile.agent().to_string();
     let prefix = current_prefix(&ctx.root)?;
-    // A bare `--lane` is on its way to a line with no coordinator; a closed
-    // automatic line is not eligible (only `lane open` undoes a close), so say
-    // where it went and what brings it back.
-    if options.lane.as_deref().is_some_and(|handle| handle.trim().is_empty())
-        && let Some(note) = closed_lines_note(&lane_registry, &prefix)
-    {
-        println!("{note}");
-    }
     // The priming files are what make an agent in this folder the coordinator.
     project::write_priming(&project, &prefix, "open")?;
 
@@ -4379,11 +4354,70 @@ mod tests {
         let agents = vec![claiming("w1:p1", "c-1")];
         let (registry, lane) = auto_lane(&project, &bare_lane(), &agents).unwrap();
         assert_eq!((lane.id.as_str(), lane.name.as_str()), ("c-2", "coordinator2"), "the free line, not the busy default");
-        // A closed line is never reopened here, and the note names the command
-        // that does reopen it.
+        // c-3 was never touched because c-2 was free first.
         assert_eq!(registry.get("c-3").unwrap().status, crate::lanes::Status::Closed);
-        let note = closed_lines_note(&registry, "hp").expect("a closed line is explained");
-        assert_eq!(note, "line coordinator3 (c-3) is closed; `hp lane open c-3` reopens it");
+    }
+
+    #[test]
+    fn bare_lane_reopens_closed_slot_in_order_and_clears_old_session() {
+        let (_root, project) = project();
+        let mut c2 = lane_row("c-2", "coordinator2", crate::lanes::Status::Closed);
+        c2.pane_id = "w2:p9".into();
+        c2.agent_session = "old-sess-c2".into();
+        c2.agent_session_kind = "agy".into();
+        c2.closed = "2026-12-01T00:00:00Z".into();
+        let mut c3 = lane_row("c-3", "coordinator3", crate::lanes::Status::Open);
+        c3.agent_session = "saved-sess-c3".into();
+        c3.agent_session_kind = "agy".into();
+        save_lanes(
+            &project,
+            vec![lane_row("c-1", "default", crate::lanes::Status::Open), c2, c3],
+            "c-1",
+            4,
+        );
+        // c-1 is live, c-2 is closed with stale session, c-3 is open (not running):
+        // bare `--lane` must pick c-2, reopen it, clear its old session/pane, and
+        // leave c-3 untouched.
+        let (registry, lane) = auto_lane(&project, &bare_lane(), &[claiming("w1:p1", "c-1")]).unwrap();
+        assert_eq!(lane.id, "c-2");
+        assert_eq!(lane.status, crate::lanes::Status::Open);
+        assert!(lane.closed.is_empty(), "closed timestamp cleared");
+        assert!(lane.agent_session.is_empty(), "old session cleared for fresh conversation");
+        assert!(lane.agent_session_kind.is_empty(), "old session kind cleared");
+        assert!(lane.pane_id.is_empty(), "old pane_id cleared");
+
+        // Persisted in lanes.json and c-3 untouched.
+        let persisted = crate::lanes::Registry::load(&project).unwrap();
+        let persisted_c2 = persisted.get("c-2").unwrap();
+        assert_eq!(persisted_c2.status, crate::lanes::Status::Open);
+        assert!(persisted_c2.agent_session.is_empty());
+        assert!(persisted_c2.agent_session_kind.is_empty());
+        assert!(persisted_c2.pane_id.is_empty());
+        let persisted_c3 = persisted.get("c-3").unwrap();
+        assert_eq!(persisted_c3.status, crate::lanes::Status::Open);
+        assert_eq!(persisted_c3.agent_session, "saved-sess-c3");
+        assert_eq!(registry.next, 4, "no new lane id was allocated");
+    }
+
+    #[test]
+    fn bare_lane_orders_slots_numerically_c2_before_c10() {
+        let (_root, project) = project();
+        let mut c10 = lane_row("c-10", "coordinator10", crate::lanes::Status::Open);
+        c10.agent_session = "sess-10".into();
+        let mut c2 = lane_row("c-2", "coordinator2", crate::lanes::Status::Closed);
+        c2.agent_session = "stale-2".into();
+        // Deliberately store c-10 before c-2 in lanes.json to ensure numeric sort,
+        // not file order or lexicographical order ("c-10" < "c-2").
+        save_lanes(
+            &project,
+            vec![lane_row("c-1", "default", crate::lanes::Status::Open), c10, c2],
+            "c-1",
+            11,
+        );
+        let (_, lane) = auto_lane(&project, &bare_lane(), &[claiming("w1:p1", "c-1")]).unwrap();
+        assert_eq!(lane.id, "c-2", "c-2 must be checked before c-10");
+        assert_eq!(lane.status, crate::lanes::Status::Open);
+        assert!(lane.agent_session.is_empty());
     }
 
     #[test]
@@ -4399,7 +4433,10 @@ mod tests {
         let first = auto_lane(&project, &bare_lane(), &[claiming("w1:p1", "c-1"), claiming("w2:p1", "c-2")]).unwrap();
         assert_eq!((first.1.id.as_str(), first.1.name.as_str()), ("c-3", "coordinator3"), "the next new line");
         assert_eq!(first.0.next, 4, "the counter moved on");
-        // A third time: coordinator4, still one line per call.
+        // If c-3 already exists and is not running while c-1 & c-2 are live, pick c-3.
+        let picked = auto_lane(&project, &bare_lane(), &[claiming("w1:p1", "c-1"), claiming("w2:p1", "c-2")]).unwrap();
+        assert_eq!(picked.1.id, "c-3", "reuses existing idle c-3");
+        // A third time with c-3 live too: coordinator4, still one line per call.
         let live = [claiming("w1:p1", "c-1"), claiming("w2:p1", "c-2"), claiming("w3:p1", "c-3")];
         let third = auto_lane(&project, &bare_lane(), &live).unwrap();
         assert_eq!((third.1.id.as_str(), third.1.name.as_str()), ("c-4", "coordinator4"));
@@ -4414,6 +4451,7 @@ mod tests {
         let mut stale = lane_row("c-2", "coordinator2", crate::lanes::Status::Open);
         stale.pane_id = "w2:p9".into();
         stale.agent_session = "sess-gone".into();
+        stale.agent_session_kind = "agy".into();
         save_lanes(
             &project,
             vec![lane_row("c-1", "default", crate::lanes::Status::Open), stale],
@@ -4421,11 +4459,31 @@ mod tests {
             3,
         );
         // Only the default line still runs (the extra tab was closed, not the
-        // lane): the next bare `--lane` takes coordinator2 back.
+        // lane): the next bare `--lane` takes coordinator2 back and preserves
+        // its saved agent_session so open resumes it.
         let (registry, lane) = auto_lane(&project, &bare_lane(), &[claiming("w1:p1", "c-1")]).unwrap();
         assert_eq!(lane.id, "c-2", "the empty line comes back, no c-3 is made");
+        assert_eq!(lane.agent_session, "sess-gone", "open slot preserves saved agent_session");
+        assert_eq!(lane.agent_session_kind, "agy");
         assert_eq!(registry.next, 3, "no id was spent");
         assert_eq!(registry.lanes.len(), 2);
+    }
+
+    #[test]
+    fn explicit_named_lane_still_refuses_when_closed() {
+        let (_root, project) = project();
+        save_lanes(
+            &project,
+            vec![
+                lane_row("c-1", "default", crate::lanes::Status::Open),
+                lane_row("c-2", "coordinator2", crate::lanes::Status::Closed),
+            ],
+            "c-1",
+            3,
+        );
+        let opts = OpenOptions { lane: Some("c-2".into()), ..OpenOptions::default() };
+        let err = open_target(&project, &opts, &[claiming("w1:p1", "c-1")]).unwrap_err().to_string();
+        assert!(err.contains("is closed"), "{err}");
     }
 
     #[test]
