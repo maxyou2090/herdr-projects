@@ -389,7 +389,11 @@ fn is_agy_active_turn_line(line: &[char]) -> bool {
 /// already visible, so `"0"` is never sent into a restored prompt box.
 pub fn is_agy_feedback_survey(screen: &str) -> bool {
     let lines = strip(screen);
-    if agy_box_bounds(&lines).is_some() {
+    is_agy_feedback_survey_lines(&lines)
+}
+
+fn is_agy_feedback_survey_lines(lines: &[Line]) -> bool {
+    if agy_box_bounds(lines).is_some() {
         return false;
     }
     let bottom: Vec<String> = lines
@@ -402,6 +406,94 @@ pub fn is_agy_feedback_survey(screen: &str) -> bool {
     let has_question = bottom.iter().any(|l| l.contains("How's the CLI experience so far?"));
     let has_skip = bottom.iter().any(|l| l.contains("[0] Skip"));
     has_question && has_skip
+}
+
+/// Top line index of the agent's input box (or `None` when not visible).
+fn box_top_line(kind: &str, lines: &[Line]) -> Option<usize> {
+    let last = |pred: &dyn Fn(usize, &[char]) -> bool| lines.iter().enumerate().rev().find(|(i, l)| pred(*i, l)).map(|(i, _)| i);
+    match crate::harness::canonical_kind(kind) {
+        "agy" => agy_box_bounds(lines).map(|(at, _)| at - 1),
+        "claude" => {
+            let at = last(&|i, l| trimmed_starts(l, "❯") && i > 0 && is_labelled_rule(&lines[i - 1]))?;
+            (at + 1..lines.len()).find(|&i| is_rule(&lines[i]))?;
+            Some(at - 1)
+        }
+        "codex" => last(&|_, l| trimmed_starts(l, "›")),
+        "cursor" => last(&|_, l| trimmed_starts(l, "→")),
+        "gemini" => {
+            let at = last(&|_, l| {
+                let t = text(l);
+                let t = t.trim_start();
+                t.starts_with('│') && matches!(t['│'.len_utf8()..].trim_start().chars().next(), Some('>' | '!' | '*'))
+            })?;
+            (at + 1..lines.len()).find(|&i| trimmed_starts(&lines[i], "╰"))?;
+            if at > 0 && trimmed_starts(&lines[at - 1], "╭") {
+                Some(at - 1)
+            } else {
+                Some(at)
+            }
+        }
+        "opencode" => {
+            let bottom = last(&|_, l| trimmed_starts(l, "╹"))?;
+            let top = (0..bottom).rev().take_while(|&i| trimmed_starts(&lines[i], "┃")).last()?;
+            (bottom - top >= 2 && box_width(&lines[bottom]).is_some()).then_some(top)
+        }
+        "pi" => {
+            let bottom = last(&|_, l| is_rule(l))?;
+            (0..bottom).rev().find(|&i| is_rule(&lines[i]))
+        }
+        _ => None,
+    }
+}
+
+/// True when `line` looks like a user-prompt turn divider (`> ...`, `❯ ...`, etc.)
+/// in scrollback history above the input box.
+fn is_user_prompt_divider(kind: &str, line: &[char]) -> bool {
+    let raw = text(line);
+    let trimmed = raw.trim_start();
+    let glyph = match crate::harness::canonical_kind(kind) {
+        "claude" => '❯',
+        "codex" => '›',
+        "cursor" => '→',
+        _ => '>',
+    };
+    trimmed
+        .strip_prefix(glyph)
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+/// Returns up to `max_lines` non-empty plain-text lines from the tail of the
+/// latest turn right above the agent's input box (or `agy` feedback survey
+/// banner). If a user-prompt turn divider (`> ...`, `❯ ...`, etc.) appears
+/// above the box, only lines strictly after the last divider are considered so
+/// errors from earlier turns never leak into the current turn's tail.
+pub fn tail_above_input_box(kind: &str, screen: &str, max_lines: usize) -> String {
+    let lines = strip(screen);
+    let cutoff = if let Some(top) = box_top_line(kind, &lines) {
+        top
+    } else if crate::harness::canonical_kind(kind) == "agy" && is_agy_feedback_survey_lines(&lines) {
+        lines
+            .iter()
+            .rposition(|l| text(l).contains("How's the CLI experience so far?"))
+            .unwrap_or(lines.len())
+    } else {
+        lines.len()
+    };
+    let above = &lines[..cutoff];
+    let turn_start = above
+        .iter()
+        .rposition(|l| is_user_prompt_divider(kind, l))
+        .map_or(0, |idx| idx + 1);
+    let mut tail: Vec<String> = above[turn_start..]
+        .iter()
+        .rev()
+        .filter(|l| !is_rule(l))
+        .map(|l| text(l))
+        .filter(|t| !t.trim().is_empty())
+        .take(max_lines)
+        .collect();
+    tail.reverse();
+    tail.join("\n")
 }
 
 #[cfg(test)]
