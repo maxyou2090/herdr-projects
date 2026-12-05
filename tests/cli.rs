@@ -563,9 +563,9 @@ fn the_old_kind_names_still_work_and_say_so() {
 }
 
 /// An on-request profile (`on_request = true`) is the user's to name: no
-/// project's allow-list has to carry it, and nothing else may pick it — not
-/// the project default, not `open`, not a task owner. `context` says all of
-/// this on its own line (t-0088).
+/// project's allow-list has to carry it (works via explicit `--profile` on
+/// threads and `hp open`), and nothing else may pick it — not the project
+/// default, not a task owner. `context` says all of this on its own line (t-0088).
 #[test]
 fn an_on_request_profile_is_listed_apart_and_never_a_default_or_an_owner() {
     let home = tempfile::tempdir().unwrap();
@@ -603,6 +603,9 @@ fn an_on_request_profile_is_listed_apart_and_never_a_default_or_an_owner() {
     let out = hp(home.path(), &["--root", root_arg, "set", "demo", "thread_profile", "sol"]);
     assert!(!out.status.success(), "an on-request profile cannot be a project default");
     assert!(String::from_utf8_lossy(&out.stderr).contains("is not allowed for threads"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = hp(home.path(), &["--root", root_arg, "set", "demo", "coordinator_profile", "sol"]);
+    assert!(!out.status.success(), "an on-request profile cannot be a coordinator project default");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is not allowed for the coordinator"), "{}", String::from_utf8_lossy(&out.stderr));
 
     // Never an owner.
     let out = hp(home.path(), &["--root", root_arg, "task", "add", "demo", "Backlog", "Do a thing", "--owner", "sol"]);
@@ -647,10 +650,17 @@ fn an_on_request_profile_is_listed_apart_and_never_a_default_or_an_owner() {
     let project_md = std::fs::read_to_string(root.join("fine/PROJECT.md")).unwrap();
     assert!(project_md.contains("thread_profile = \"luna\""), "{project_md}");
 
-    // A coordinator may not be opened with it.
-    let out = hp(home.path(), &["--root", root_arg, "open", "demo", "--profile", "sol"]);
-    assert!(!out.status.success(), "an on-request profile is not for coordinators");
+    // Regular unallowed profiles are still refused for coordinators, while an
+    // explicit `--profile` for an on-request profile passes profile resolution.
+    let out = hp(home.path(), &["--root", root_arg, "open", "demo", "--profile", "codex"]);
+    assert!(!out.status.success(), "an ordinary unallowed profile is refused for coordinators");
     assert!(String::from_utf8_lossy(&out.stderr).contains("is not allowed for the coordinator"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = hp(home.path(), &["--root", root_arg, "open", "demo", "--profile", "sol"]);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("is not allowed for the coordinator"),
+        "explicit `open --profile sol` must not be blocked by the coordinator allow-list: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

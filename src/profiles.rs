@@ -68,10 +68,10 @@ pub struct Entry {
     pub effort: String,
     pub args: Vec<String>,
     pub description: String,
-    /// `on_request = true`: a thread may use it only when the user names it in
-    /// a request. It is never a default, never a task owner, and a project's
-    /// allow-list does not have to name it (see [`Role::Thread`] in
-    /// [`resolve`]). Written only when true, like every other empty field.
+    /// `on_request = true`: usable only when explicitly named via `--profile`
+    /// (for a thread or `hp open`). It is never a default, never a task owner,
+    /// and a project's allow-list does not have to name it (see [`resolve`]).
+    /// Written only when true, like every other empty field.
     #[serde(skip_serializing_if = "is_false")]
     pub on_request: bool,
 }
@@ -97,7 +97,7 @@ impl Profile {
         &self.entry.agent
     }
 
-    /// Whether the user must name this profile for a thread to get it.
+    /// Whether this profile must be named explicitly via `--profile`.
     pub fn on_request(&self) -> bool {
         self.entry.on_request
     }
@@ -297,9 +297,9 @@ pub fn typed_args(agent: &str, model: &str, effort: &str) -> Result<Vec<String>>
 
 /// The profile `role` launches with in `project`: `requested`, else the
 /// project's default. Refused when it does not exist or the allow-list does
-/// not name it, with one exception: a thread may be asked for an on-request
-/// profile by name, and that bypasses the thread allow-list. A default is
-/// never on-request, and a coordinator never is.
+/// not name it, with one exception: an on-request profile may be named
+/// explicitly via `--profile` (for a thread or `hp open`), bypassing the
+/// allow-list. A project default is never on-request.
 pub fn resolve(config: &Config, safety: &project::Safety, settings: &project::Settings, role: Role, requested: Option<&str>, slug: &str) -> Result<Profile> {
     let default = match role {
         Role::Thread => &settings.thread_profile,
@@ -309,10 +309,10 @@ pub fn resolve(config: &Config, safety: &project::Safety, settings: &project::Se
     let profile = config
         .get(name)
         .with_context(|| format!("there is no profile `{name}`; `profile list` shows them, and the user adds one with `profile add`"))?;
-    // An on-request profile is the user's to name: `--profile NAME` on this
-    // very thread. Never the project default (that would pick it silently) and
-    // never a coordinator.
-    let named_on_request = requested.is_some() && role == Role::Thread && profile.entry.on_request;
+    // An on-request profile is the user's to name: explicit `--profile NAME`
+    // on a thread or `hp open`. Never the project default (that would pick it
+    // silently).
+    let named_on_request = requested.is_some() && profile.entry.on_request;
     if !named_on_request {
         check_allowed(config, safety, role, name, slug)?;
     }
@@ -711,7 +711,7 @@ pub fn context_text_for(config: &Config, safety: &project::Safety, detected: &[S
     let on_request = config.on_request();
     if !on_request.is_empty() {
         let notes: Vec<String> = on_request.iter().map(Profile::on_request_note).collect();
-        let _ = writeln!(out, "On request only: {} — no `profile allow` needed; the user naming one is enough", notes.join(", "));
+        let _ = writeln!(out, "On request only: {} — no `profile allow` needed; pass `--profile` on threads or `hp open` when the user names one", notes.join(", "));
     }
     out
 }
@@ -860,7 +860,7 @@ mod tests {
     }
 
     #[test]
-    fn a_named_thread_may_use_an_on_request_profile_and_no_one_else_may() {
+    fn explicit_profile_may_use_on_request_for_thread_and_coordinator_but_never_default() {
         let config: Config = toml::from_str(ON_REQUEST).unwrap();
         let safety = safety_of(ON_REQUEST, "/p/demo");
         assert_eq!(safety.thread_profiles, Some(strings(&["luna"])), "the fixture allows only luna");
@@ -870,9 +870,15 @@ mod tests {
         // Never the default, even when PROJECT.md names it.
         let error = resolve(&config, &safety, &settings("sol"), Role::Thread, None, "demo").unwrap_err().to_string();
         assert!(error.contains("not allowed for threads in `demo`"), "{error}");
-        // Never a coordinator, which keeps its own allow-list.
+        // Explicit `--profile` on `hp open` also bypasses the coordinator allow-list,
+        // while a coordinator default and ordinary unallowed profiles are still refused.
         let coordinator_safety = project::Safety { coordinator_profiles: Some(strings(&["luna"])), ..safety.clone() };
-        let error = resolve(&config, &coordinator_safety, &settings("sol"), Role::Coordinator, Some("sol"), "demo").unwrap_err().to_string();
+        let coord_default_sol = project::Settings { coordinator_profile: "sol".into(), ..settings("luna") };
+        assert_eq!(resolve(&config, &coordinator_safety, &settings("luna"), Role::Coordinator, Some("sol"), "demo").unwrap().name, "sol");
+        assert_eq!(resolve(&config, &coordinator_safety, &settings("luna"), Role::Coordinator, Some("neon"), "demo").unwrap().agent(), "agy");
+        let error = resolve(&config, &coordinator_safety, &coord_default_sol, Role::Coordinator, None, "demo").unwrap_err().to_string();
+        assert!(error.contains("not allowed for the coordinator in `demo`"), "{error}");
+        let error = resolve(&config, &coordinator_safety, &settings("luna"), Role::Coordinator, Some("codex"), "demo").unwrap_err().to_string();
         assert!(error.contains("not allowed for the coordinator in `demo`"), "{error}");
         assert_eq!(resolve(&config, &coordinator_safety, &settings("luna"), Role::Coordinator, Some("luna"), "demo").unwrap().name, "luna");
         // The ordinary checks are untouched: an unknown name and an unknown
@@ -893,8 +899,10 @@ mod tests {
         let safety = safety_of(&format!("{ON_REQUEST}\n[defaults]\n"), "/p/demo");
         let detected = strings(&["codex", "agy", "omp"]);
         let settings = settings("luna");
-        // The list the coordinator may choose from is exactly what it was.
+        // The list the coordinator may choose from is exactly what it was (for both roles).
         assert_eq!(usable(&config, &safety, Role::Thread, &detected, &settings.thread_profile).iter().map(|p| p.name.clone()).collect::<Vec<_>>(), strings(&["luna"]));
+        let coordinator_usable: Vec<String> = usable(&config, &safety, Role::Coordinator, &detected, &settings.coordinator_profile).into_iter().map(|p| p.name).collect();
+        assert!(!coordinator_usable.iter().any(|n| n == "sol" || n == "neon"), "on-request profiles never appear in coordinator usable list: {coordinator_usable:?}");
         let text = context_text_for(&config, &safety, &detected, &settings);
         let line = text.lines().find(|l| l.starts_with("On request only:")).expect("the line is there");
         assert!(line.contains("sol") && line.contains("Sol at medium effort"), "{line}");
