@@ -533,6 +533,9 @@ enum ThreadCommand {
         /// Wait until this upstream thread resolves without error before launching; repeatable
         #[arg(long = "after", value_name = "THREAD_ID")]
         after: Vec<String>,
+        /// Inline this project memory file (e.g. `decisions.md` or `memory/decisions.md`) into the thread's brief; repeatable
+        #[arg(long = "memory", value_name = "FILE")]
+        memory: Vec<String>,
         /// Override lightweight conflict guards (such as a second active `--kind checkout` thread on the same repository)
         #[arg(long)]
         force: bool,
@@ -1245,7 +1248,7 @@ pub fn run() -> Result<()> {
             }
         },
         Command::Thread { command } => match command {
-            ThreadCommand::Start { slug, title, repo, mut profile, kind, base, task_file, from_task, after, force } => {
+            ThreadCommand::Start { slug, title, repo, mut profile, kind, base, task_file, from_task, after, memory, force } => {
                 let mut task = read_text(&task_file)?;
                 if let Some(from) = from_task {
                     // The task's owner picks the profile.
@@ -1268,7 +1271,7 @@ pub fn run() -> Result<()> {
                     };
                 }
                 let kind = kind.as_deref().map(crate::thread::Kind::parse).transpose()?;
-                let thread = threads::start(&ctx, &slug, StartArgs { title, repo, profile, kind, base, task, after, force })?;
+                let thread = threads::start(&ctx, &slug, StartArgs { title, repo, profile, kind, base, task, after, memory, force })?;
                 println!("{}", serde_json::json!({ "id": thread.id, "kind": thread.kind, "profile": thread.profile, "agent": thread.agent, "branch": thread.branch, "pane_id": thread.pane_id, "after": thread.after, "queued": thread.is_queued() }));
                 Ok(())
             }
@@ -1592,17 +1595,19 @@ mod tests {
         assert!(Cli::try_parse_from(["hp", "task", "notes", "demo", "T"]).is_err());
         assert!(Cli::try_parse_from(["hp", "task", "notes", "demo", "T", "--set", "a", "--clear"]).is_err());
 
-        // `hp thread start --after ... --force`
+        // `hp thread start --after ... --memory ... --force`
         let start = Cli::try_parse_from([
             "hp", "thread", "start", "demo", "--title", "Step 2", "--task-file", "-",
-            "--after", "t-0001", "--after", "t-0002", "--force",
+            "--after", "t-0001", "--after", "t-0002",
+            "--memory", "decisions.md", "--memory", "memory/fact.md", "--force",
         ])
         .unwrap();
         assert!(matches!(
             start.command,
             Command::Thread {
-                command: ThreadCommand::Start { ref after, force: true, .. }
+                command: ThreadCommand::Start { ref after, ref memory, force: true, .. }
             } if after == &vec!["t-0001".to_string(), "t-0002".to_string()]
+                && memory == &vec!["decisions.md".to_string(), "memory/fact.md".to_string()]
         ));
 
         // `resolve_task_lane` resolves by id, name, and label.

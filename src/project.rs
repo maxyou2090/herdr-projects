@@ -971,6 +971,40 @@ pub fn create(root: &Path, name: &str, repos: Vec<Repo>) -> Result<Project> {
     Ok(project)
 }
 
+/// Lightweight per-project memory telemetry for `hp overview --json` and `hp doctor`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct MemoryStats {
+    pub index_bytes: usize,
+    pub topic_files: usize,
+    pub topic_bytes: usize,
+}
+
+/// Inspects `MEMORY.md` and regular `.md` files directly under `memory/`.
+pub fn memory_stats(project: &Project) -> MemoryStats {
+    let index_bytes = std::fs::metadata(project.dir().join("MEMORY.md"))
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+    let mut topic_files = 0usize;
+    let mut topic_bytes = 0usize;
+    if let Ok(entries) = std::fs::read_dir(project.dir().join("memory")) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            if !name.ends_with(".md") || name.starts_with('.') {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(entry.path())
+                && meta.is_file()
+            {
+                topic_files += 1;
+                topic_bytes += meta.len() as usize;
+            }
+        }
+    }
+    MemoryStats { index_bytes, topic_files, topic_bytes }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

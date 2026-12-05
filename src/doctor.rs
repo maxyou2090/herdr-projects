@@ -91,6 +91,7 @@ fn lane_notes(project: &project::Project, agents: &[crate::core::Agent]) -> Vec<
 const TASKS_COMPACT_WARN_BYTES: usize = 20 * 1024;
 const MEMORY_WARN_BYTES: usize = 16 * 1024;
 const MEMORY_FAIL_BYTES: usize = 45 * 1024;
+const MEMORY_TOPICS_WARN_BYTES: usize = 128 * 1024;
 
 fn tasks_size_line(project: &project::Project) -> Option<(Option<bool>, String)> {
     let text = crate::tasks::read(&project.dir());
@@ -109,22 +110,34 @@ fn tasks_size_line(project: &project::Project) -> Option<(Option<bool>, String)>
 }
 
 fn memory_size_line(project: &project::Project) -> Option<(Option<bool>, String)> {
-    let bytes = std::fs::metadata(project.dir().join("MEMORY.md")).map(|m| m.len() as usize).unwrap_or(0);
-    if bytes > MEMORY_FAIL_BYTES {
+    let stats = project::memory_stats(project);
+    let summary = format!(
+        "MEMORY.md {} bytes ({:.1} KB), {} topic file(s) ({} bytes, {:.1} KB)",
+        stats.index_bytes,
+        stats.index_bytes as f64 / 1024.0,
+        stats.topic_files,
+        stats.topic_bytes,
+        stats.topic_bytes as f64 / 1024.0,
+    );
+    if stats.index_bytes > MEMORY_FAIL_BYTES {
         Some((
             Some(false),
-            format!(
-                "MEMORY.md is {:.1} KB (over 45 KB limit); trim or archive entries so thread briefs can inline memory/*.md",
-                bytes as f64 / 1024.0
-            ),
+            format!("{summary}; MEMORY.md is over 45 KB limit — trim or archive index entries"),
         ))
-    } else if bytes > MEMORY_WARN_BYTES {
+    } else if stats.index_bytes > MEMORY_WARN_BYTES && stats.topic_bytes > MEMORY_TOPICS_WARN_BYTES {
         Some((
             None,
-            format!(
-                "MEMORY.md is {:.1} KB (over 16 KB); consider trimming summaries to keep context lean",
-                bytes as f64 / 1024.0
-            ),
+            format!("{summary}; MEMORY.md is over 16 KB and memory/ is over 128 KB — consider trimming or archiving"),
+        ))
+    } else if stats.index_bytes > MEMORY_WARN_BYTES {
+        Some((
+            None,
+            format!("{summary}; MEMORY.md is over 16 KB — consider trimming summaries to keep context lean"),
+        ))
+    } else if stats.topic_bytes > MEMORY_TOPICS_WARN_BYTES {
+        Some((
+            None,
+            format!("{summary}; memory/ is over 128 KB — consider archiving stale topic files"),
         ))
     } else {
         None
@@ -1502,11 +1515,20 @@ mod tests {
         assert_eq!(mark, None);
         assert!(detail.contains("over 20 KB"), "{detail}");
 
-        // MEMORY.md > 16 KB -> [warn] (not FAIL).
+        // Large memory/ topic footprint with small MEMORY.md -> non-fatal [warn] with stats.
+        std::fs::create_dir_all(project.dir().join("memory")).unwrap();
+        std::fs::write(project.dir().join("memory/big.md"), "t".repeat(MEMORY_TOPICS_WARN_BYTES + 100)).unwrap();
+        let (mark, detail) = memory_size_line(&project).expect("memory/ > 128 KB must warn");
+        assert_eq!(mark, None);
+        assert!(detail.contains("1 topic file(s)"), "{detail}");
+        assert!(detail.contains("over 128 KB"), "{detail}");
+
+        // MEMORY.md > 16 KB -> [warn] (not FAIL), with clear stats.
         std::fs::write(project.dir().join("MEMORY.md"), "m".repeat(MEMORY_WARN_BYTES + 100)).unwrap();
         let (mark, detail) = memory_size_line(&project).expect("MEMORY.md > 16 KB must warn");
         assert_eq!(mark, None);
         assert!(detail.contains("over 16 KB"), "{detail}");
+        assert!(detail.contains("1 topic file(s)"), "{detail}");
 
         // MEMORY.md > 45 KB -> [FAIL].
         std::fs::write(project.dir().join("MEMORY.md"), "m".repeat(MEMORY_FAIL_BYTES + 100)).unwrap();

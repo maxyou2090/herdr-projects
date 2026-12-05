@@ -14,23 +14,20 @@ use crate::runner::{Cmd, Runner};
 pub const STARTING_TIMEOUT_SECS: i64 = 300;
 pub const BLOCKED_DEBOUNCE_SECS: i64 = 30;
 pub const NOT_READY_SECS: i64 = 60;
-/// How much of `MEMORY.md` plus `memory/*.md` one brief inlines, in UTF-8
-/// bytes: what is left over is listed by name. Bytes, not characters, because
-/// the reader (`read`, in pi) cuts at 51_200 bytes: 30_000 bytes of memory plus
-/// the other sections keeps every brief under that, so one read gets it all.
+/// How much of `MEMORY.md` plus explicitly attached `--memory` files one brief
+/// inlines, in UTF-8 bytes: what is left over is listed by name. Bytes, not
+/// characters, because the reader (`read`, in pi) cuts at 51_200 bytes: 30_000
+/// bytes of memory plus the other sections keeps every brief under that, so one
+/// read gets it all.
 pub const MEMORY_CAP_BYTES: usize = 30_000;
 /// Maximum byte budget for the `MEMORY.md` index inlined into a thread brief,
-/// leaving at least 20 KB+ of `MEMORY_CAP_BYTES` for `memory/*.md` bodies.
+/// leaving at least 20 KB+ of `MEMORY_CAP_BYTES` for any explicitly attached
+/// `--memory` files.
 pub const MEMORY_INDEX_CAP_BYTES: usize = 8_000;
 /// Maximum byte length for a single `MEMORY.md` index line inlined into a brief.
 const MEMORY_INDEX_LINE_CAP_BYTES: usize = 200;
 pub const LIBRARY_CAP_KB: u64 = 50 * 1024;
 pub const MAX_LAUNCH_ATTEMPTS: u32 = 3;
-
-/// Memory files a brief does not inline: their `MEMORY.md` line is what a
-/// thread needs, and the body is an append-only log that only a coordinator
-/// reads. Everything else in `memory/` is inlined, so these stay unbounded.
-pub const INDEX_ONLY_MEMORY: &[&str] = &["decisions.md"];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -174,6 +171,11 @@ pub struct Thread {
     /// Empty on ordinary threads; skipped when empty for backwards compatibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+    /// Project memory files explicitly requested for inlining via `--memory`
+    /// (normalized filenames under `memory/`, e.g. `decisions.md`).
+    /// Empty on ordinary threads; skipped when empty for backwards compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_files: Vec<String>,
 }
 
 fn is_cancelled_or_abandoned_reason(reason: &str) -> bool {
@@ -804,6 +806,8 @@ pub struct BriefInput<'a> {
     pub memory_index: &'a str,
     /// Path to `MEMORY.md` (shown when the index is truncated).
     pub memory_md_path: &'a str,
+    /// Path to `<project_dir>/memory` (shown in the on-demand pointer line).
+    pub memory_dir: &'a str,
     /// (file name, contents), in the order they should be inlined.
     pub memory_files: &'a [(String, String)],
     pub task: &'a str,
@@ -960,6 +964,12 @@ pub fn compose_brief(input: &BriefInput) -> String {
     let trimmed_index = trim_memory_index(input.memory_index, input.memory_md_path);
     body.push_str(&trimmed_index);
     body.push('\n');
+    let memory_glob = if input.memory_dir.is_empty() {
+        "memory/*.md".to_string()
+    } else {
+        format!("{}/*.md", input.memory_dir.trim_end_matches('/'))
+    };
+    body.push_str(&format!("\nTopic memory files live under `{memory_glob}`; read relevant files on demand.\n"));
 
     let mut used = trimmed_index.len();
     let mut left_out = Vec::new();
@@ -1027,7 +1037,56 @@ fn pull_request_note(input: &BriefInput) -> String {
     )
 }
 
+/// Normalizes a `--memory <FILE>` argument (either `foo.md` or `memory/foo.md`)
+/// into a bare filename inside `memory/`, rejecting path traversal, subdirectories,
+/// dotfiles, and absolute paths.
+fn normalize_memory_file_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("--memory file name cannot be empty");
+    }
+    let stripped = trimmed.strip_prefix("memory/").unwrap_or(trimmed);
+    if stripped.is_empty()
+        || stripped.starts_with('.')
+        || stripped.contains('/')
+        || stripped.contains('\\')
+        || stripped.contains('\0')
+    {
+        bail!("invalid --memory path `{raw}`: must be a file directly under `memory/`");
+    }
+    let mut comps = Path::new(stripped).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(stripped.to_string()),
+        _ => bail!("invalid --memory path `{raw}`: must be a file directly under `memory/`"),
+    }
+}
+
+/// Validates and normalizes `--memory <FILE>` entries for `hp thread start`.
+/// Accepts `foo.md` or `memory/foo.md`, rejects path traversal outside `memory/`,
+/// ensures each file exists as a regular file (never following symlinks), and
+/// deduplicates while preserving order.
+pub fn validate_memory_files(project: &Project, requested: &[String]) -> Result<Vec<String>> {
+    let memory_dir = project.dir().join("memory");
+    let mut out = Vec::new();
+    for raw in requested {
+        let name = normalize_memory_file_name(raw)?;
+        let path = memory_dir.join(&name);
+        let meta = std::fs::symlink_metadata(&path)
+            .with_context(|| format!("memory file `memory/{name}` does not exist in {}", memory_dir.display()))?;
+        if !meta.is_file() {
+            bail!("memory file `memory/{name}` is not a regular file");
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
 /// Reads the project's instructions and memory and composes the brief.
+/// By default only `MEMORY.md` (index) is inlined, with a pointer to `memory/*.md`.
+/// Any files listed in `thread.memory_files` (from `--memory`) are additionally
+/// inlined within `MEMORY_CAP_BYTES`.
 pub fn brief_for(project: &Project, thread: &Thread, task: &str, restart: bool) -> Result<String> {
     let (settings, instructions) = project.read_project_md()?;
     let project_name = project::display_name(&settings.name, &project.slug);
@@ -1035,21 +1094,15 @@ pub fn brief_for(project: &Project, thread: &Thread, task: &str, restart: bool) 
     let prefix = crate::coordinator::current_prefix(&project.root).unwrap_or_default();
     let memory_md = project.dir().join("MEMORY.md");
     let memory_md_path = memory_md.to_string_lossy().into_owned();
+    let memory_dir_path = project.dir().join("memory");
+    let memory_dir = memory_dir_path.to_string_lossy().into_owned();
     let memory_index = std::fs::read_to_string(&memory_md).unwrap_or_default();
-    let mut names: Vec<String> = std::fs::read_dir(project.dir().join("memory"))
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| n.ends_with(".md") && !n.starts_with('.') && !INDEX_ONLY_MEMORY.contains(&n.as_str()))
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort();
-    let memory_files: Vec<(String, String)> = names
-        .into_iter()
-        .filter_map(|name| {
-            let path = project.dir().join("memory").join(&name);
+    let memory_files: Vec<(String, String)> = thread
+        .memory_files
+        .iter()
+        .filter_map(|raw| {
+            let name = normalize_memory_file_name(raw).ok()?;
+            let path = memory_dir_path.join(&name);
             // Regular files only: a symbolic link in memory/ is never followed.
             let regular = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
             regular.then(|| std::fs::read_to_string(&path).ok()).flatten().map(|text| (name, text))
@@ -1068,6 +1121,7 @@ pub fn brief_for(project: &Project, thread: &Thread, task: &str, restart: bool) 
         instructions: &instructions,
         memory_index: &memory_index,
         memory_md_path: &memory_md_path,
+        memory_dir: &memory_dir,
         memory_files: &memory_files,
         task,
         restart,
@@ -1808,18 +1862,87 @@ mod tests {
     }
 
     #[test]
-    fn an_index_only_memory_file_is_not_inlined_into_a_brief() {
+    fn brief_for_defaults_to_index_only_and_supports_opt_in_memory_files() {
         let root = tempfile::tempdir().unwrap();
         let project = project::create(root.path(), "demo", vec![]).unwrap();
-        std::fs::write(project.dir().join("MEMORY.md"), "# Memory\n\n- [Decisions](memory/decisions.md): routed\n").unwrap();
+        std::fs::write(
+            project.dir().join("MEMORY.md"),
+            "# Memory\n\n- [Decisions](memory/decisions.md): routed\n- [Fact](memory/fact.md): important\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(project.dir().join("memory")).unwrap();
         std::fs::write(project.dir().join("memory/decisions.md"), "DECISION BODY\n").unwrap();
         std::fs::write(project.dir().join("memory/fact.md"), "FACT BODY\n").unwrap();
+
+        // Default: index-only, with a 1-line pointer to <project_dir>/memory/*.md.
         let brief = brief_for(&project, &Thread::default(), "Do it.", false).unwrap();
-        // The index line reaches the brief; the append-only log's body does not.
         assert!(brief.contains("memory/decisions.md"), "{brief}");
-        assert!(brief.contains("FACT BODY"), "{brief}");
+        assert!(brief.contains("memory/fact.md"), "{brief}");
+        assert!(
+            brief.contains(&format!("`{}/*.md`", project.dir().join("memory").to_string_lossy())),
+            "{brief}"
+        );
+        assert!(!brief.contains("FACT BODY"), "default brief must not inline memory/*.md: {brief}");
         assert!(!brief.contains("DECISION BODY"), "{brief}");
+
+        // Opt-in via thread.memory_files inlines only the requested files.
+        let opted = Thread {
+            memory_files: vec!["decisions.md".into(), "memory/fact.md".into()],
+            ..Thread::default()
+        };
+        let brief_opt = brief_for(&project, &opted, "Do it.", false).unwrap();
+        assert!(brief_opt.contains("## memory/decisions.md\n\nDECISION BODY"), "{brief_opt}");
+        assert!(brief_opt.contains("## memory/fact.md\n\nFACT BODY"), "{brief_opt}");
+    }
+
+    #[test]
+    fn validate_memory_files_normalizes_and_rejects_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        std::fs::create_dir_all(project.dir().join("memory/sub")).unwrap();
+        std::fs::write(project.dir().join("memory/decisions.md"), "d\n").unwrap();
+        std::fs::write(project.dir().join("memory/fact.md"), "f\n").unwrap();
+        std::fs::write(project.dir().join("memory/sub/nested.md"), "n\n").unwrap();
+        std::fs::write(project.dir().join("memory/.hidden.md"), "h\n").unwrap();
+
+        let ok = validate_memory_files(
+            &project,
+            &[
+                "decisions.md".into(),
+                "memory/decisions.md".into(),
+                "memory/fact.md".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ok, vec!["decisions.md".to_string(), "fact.md".to_string()]);
+
+        for bad in [
+            "",
+            "../PROJECT.md",
+            "memory/../PROJECT.md",
+            "/etc/passwd",
+            "sub/nested.md",
+            "memory/sub/nested.md",
+            ".hidden.md",
+            "memory/.hidden.md",
+            "missing.md",
+            "foo\\bar.md",
+        ] {
+            assert!(
+                validate_memory_files(&project, &[bad.to_string()]).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                project.dir().join("PROJECT.md"),
+                project.dir().join("memory/link.md"),
+            )
+            .unwrap();
+            assert!(validate_memory_files(&project, &["link.md".into()]).is_err());
+        }
     }
 
     #[test]
@@ -1849,6 +1972,7 @@ mod tests {
             instructions: "Always run the tests.",
             memory_index: "# Memory\n- a\n- b\n- c",
             memory_md_path: "/root/demo/MEMORY.md",
+            memory_dir: "/root/demo/memory",
             memory_files: &files,
             task: "Do the thing.",
             restart: true,
@@ -1913,6 +2037,7 @@ mod tests {
             instructions: "",
             memory_index,
             memory_md_path: "/root/demo/MEMORY.md",
+            memory_dir: "/root/demo/memory",
             memory_files,
             task: "Do the thing.",
             restart: false,
@@ -2018,7 +2143,11 @@ mod tests {
         std::fs::write(project.dir().join("MEMORY.md"), "# Memory\n\n- [Big](memory/big.md): 大\n- [Wide](memory/wide.md): 宽\n").unwrap();
         std::fs::write(project.dir().join("memory/big.md"), "记".repeat(20_000)).unwrap();
         std::fs::write(project.dir().join("memory/wide.md"), "w".repeat(40_000)).unwrap();
-        let brief = brief_for(&project, &Thread::default(), "Do the thing.", false).unwrap();
+        let opted = Thread {
+            memory_files: vec!["big.md".into(), "wide.md".into()],
+            ..Thread::default()
+        };
+        let brief = brief_for(&project, &opted, "Do the thing.", false).unwrap();
         let task = brief.find("# Task").unwrap();
         let memory = brief.find("# Project memory").unwrap();
         assert!(task < memory, "task at {task}, memory at {memory}");
