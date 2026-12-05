@@ -408,6 +408,8 @@ pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_
             })
             .collect();
 
+        let memory = project::memory_stats(&project);
+
         projects_json.push(serde_json::json!({
             "slug": project.slug,
             "name": project.display_name(),
@@ -418,6 +420,11 @@ pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_
             "inbox": {
                 "unhandled": inbox_json.len(),
                 "items": inbox_json,
+            },
+            "memory": {
+                "index_bytes": memory.index_bytes,
+                "topic_files": memory.topic_files,
+                "topic_bytes": memory.topic_bytes,
             },
         }));
     }
@@ -735,6 +742,10 @@ mod tests {
         let waiting = thread_record(&alpha, "Waiting task", Group::WaitingOnYou, 120);
         let _resolved = thread_record(&alpha, "Resolved task", Group::Resolved, 30);
         crate::inbox::write(&alpha, "pr", "t-0001", "merged", "PR merged", "").unwrap();
+        std::fs::write(alpha.dir().join("MEMORY.md"), "# Memory\n- a\n").unwrap();
+        std::fs::create_dir_all(alpha.dir().join("memory")).unwrap();
+        std::fs::write(alpha.dir().join("memory/a.md"), "12345").unwrap();
+        std::fs::write(alpha.dir().join("memory/b.md"), "6789012").unwrap();
 
         let ctx = world.ctx("");
         let before = snapshot(&alpha);
@@ -745,6 +756,9 @@ mod tests {
         assert_eq!(a["lanes"].as_array().unwrap().len(), 2);
         assert_eq!(a["threads"].as_array().unwrap().len(), 2);
         assert_eq!(a["inbox"]["unhandled"], 1);
+        assert_eq!(a["memory"]["index_bytes"], "# Memory\n- a\n".len());
+        assert_eq!(a["memory"]["topic_files"], 2);
+        assert_eq!(a["memory"]["topic_bytes"], 12);
 
         // With needs_you=true, only alpha is included and only the waiting thread appears.
         let filtered = json_value(&ctx, &["alpha".to_string(), "quiet".to_string()], true).unwrap();

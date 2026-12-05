@@ -144,6 +144,8 @@ pub struct StartArgs {
     /// Upstream thread ids that must resolve without error before this thread
     /// launches (`--after`).
     pub after: Vec<String>,
+    /// Project memory files to inline into the thread's brief (`--memory`).
+    pub memory: Vec<String>,
     /// Override lightweight conflict guards (such as starting a second active
     /// `Kind::Checkout` thread on the same repository).
     pub force: bool,
@@ -253,6 +255,7 @@ pub fn start(ctx: &Ctx, slug: &str, args: StartArgs) -> Result<Thread> {
     let profile = thread_profile(ctx, &project, args.profile.as_deref())?;
     let kind = placement(args.kind, !repo.is_empty())?;
     let after = thread::validate_after(&project, "", &args.after)?;
+    let memory_files = thread::validate_memory_files(&project, &args.memory)?;
     if kind == Kind::Checkout && !args.force {
         let ancestors = thread::after_ancestors(&project, &after);
         check_checkout_conflict(&project, &repo, None, &ancestors)?;
@@ -278,6 +281,7 @@ pub fn start(ctx: &Ctx, slug: &str, args: StartArgs) -> Result<Thread> {
         t.base = base;
         t.lane = lane;
         t.after = after.clone();
+        t.memory_files = memory_files.clone();
     })?;
     let id = record.id.clone();
     {
