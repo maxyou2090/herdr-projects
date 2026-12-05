@@ -3161,10 +3161,10 @@ mod coordinator_caller_tests {
         assert_eq!(cache.for_socket(&ctx, "/tmp/old-herdr.sock").unwrap().socket, "");
         assert!(cache.for_project(&ctx, &alpha).is_some());
         assert!(cache.for_project(&ctx, &beta).is_some());
-        let ls_calls = core.calls.borrow().iter().filter(|c| c.as_str() == "hc --json ls").count();
+        let list_calls = core.calls.borrow().iter().filter(|c| c.as_str() == "hc connect").count();
         let get_calls = core.calls.borrow().iter().filter(|c| c.starts_with("hc --json get")).count();
-        assert_eq!(ls_calls, 1, "both projects share one hc ls: {:?}", core.calls.borrow());
-        assert_eq!(get_calls, 2, "each terminal is fetched once, not per project: {:?}", core.calls.borrow());
+        assert_eq!(list_calls, 1, "both projects share one hc connect: {:?}", core.calls.borrow());
+        assert_eq!(get_calls, 0, "hc connect returns full terminals without hc get: {:?}", core.calls.borrow());
     }
 
     #[test]

@@ -3139,17 +3139,17 @@ mod tests {
         crate::core::view::end();
 
         let app_calls: Vec<&String> = during.iter().filter(|line| line.starts_with("herdr-app")).collect();
-        let hc_lists: Vec<&String> = during.iter().filter(|line| line.starts_with("hc --json ls")).collect();
+        let hc_lists: Vec<&String> = during.iter().filter(|line| line.starts_with("hc connect")).collect();
         assert_eq!(app_calls.len(), 2, "one `status`, one `ls` for the pass: {during:?}");
-        assert_eq!(hc_lists.len(), 1, "one `hc ls` for the pass: {during:?}");
+        assert_eq!(hc_lists.len(), 1, "one `hc connect` for the pass: {during:?}");
         assert!(
             during.iter().all(|line| !line.contains("rename") && !line.contains("hc --json label")),
             "names already right are not renamed: {during:?}"
         );
         assert_eq!(
             during.iter().filter(|line| line.contains("hc --json get")).count(),
-            2,
-            "one `hc get` per pane, not one per name: {during:?}"
+            1,
+            "at most one initial targeted `hc get` before `hc connect` populates the view: {during:?}"
         );
     }
 
