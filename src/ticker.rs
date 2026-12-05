@@ -1432,6 +1432,14 @@ fn brief_pass_in(ctx: &Ctx, log: &Log) -> bool {
             };
             match crate::brief::deliver(&project, &herdr, t, agent, crate::brief::Sender::Ticker) {
                 Ok(crate::brief::Outcome::Delivered | crate::brief::Outcome::Stuck) => {}
+                Ok(crate::brief::Outcome::Waiting(why)) => {
+                    if why.starts_with("dismissed codex update prompt")
+                        || why.starts_with("could not dismiss codex update prompt")
+                    {
+                        log.line(&format!("{slug}: {}: {why}", t.id));
+                    }
+                    waiting = true;
+                }
                 Ok(_) => waiting = true,
                 Err(error) => log.line(&format!("{slug}: {}: brief: {error:#}", t.id)),
             }
@@ -1778,6 +1786,7 @@ struct Pass {
     transitions: Vec<Transition>,
     /// Threads seen idle with a failed retry on their pane.
     stuck: Vec<crate::steps::Stuck>,
+    notes: Vec<String>,
     recorded_panes: usize,
     missing_panes: usize,
     error: Option<anyhow::Error>,
@@ -1796,7 +1805,7 @@ fn thread_pass(
 ) -> Result<Pass> {
     let slug = &project.slug;
     let now = jiff::Timestamp::now();
-    let mut pass = Pass { transitions: Vec::new(), stuck: Vec::new(), recorded_panes: 0, missing_panes: 0, error: None };
+    let mut pass = Pass { transitions: Vec::new(), stuck: Vec::new(), notes: Vec::new(), recorded_panes: 0, missing_panes: 0, error: None };
     for t in threads {
         if t.is_queued() {
             continue;
@@ -1851,6 +1860,12 @@ fn thread_pass(
             match crate::brief::deliver(project, herdr, t, agent, crate::brief::Sender::Ticker) {
                 Ok(outcome) => {
                     delivered = outcome == crate::brief::Outcome::Delivered;
+                    if let crate::brief::Outcome::Waiting(ref why) = outcome
+                        && (why.starts_with("dismissed codex update prompt")
+                            || why.starts_with("could not dismiss codex update prompt"))
+                    {
+                        pass.notes.push(format!("{}: {why}", t.id));
+                    }
                     if matches!(outcome, crate::brief::Outcome::Delivered | crate::brief::Outcome::Stuck) {
                         if let Ok(reloaded) = thread::load(project, &t.id) {
                             thread_cache.put_thread(slug, reloaded);
@@ -2400,7 +2415,7 @@ fn tick_cheap_body(
     // a coordinator reads: `hp context` is (see `steps::held_note`).
     let mut nudge_held: std::collections::BTreeMap<String, String> = Default::default();
     let mut nudge_errors: Vec<anyhow::Error> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = pass.notes;
     timings.stage(slug, "nudge");
     if let Ok((settings, _)) = project.read_project_md() {
         let now = jiff::Timestamp::now();

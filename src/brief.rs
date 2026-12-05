@@ -117,6 +117,13 @@ fn step(project: &Project, herdr: &Core, t: &mut Thread, agent: &Agent, sender: 
         t.brief_seen.clear();
         return Ok(Outcome::TrustScreen(phrase));
     }
+    if crate::harness::canonical_kind(kind) == "codex" && prompt_box::is_codex_update_prompt(&screen) {
+        t.brief_seen.clear();
+        return Ok(match herdr.agent_send_keys(&t.pane_id, &[String::from("2")]) {
+            Ok(()) => Outcome::Waiting(format!("dismissed codex update prompt on pane {}", t.pane_id)),
+            Err(error) => Outcome::Waiting(format!("could not dismiss codex update prompt on pane {}: {error}", t.pane_id)),
+        });
+    }
     let known = prompt_box::knows(kind);
     let in_box = prompt_box::box_text(kind, &screen);
     let line = squeeze(&marker(&project.slug, &t.id));
@@ -280,5 +287,58 @@ mod tests {
         let out = deliver(&project, &herdr, &t, &agent, Sender::Manual).unwrap();
         assert!(matches!(out, Outcome::Waiting(ref why) if why.contains("pressed Enter")), "got {out:?}");
         assert!(fake.calls.borrow().iter().any(|c| c.contains(" keys ") && c.contains("enter")));
+    }
+
+    #[test]
+    fn brief_dismisses_codex_startup_update_prompt_without_consuming_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = crate::project::create(dir.path(), "demo", vec![]).unwrap();
+        let fake = crate::fake_hc::FakeCore::new();
+        let term = fake.terminal("t262", dir.path().to_str().unwrap(), &[(L_AGENT, "t-0001"), (L_KIND, "codex")]);
+        fake.set_status(&term.name, "idle");
+        let herdr = Core::new("hc", "", &fake);
+
+        let t = thread::allocate(&project, |t| {
+            t.pane_id = term.name.clone();
+            t.agent = "codex".into();
+            t.prompt_pending = true;
+        })
+        .unwrap();
+
+        let agent = Agent {
+            pane_id: term.name.clone(),
+            name: t.id.clone(),
+            agent: "codex".into(),
+            agent_status: "idle".into(),
+            interactive_ready: true,
+            ..Default::default()
+        };
+
+        let update_screen = "\
+  Update available · 0.171.0 → 0.172.0
+  Release notes: https://github.com/openai/codex/releases/latest
+
+› 1. Update now (runs `npm install -g @openai/codex`)
+  2. Skip
+  3. Skip until next version
+
+  enter continue · esc skip
+";
+        fake.set_screen(&term.name, update_screen);
+
+        // 1. Update prompt on screen => sends key "2", returns Waiting, does NOT consume brief_attempts.
+        let out = deliver(&project, &herdr, &t, &agent, Sender::Manual).unwrap();
+        assert!(matches!(out, Outcome::Waiting(ref why) if why.contains("dismissed codex update prompt")), "got {out:?}");
+        assert_eq!(fake.calls.borrow().iter().filter(|c| c.contains("keys t262 -- 2")).count(), 1);
+        assert!(!fake.calls.borrow().iter().any(|c| c.contains(" send ")), "must not send brief while update prompt is visible");
+        let reloaded = thread::load(&project, &t.id).unwrap();
+        assert_eq!(reloaded.brief_attempts, 0, "dismissing update prompt must not consume brief_attempts");
+        assert!(reloaded.prompt_pending);
+
+        // 2. Next call once Codex enters its empty prompt box => delivers brief immediately.
+        fake.set_screen(&term.name, "› Ask Codex to do anything\n  gpt-5.4 · /Users/maxyou/repos/rexa\n");
+        let out = deliver(&project, &herdr, &reloaded, &agent, Sender::Manual).unwrap();
+        assert_eq!(out, Outcome::Delivered);
+        assert!(fake.calls.borrow().iter().any(|c| c.contains(" send ")), "must send brief once prompt box appears");
     }
 }
