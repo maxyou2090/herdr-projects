@@ -798,7 +798,8 @@ pub struct OpenOptions {
     pub session: SessionFlags,
     pub rebind: bool,
     /// The profile; default `coordinator_profile` in PROJECT.md. It must be
-    /// on the project's coordinator allow-list.
+    /// on the project's coordinator allow-list, unless it is an on-request
+    /// profile named explicitly.
     pub profile: Option<String>,
     /// Start another coordinator although one is running.
     pub new: bool,
@@ -5522,5 +5523,65 @@ mod default_line_tests {
         fake.set_screen(&term.name, &format!("⚠ Network error\n\n{rule}\n>\n{rule}\n? for shortcuts\n"));
         prompt(&ctx, "demo", "hello").unwrap();
         assert!(fake.calls.borrow().iter().any(|c| c.contains(" send ") && c.contains("hello")));
+    }
+
+    #[test]
+    fn open_allows_on_request_profile_explicitly_and_with_lane_but_refuses_unallowed_and_default() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let cfg = home.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("config.toml"),
+            "[profiles.sol]\nagent = \"codex\"\nmodel = \"gpt-6.2-sol\"\non_request = true\n\n\
+             [profiles.luna]\nagent = \"omp\"\n\n\
+             [profiles.deep]\nagent = \"codex\"\nmodel = \"gpt-6.2-deep\"\n\n\
+             [safety.default]\ncoordinator_profiles = [\"luna\"]\n",
+        )
+        .unwrap();
+        let project = project::create(&root, "demo", vec![]).unwrap();
+        std::fs::write(project.project_md(), "+++\nname = \"demo\"\ncoordinator_profile = \"luna\"\n+++\n").unwrap();
+
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+        let fake = crate::fake_hc::FakeCore::new();
+        let ctx = Ctx {
+            env: &env,
+            root: root.clone(),
+            config_dir: cfg.clone(),
+            runner: &fake,
+            detached_ticker: false,
+        };
+
+        // 1. Explicit `open demo --profile sol` succeeds without `profile allow`.
+        open(&ctx, "demo", &OpenOptions { profile: Some("sol".into()), ..OpenOptions::default() }).unwrap();
+        let coord = project.coordinator().unwrap();
+        assert_eq!(coord.profile, "sol");
+        assert_eq!(coord.agent, "codex");
+
+        // 2. Explicit `open demo --lane review --profile sol` succeeds without `profile allow`.
+        open(
+            &ctx,
+            "demo",
+            &OpenOptions { lane: Some("review".into()), profile: Some("sol".into()), ..OpenOptions::default() },
+        )
+        .unwrap();
+        let registry = crate::lanes::Registry::load(&project).unwrap();
+        let review = registry.lanes.iter().find(|l| l.name == "review").expect("review lane created");
+        assert_eq!(review.profile, "sol");
+
+        // 3. Regular (non-on_request) unallowed profile is still refused.
+        let err = open(
+            &ctx,
+            "demo",
+            &OpenOptions { new: true, profile: Some("deep".into()), ..OpenOptions::default() },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not allowed for the coordinator"), "{err}");
+
+        // 4. `on_request` profile set as default `coordinator_profile` (no `--profile`) is still refused.
+        std::fs::write(project.project_md(), "+++\nname = \"demo\"\ncoordinator_profile = \"sol\"\n+++\n").unwrap();
+        let err = open(&ctx, "demo", &OpenOptions::default()).unwrap_err().to_string();
+        assert!(err.contains("not allowed for the coordinator"), "{err}");
     }
 }

@@ -66,7 +66,7 @@ enum Command {
     /// Open a project: start a coordinator agent in its folder — in this terminal when no agent runs there, else in a new terminal of the project's Space
     Open {
         slug: String,
-        /// The coordinator's profile, one the project allows (default: coordinator_profile in PROJECT.md); `profile list` shows them
+        /// The coordinator's profile, one the project allows or an on-request profile (default: coordinator_profile in PROJECT.md); `profile list` shows them
         #[arg(long, alias = "agent", value_name = "NAME")]
         profile: Option<String>,
         /// Start another coordinator even though one is running
@@ -1043,7 +1043,7 @@ pub fn run() -> Result<()> {
                     // `set <slug> {key}` refuses an on-request profile, so such a
                     // project could not be fixed with a command afterwards.
                     bail!(
-                        "`{name}` is on request only: the user names it per thread, it cannot be a project default. Use `hp profile edit {name} --no-on-request`, or pick another profile for {key}"
+                        "`{name}` is on request only: pass it explicitly with `--profile` (threads or `hp open`), it cannot be a project default. Use `hp profile edit {name} --no-on-request`, or pick another profile for {key}"
                     );
                 }
                 if config.get(name).is_none() {
