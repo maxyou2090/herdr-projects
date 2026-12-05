@@ -20,8 +20,12 @@ pub struct Terminal {
     pub name: String,
     pub labels: std::collections::BTreeMap<String, String>,
     pub cwd: String,
+    /// Optional foreground process working directory (`foreground.cwd` in `hc get`).
+    pub foreground_cwd: Option<String>,
     /// What the program last said over OSC 7501: idle, working, done, blocked, error…
     pub status: Option<String>,
+    /// Optional status change timestamp in Unix epoch milliseconds (`status_ms`).
+    pub status_ms: Option<u64>,
     /// Optional OSC 7501 `status.app` (defaults to `"pi"` when `None`).
     pub status_app: Option<String>,
     /// Optional OSC 7501 `status.msg` (e.g. `agy` API error summary).
@@ -83,6 +87,7 @@ fn full(term: &Terminal) -> serde_json::Value {
         "labels": term.labels,
         "cwd": term.cwd,
         "last_cwd": term.cwd,
+        "foreground": term.foreground_cwd.as_ref().map(|cwd| serde_json::json!({"cwd": cwd})),
         "state": term.state,
         "status": term.status.as_ref().map(|state| {
             let app = term.status_app.as_deref().unwrap_or("pi");
@@ -92,6 +97,7 @@ fn full(term: &Terminal) -> serde_json::Value {
             }
             obj
         }),
+        "status_ms": term.status_ms,
         "turn": term.turn,
         "reported": term.status.is_some(),
         "argv": term.argv,
@@ -119,7 +125,9 @@ impl FakeCore {
             name: name.to_string(),
             labels: labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             cwd: cwd.to_string(),
+            foreground_cwd: None,
             status: None,
+            status_ms: None,
             status_app: None,
             status_msg: None,
             interrupt_outcome: None,
@@ -214,6 +222,18 @@ impl FakeCore {
     pub fn set_status_app(&self, name: &str, app: &str) {
         if let Some(mut term) = self.find_mut(name) {
             term.status_app = Some(app.to_string());
+        }
+    }
+
+    pub fn set_foreground_cwd(&self, name: &str, cwd: Option<&str>) {
+        if let Some(mut term) = self.find_mut(name) {
+            term.foreground_cwd = cwd.map(str::to_string);
+        }
+    }
+
+    pub fn set_status_ms(&self, name: &str, ms: Option<u64>) {
+        if let Some(mut term) = self.find_mut(name) {
+            term.status_ms = ms;
         }
     }
 

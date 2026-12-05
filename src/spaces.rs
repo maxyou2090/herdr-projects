@@ -377,9 +377,9 @@ fn find_existing_threads_space(
     ws_label: &str,
     homes: &[String],
 ) -> Option<String> {
-    // 1. Reuse a real `sp...` Space already named by another open thread of this project.
+    // 1. Reuse a real local `sp...` Space already named by another open thread of this project.
     for t in open {
-        if t.workspace_id.starts_with("sp")
+        if crate::core::is_app_space(&t.workspace_id)
             && !homes.contains(&t.workspace_id)
             && ls_spaces.iter().any(|(id, _)| id == &t.workspace_id)
         {
@@ -1138,5 +1138,18 @@ mod tests {
         let out3 = attach_headless_threads(&project, &herdr, &app, &panes, &mut cache, &mut attempts, t2);
         assert_eq!(out3.attached.len(), 1);
         assert!(attempts.is_empty(), "successful attach clears backoff entry");
+    }
+
+    #[test]
+    fn find_existing_threads_space_ignores_remote_space_ids() {
+        let remote_thread = Thread {
+            id: "t-0001".into(),
+            status: Status::Open,
+            workspace_id: "sp-remote/sub".into(),
+            ..Thread::default()
+        };
+        let ls_spaces = vec![("sp-remote/sub".to_string(), "Other".to_string()), ("sp-local".to_string(), "Demo Threads".to_string())];
+        let found = find_existing_threads_space(&[remote_thread], &ls_spaces, "Demo Threads", &[]);
+        assert_eq!(found.as_deref(), Some("sp-local"));
     }
 }

@@ -308,6 +308,16 @@ pub fn tab_close(runner: &dyn Runner, tab: &str) -> bool {
     closed
 }
 
+/// Focuses the pane showing `terminal` (by core terminal address, e.g. `t7`)
+/// in the Herdr desktop window (`herdr-app do agent.focus --terminal <terminal>`).
+pub fn agent_focus(runner: &dyn Runner, terminal: &str) -> bool {
+    if terminal.is_empty() {
+        return false;
+    }
+    let args = vec!["--terminal".to_string(), terminal.to_string()];
+    call(runner, "agent.focus", &args).is_some()
+}
+
 #[cfg(test)]
 fn cool_until(at: Option<Instant>) {
     COOL_UNTIL.with(|until| until.set(at));
@@ -435,5 +445,17 @@ mod tests {
         end();
         assert!(found, "retry must invalidate HELD.ls so the second attempt sees the new tab");
         assert_eq!(runner.0.get(), 2);
+    }
+
+    #[test]
+    fn agent_focus_calls_herdr_app_do_agent_focus() {
+        let runner = FakeRunner::new();
+        runner.on("do agent.focus --terminal t7", ok("{}"));
+        assert!(agent_focus(&runner, "t7"));
+        assert!(!agent_focus(&runner, ""));
+
+        let failing = FakeRunner::new();
+        failing.on("do agent.focus --terminal t9", ok(r#"{"error":"no running terminal"}"#));
+        assert!(!agent_focus(&failing, "t9"));
     }
 }
