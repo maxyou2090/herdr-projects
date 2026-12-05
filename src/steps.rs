@@ -126,6 +126,9 @@ pub const NETWORK_RESUME_BACKOFF_SECS: [i64; 3] = [15, 60, 180];
 /// Minimum interval between automatic `"0"` dismissals of `agy`'s CLI feedback
 /// survey banner on the same pane.
 pub const SURVEY_DISMISS_COOLDOWN_SECS: i64 = 60;
+/// Minimum interval between automatic `"2"` dismissals of `codex`'s startup
+/// update prompt on the same pane.
+pub const CODEX_UPDATE_DISMISS_COOLDOWN_SECS: i64 = 60;
 /// Timeout for each TCP attempt in [`default_connectivity_probe`].
 const NET_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Maximum non-empty lines above the prompt box inspected for a transient
@@ -268,7 +271,8 @@ pub struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub network_resume: BTreeMap<String, NetworkResume>,
     /// pane id -> UTC timestamp when the ticker last sent `"0"` to dismiss
-    /// `agy`'s CLI feedback survey banner on that pane.
+    /// `agy`'s CLI feedback survey banner or `"2"` to skip `codex`'s startup
+    /// update prompt on that pane.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub survey_dismissed_at: BTreeMap<String, String>,
     /// The default lane in force for this load. Not part of the file: the
@@ -2059,6 +2063,8 @@ fn nudge_screen_hold(
     if !box_quiet_on_screen(state, lane, pane, &screen, now) {
         if maybe_dismiss_agy_survey(state, herdr, &pane.pane_id, &pane.agent, &screen, now)? {
             notes.push(format!("coordinator {lane}: dismissed agy feedback survey on pane {}", pane.pane_id));
+        } else if maybe_dismiss_codex_update(state, herdr, &pane.pane_id, &pane.agent, &screen, now)? {
+            notes.push(format!("coordinator {lane}: dismissed codex update prompt on pane {}", pane.pane_id));
         }
         return Ok(Some(BOX_NOT_QUIET));
     }
@@ -2090,6 +2096,37 @@ pub fn maybe_dismiss_agy_survey(
     }
     herdr
         .agent_send_keys(pane_id, &[String::from("0")])
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    state.survey_dismissed_at.insert(pane_id.to_string(), now.to_string());
+    Ok(true)
+}
+
+/// If `pane_id` is a `codex` pane showing its startup update prompt and the
+/// per-pane cooldown ([`CODEX_UPDATE_DISMISS_COOLDOWN_SECS`]) has elapsed,
+/// sends key `"2"` (`2. Skip`) to dismiss it and records the dismissal
+/// timestamp in `state`.
+pub fn maybe_dismiss_codex_update(
+    state: &mut State,
+    herdr: &Core,
+    pane_id: &str,
+    kind: &str,
+    screen: &str,
+    now: jiff::Timestamp,
+) -> Result<bool> {
+    if crate::harness::canonical_kind(kind) != "codex"
+        || !crate::prompt_box::is_codex_update_prompt(screen)
+    {
+        return Ok(false);
+    }
+    if state
+        .survey_dismissed_at
+        .get(pane_id)
+        .is_some_and(|at| thread::seconds_since(at, now) < CODEX_UPDATE_DISMISS_COOLDOWN_SECS)
+    {
+        return Ok(false);
+    }
+    herdr
+        .agent_send_keys(pane_id, &[String::from("2")])
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     state.survey_dismissed_at.insert(pane_id.to_string(), now.to_string());
     Ok(true)
@@ -2410,6 +2447,11 @@ fn try_auto_resume_pane(
                 Ok(true) => out.notes.push(format!("{label}: dismissed agy feedback survey on pane {pane_id}")),
                 Ok(false) => {}
                 Err(error) => out.errors.push(error.context(format!("{label}: dismiss agy survey on {pane_id}"))),
+            }
+            match maybe_dismiss_codex_update(state, herdr, pane_id, kind, screen, now) {
+                Ok(true) => out.notes.push(format!("{label}: dismissed codex update prompt on pane {pane_id}")),
+                Ok(false) => {}
+                Err(error) => out.errors.push(error.context(format!("{label}: dismiss codex update prompt on {pane_id}"))),
             }
             return;
         }
@@ -6932,6 +6974,95 @@ Error ID: fda4d8bc-5638-4d31-8ab2-c9d8196b2598-96
         let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:02:00Z"));
         assert!(out.notes.iter().any(|n| n.contains(&format!("dismissed agy feedback survey on pane {surv_pane}"))), "{out:?}");
         assert_eq!(core.calls.borrow().iter().filter(|c| c.contains(&format!("keys {surv_pane} -- 0"))).count(), 1);
+    }
+
+    #[test]
+    fn codex_update_prompt_is_dismissed_with_cooldown_during_nudge_and_auto_resume() {
+        const CODEX_UPDATE_SCREEN: &str = "\
+  Update available · 0.171.0 → 0.172.0
+  Release notes: https://github.com/openai/codex/releases/latest
+
+› 1. Update now (runs `npm install -g @openai/codex`)
+  2. Skip
+  3. Skip until next version
+
+  enter continue · esc skip
+";
+        const CODEX_EMPTY_SCREEN: &str = "› Ask Codex to do anything\n  gpt-5.4 · /Users/maxyou/repos/rexa\n";
+
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+
+        core.terminal("t262", &dir, &[("hp_agent", "hpc-demo-1"), ("hp_kind", "codex"), ("hp_project", "demo")]);
+        core.set_status("t262", "idle");
+        core.set_screen("t262", CODEX_UPDATE_SCREEN);
+
+        inbox::write(&project, "thread-state", "t-0001", "new report", "summary", "").unwrap();
+        let pane = crate::coordinator::LivePane {
+            pane_id: "t262".into(),
+            agent: "codex".into(),
+            agent_status: "idle".into(),
+            pair_since: "2026-12-03T10:00:00Z".into(),
+            ..Default::default()
+        };
+        let hc = Core::new("hc", "", &core);
+        let settings = Settings::default();
+        let mut state = State::default();
+        let mut notes = Vec::new();
+
+        // 1. First tick with Codex update prompt: holds with BOX_NOT_QUIET and sends key "2" once.
+        let outcome = nudge_with_notes(&project, &mut state, &settings, &hc, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-12-03T10:01:00Z"), &mut notes).unwrap();
+        assert_eq!(outcome, NudgeOutcome::Held(BOX_NOT_QUIET));
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("dismissed codex update prompt on pane t262"), "{notes:?}");
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains("keys t262 -- 2")).count(), 1);
+
+        // 2. 15s later (inside 60s cooldown): does NOT spam key "2" again.
+        notes.clear();
+        let outcome = nudge_with_notes(&project, &mut state, &settings, &hc, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-12-03T10:01:15Z"), &mut notes).unwrap();
+        assert_eq!(outcome, NudgeOutcome::Held(BOX_NOT_QUIET));
+        assert!(notes.is_empty());
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains("keys t262 -- 2")).count(), 1);
+
+        // 3. After 60s cooldown expires while still stuck on update prompt: sends key "2" again.
+        let outcome = nudge_with_notes(&project, &mut state, &settings, &hc, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-12-03T10:02:00Z"), &mut notes).unwrap();
+        assert_eq!(outcome, NudgeOutcome::Held(BOX_NOT_QUIET));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains("keys t262 -- 2")).count(), 2);
+
+        // 4. Once the prompt box is restored, nudge delivers normally after NUDGE_QUIET_SECS.
+        core.set_screen("t262", CODEX_EMPTY_SCREEN);
+        let outcome = nudge_with_notes(&project, &mut state, &settings, &hc, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-12-03T10:02:15Z"), &mut notes).unwrap();
+        assert_eq!(outcome, NudgeOutcome::Held(BOX_NOT_QUIET));
+        let outcome = nudge_with_notes(&project, &mut state, &settings, &hc, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-12-03T10:02:25Z"), &mut notes).unwrap();
+        assert_eq!(outcome, NudgeOutcome::Delivered);
+
+        // 5. Auto-resume on an open `codex` thread blocked by the update prompt also sends "2".
+        core.terminal("t-upd", &dir, &[("hp_agent", "hpt-demo-2"), ("hp_kind", "codex"), ("hp_project", "demo")]);
+        let upd_pane = "t-upd".to_string();
+        core.set_status_msg(&upd_pane, "error", "connection reset by peer");
+        core.set_screen(&upd_pane, CODEX_UPDATE_SCREEN);
+        let t = thread::allocate(&project, |t| {
+            t.title = "Codex update thread".into();
+            t.status = Status::Open;
+            t.pane_id = upd_pane.clone();
+            t.cwd = dir.clone();
+            t.agent = "codex".into();
+            t.agent_name = "hpt-demo-2".into();
+            t.prompt_pending = false;
+        })
+        .unwrap();
+        let (agents, panes) = hc.lists().unwrap();
+        let env = crate::paths::Env::for_test(root.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.path().to_path_buf(), config_dir: root.path().join("cfg"), runner: &core, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+        let online_fn = || true;
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:03:00Z"));
+        assert!(out.notes.iter().any(|n| n.contains(&format!("dismissed codex update prompt on pane {upd_pane}"))), "{out:?}");
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains(&format!("keys {upd_pane} -- 2"))).count(), 1);
     }
 
     #[test]

@@ -208,7 +208,12 @@ fn input_box(kind: &str, lines: &[Line]) -> Option<Vec<Line>> {
             rows.extend(lines[at + 1..end].iter().cloned());
             Some(rows)
         }
-        "codex" => last(&|_, l| trimmed_starts(l, "›")).and_then(|at| after(&lines[at], '›')).map(|row| vec![row]),
+        "codex" => {
+            if is_codex_update_prompt_lines(lines) {
+                return None;
+            }
+            last(&|_, l| trimmed_starts(l, "›")).and_then(|at| after(&lines[at], '›')).map(|row| vec![row])
+        }
         "cursor" => last(&|_, l| trimmed_starts(l, "→")).and_then(|at| after(&lines[at], '→')).map(|row| vec![row]),
         // `│ > ` (or `!` shell mode, `*` yolo mode) in a bordered box.
         "gemini" => {
@@ -408,6 +413,63 @@ fn is_agy_feedback_survey_lines(lines: &[Line]) -> bool {
     has_question && has_skip
 }
 
+/// True when `screen` shows `codex`'s blocking startup update prompt before the
+/// normal `›` input box appears:
+///
+/// ```text
+///   Update available · 0.171.0 → 0.172.0
+///   Release notes: https://github.com/openai/codex/releases/latest
+///
+/// › 1. Update now (runs `npm install -g @openai/codex`)
+///   2. Skip
+///   3. Skip until next version
+///
+///   enter continue · esc skip
+/// ```
+///
+/// Sending key `"2"` immediately selects `2. Skip` and enters Codex's
+/// `› Ask Codex to do anything` prompt box. Returns `false` whenever a real
+/// `›` prompt box (empty or typed) is already present on screen, so transcript
+/// text discussing updates never false-triggers.
+pub fn is_codex_update_prompt(screen: &str) -> bool {
+    let lines = strip(screen);
+    is_codex_update_prompt_lines(&lines)
+}
+
+fn is_codex_update_prompt_lines(lines: &[Line]) -> bool {
+    let bottom: Vec<String> = lines
+        .iter()
+        .rev()
+        .map(|l| text(l))
+        .filter(|t| !t.trim().is_empty())
+        .take(12)
+        .collect();
+    let has_header = bottom.iter().any(|l| l.contains("Update available"));
+    let has_skip = bottom.iter().any(|l| l.contains("2. Skip"));
+    let has_option_or_footer = bottom
+        .iter()
+        .any(|l| l.contains("1. Update now") || l.contains("enter continue · esc skip"));
+    if !(has_header && has_skip && has_option_or_footer) {
+        return false;
+    }
+    if let Some((prompt_idx, prompt_line)) = lines.iter().enumerate().rev().find(|(_, l)| trimmed_starts(l, "›")) {
+        let selected = after(prompt_line, '›').map(|row| text(&row)).unwrap_or_default();
+        let selected = selected.trim();
+        let is_menu_selection = selected.starts_with("1. Update now")
+            || selected.starts_with("2. Skip")
+            || selected.starts_with("3. Skip");
+        if !is_menu_selection {
+            return false;
+        }
+        if let Some(footer_idx) = lines.iter().rposition(|l| text(l).contains("enter continue · esc skip"))
+            && prompt_idx > footer_idx
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Top line index of the agent's input box (or `None` when not visible).
 fn box_top_line(kind: &str, lines: &[Line]) -> Option<usize> {
     let last = |pred: &dyn Fn(usize, &[char]) -> bool| lines.iter().enumerate().rev().find(|(i, l)| pred(*i, l)).map(|(i, _)| i);
@@ -418,7 +480,7 @@ fn box_top_line(kind: &str, lines: &[Line]) -> Option<usize> {
             (at + 1..lines.len()).find(|&i| is_rule(&lines[i]))?;
             Some(at - 1)
         }
-        "codex" => last(&|_, l| trimmed_starts(l, "›")),
+        "codex" => (!is_codex_update_prompt_lines(lines)).then(|| last(&|_, l| trimmed_starts(l, "›"))).flatten(),
         "cursor" => last(&|_, l| trimmed_starts(l, "→")),
         "gemini" => {
             let at = last(&|_, l| {
@@ -955,5 +1017,47 @@ Error ID: fda4d8bc-5638-4d31-8ab2-c9d8196b2598-96
         // appears below `>`) must return Unknown, never Empty.
         let truncated = format!("{border}\n> \n  {}\n", "─".repeat(12));
         assert_eq!(check("agy", &truncated), Draft::Unknown);
+    }
+
+    #[test]
+    fn codex_update_prompt_detector_matches_t262_and_rejects_prompt_box_screens() {
+        // Exact captured `t262` blocking startup update prompt.
+        let t262_update = "\
+  Update available · 0.171.0 → 0.172.0
+  Release notes: https://github.com/openai/codex/releases/latest
+
+› 1. Update now (runs `npm install -g @openai/codex`)
+  2. Skip
+  3. Skip until next version
+
+  enter continue · esc skip
+";
+        assert_eq!(check("codex", t262_update), Draft::Unknown);
+        assert!(is_codex_update_prompt(t262_update));
+
+        // Styled ANSI version of the same prompt also matches.
+        let styled_update = t262_update.replace("› ", "\u{1b}[1m›\u{1b}[0m ");
+        assert_eq!(check("codex", &styled_update), Draft::Unknown);
+        assert!(is_codex_update_prompt(&styled_update));
+
+        // Transcript quoting the update prompt above an active empty Codex prompt box
+        // must never false-trigger.
+        let transcript_with_empty_box = format!("{t262_update}\n› Ask Codex to do anything\n  gpt-5.4 · /Users/maxyou/repos/rexa\n");
+        assert_eq!(check("codex", &transcript_with_empty_box), Draft::Empty);
+        assert!(!is_codex_update_prompt(&transcript_with_empty_box));
+
+        // Transcript quoting the update prompt above a user draft must never false-trigger.
+        let transcript_with_draft = format!("{t262_update}\n› check the release notes\n");
+        assert_eq!(check("codex", &transcript_with_draft), Draft::Typed);
+        assert!(!is_codex_update_prompt(&transcript_with_draft));
+
+        // Normal Codex empty and draft screens => false.
+        assert!(!is_codex_update_prompt(&fixture("codex-empty.ansi")));
+        assert!(!is_codex_update_prompt(&fixture("codex-draft.ansi")));
+
+        // Partial text missing required markers => false.
+        assert!(!is_codex_update_prompt("  Update available · 0.171.0 → 0.172.0\n  1. Update now\n"));
+        assert!(!is_codex_update_prompt("  Update available · 0.171.0 → 0.172.0\n  2. Skip\n"));
+        assert!(!is_codex_update_prompt("  1. Update now\n  2. Skip\n  enter continue · esc skip\n"));
     }
 }
