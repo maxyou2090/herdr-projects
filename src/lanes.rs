@@ -1041,6 +1041,7 @@ pub fn caller_lane_resolution(ctx: &Ctx, project: &Project) -> LaneResolution {
         foreground_cwd: pane.foreground_cwd,
         terminal_id: pane.terminal_id,
         state_change_seq: 0,
+        status_ms: None,
         agent_session: pane
             .tokens
             .get(crate::core::L_SESSION)

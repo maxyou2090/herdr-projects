@@ -306,7 +306,10 @@ pub fn discover(project: &Project, record: &Coordinator, previous: &[LivePane], 
                     agent_status: a.agent_status.clone(),
                     agent_status_msg: a.agent_status_msg.clone(),
                     state_change_seq: a.state_change_seq,
-                    pair_since: same.map(|p| p.pair_since.clone()).unwrap_or_else(|| now.to_string()),
+                    pair_since: same
+                        .map(|p| p.pair_since.clone())
+                        .or_else(|| crate::core::status_ms_timestamp(a.status_ms))
+                        .unwrap_or_else(|| now.to_string()),
                     agent_session: a.session_id().to_string(),
                     lane: if split { resolution.lane_id().unwrap_or("").to_string() } else { String::new() },
                 }
@@ -3434,6 +3437,26 @@ mod tests {
         assert_eq!(same[0].pair_since, "2026-09-23T10:00:00Z");
         let changed = discover(&project, &record, &first, &[agent("w1:p1", &dir, "working", 6)], "2026-09-23T10:02:00Z");
         assert_eq!(changed[0].pair_since, "2026-09-23T10:02:00Z");
+    }
+
+    #[test]
+    fn discovery_uses_status_ms_when_pair_since_is_unrecorded_after_restart() {
+        let (_root, project) = project();
+        let record = Coordinator { cwd: project.canonical_dir().to_string_lossy().into_owned(), ..Coordinator::default() };
+        let dir = record.cwd.clone();
+        // Coordinator became idle 30s before `now`; ticker just restarted (`previous` is empty).
+        let now_ts: jiff::Timestamp = "2026-09-23T10:00:30Z".parse().unwrap();
+        let idle_at_ts: jiff::Timestamp = "2026-09-23T10:00:00Z".parse().unwrap();
+        let a = Agent {
+            status_ms: Some((idle_at_ts.as_millisecond()) as u64),
+            ..agent("w1:p1", &dir, "idle", 5)
+        };
+        let discovered = discover(&project, &record, &[], &[a], "2026-09-23T10:00:30Z");
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].pair_since, "2026-09-23T10:00:00Z");
+        // Immediately eligible for nudge without waiting another 15s tick.
+        let targets = nudge_target(&project, &discovered, now_ts);
+        assert_eq!(targets.len(), 1);
     }
 
     #[test]
