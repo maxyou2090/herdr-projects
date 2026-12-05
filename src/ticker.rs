@@ -4374,7 +4374,7 @@ mod tests {
         // skipping the project because `record.socket.is_empty()`).
         assert!(brief_pass_in(&ctx, &log));
         assert!(
-            core.calls.borrow().iter().any(|c| c.contains(" ls")),
+            core.calls.borrow().iter().any(|c| c.contains(" connect") || c.contains(" ls")),
             "brief_pass_in must query default session when socket is empty: {:?}",
             core.calls.borrow()
         );

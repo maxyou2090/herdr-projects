@@ -669,8 +669,8 @@ mod tests {
         let herdr = Core::new("hc", "", &core);
         sync_labels(&project, &herdr);
 
-        let ls_calls = core.calls.borrow().iter().filter(|c| c.as_str() == "hc --json ls").count();
-        assert_eq!(ls_calls, 1, "sync_labels must share one workspace_list call: {:?}", core.calls.borrow());
+        let list_calls = core.calls.borrow().iter().filter(|c| c.as_str() == "hc connect").count();
+        assert_eq!(list_calls, 1, "sync_labels must share one workspace_list call: {:?}", core.calls.borrow());
     }
 
     #[test]

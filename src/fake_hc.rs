@@ -8,7 +8,7 @@
 //! short row `ls` prints, `get` with the whole terminal, `send` refuses a
 //! `blocked` program, and a killed terminal is `finished`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use anyhow::Result;
 
@@ -56,6 +56,9 @@ pub struct FakeCore {
     pub terminals: RefCell<Vec<Terminal>>,
     /// Every command line the adapter ran, for assertions.
     pub calls: RefCell<Vec<String>>,
+    /// When true, `hc connect` fails as unsupported so tests can verify the
+    /// legacy `hc --json ls` + `hc --json get` fallback path.
+    pub disable_connect: Cell<bool>,
     next: RefCell<u32>,
 }
 
@@ -113,6 +116,10 @@ fn full(term: &Terminal) -> serde_json::Value {
 impl FakeCore {
     pub fn new() -> Self {
         FakeCore::default()
+    }
+
+    pub fn disable_connect(&self) {
+        self.disable_connect.set(true);
     }
 
     /// A live terminal running `argv`, as `hc run --bg` would leave it.
@@ -268,8 +275,78 @@ impl FakeCore {
         Some(std::cell::RefMut::map(terminals, move |all| &mut all[index]))
     }
 
-    /// The one call path: `hc --json <command> <args...>`.
-    fn dispatch(&self, args: &[String]) -> Result<Output> {
+    /// Handles JSON-RPC 2.0 lines sent on stdin to `hc connect`.
+    fn dispatch_connect(&self, stdin: &str) -> Result<Output> {
+        let mut replies = Vec::new();
+        for line in stdin.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(req) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                replies.push(
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": serde_json::Value::Null,
+                        "error": {"code": -32700, "message": "parse error"}
+                    })
+                    .to_string(),
+                );
+                continue;
+            };
+            let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let method = req.get("method").and_then(serde_json::Value::as_str).unwrap_or_default();
+            let params = req.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
+            let reply = match method {
+                "hello" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "version": "0.1.23",
+                        "generation": 1,
+                        "methods": ["hello", "terminal.list"],
+                    }
+                }),
+                "terminal.list" => {
+                    let all = params.get("all").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                    let terms = self.terminals.borrow();
+                    let list: Vec<serde_json::Value> = terms
+                        .iter()
+                        .filter(|t| all || t.state == "live")
+                        .map(full)
+                        .collect();
+                    let hidden_finished = if all {
+                        0
+                    } else {
+                        terms.iter().filter(|t| t.state != "live").count()
+                    };
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "terminals": list,
+                            "hidden_finished": hidden_finished,
+                            "machines": [],
+                        }
+                    })
+                }
+                other => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32601, "message": format!("method not found: {other}")}
+                }),
+            };
+            replies.push(reply.to_string());
+        }
+        let mut stdout = replies.join("\n");
+        if !stdout.is_empty() {
+            stdout.push('\n');
+        }
+        ok(stdout)
+    }
+
+    /// The one call path: `hc --json <command> <args...>` (or `hc connect`).
+    fn dispatch(&self, args: &[String], stdin: Option<&str>) -> Result<Output> {
         self.expire();
         let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
         let json = !args.is_empty() && args[0] == "--json";
@@ -279,6 +356,12 @@ impl FakeCore {
         match (args.first().copied().unwrap_or_default(), &args[1..]) {
             ("--version", _) => ok("hc 0.1.21\n"),
             ("server", ["status"]) => ok("{\"core\":{\"id\":\"fake\"}}\n"),
+            ("connect", _) => {
+                if self.disable_connect.get() {
+                    return fail("unsupported", "connect disabled in fake core");
+                }
+                self.dispatch_connect(stdin.unwrap_or_default())
+            }
             ("ls", _) => {
                 let live: Vec<serde_json::Value> = self
                     .terminals
@@ -433,7 +516,7 @@ impl FakeCore {
 impl Runner for FakeCore {
     fn run(&self, cmd: &Cmd) -> Result<Output> {
         self.calls.borrow_mut().push(cmd.display());
-        self.dispatch(&cmd.args)
+        self.dispatch(&cmd.args, cmd.stdin.as_deref())
     }
 
     fn run_foreground(&self, cmd: &Cmd, _poll: &mut dyn FnMut() -> bool) -> Result<Option<i32>> {

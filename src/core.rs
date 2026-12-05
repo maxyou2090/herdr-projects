@@ -511,6 +511,39 @@ impl Term {
     }
 }
 
+fn is_remote_term(term: &Term) -> bool {
+    is_remote_address(&term.address) || term.name.as_deref().is_some_and(is_remote_address)
+}
+
+fn term_cache_id(term: &Term) -> String {
+    term.name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(&term.address)
+        .to_string()
+}
+
+fn parse_terminal_list_rpc(stdout: &str) -> Option<Vec<Term>> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(reply) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if reply.get("id").and_then(serde_json::Value::as_u64) != Some(1) {
+            continue;
+        }
+        if reply.get("error").is_some_and(|e| !e.is_null()) {
+            return None;
+        }
+        let terminals = reply.get("result")?.get("terminals")?.clone();
+        return serde_json::from_value::<Vec<Term>>(terminals).ok();
+    }
+    None
+}
+
 /// The Space and tab a terminal sits in: hp's labels, else the app's copies.
 fn space_and_tab(term: &Term) -> (String, String) {
     let space = [term.label(L_WS), term.label(L_APP_SPACE)].into_iter().find(|value| !value.is_empty()).unwrap_or_default();
@@ -839,26 +872,99 @@ impl<'a> Core<'a> {
         Err(CoreError { code: "failed".into(), message: format!("`hc {}`: {}", args.join(" "), out.error_text()) })
     }
 
-    /// Every live terminal of this session, with its labels: `hc ls` prints one
-    /// short row per terminal and leaves the labels to `hc get`.
+    /// Every live local terminal of this session, with its labels.
+    ///
+    /// Uses a single JSON-RPC 2.0 `terminal.list` call over `hc connect`
+    /// (which returns full `Public(Terminal)` records including `labels`) and
+    /// populates `view` when a pass is active. Falls back cleanly to the
+    /// legacy `hc --json ls` + `hc --json get <id>` loop only when
+    /// `hc connect` is unsupported or fails (e.g. older mocks or scripted
+    /// test runners).
     fn terminals(&self) -> Result<Vec<Term>, CoreError> {
-        let ids = match view::ids(&self.session) {
-            Some(ids) => ids,
-            None => {
-                let ids = self.row_ids()?;
-                view::put_ids(&self.session, &ids);
-                ids
+        if let Some(ids) = view::ids(&self.session) {
+            let mut out = Vec::new();
+            for id in ids {
+                if let Ok(term) = self.term(&id)
+                    && term.live()
+                    && !is_remote_term(&term)
+                {
+                    out.push(term);
+                }
             }
-        };
+            return Ok(out);
+        }
+
+        match self.list_terminals_rpc() {
+            Ok(Some(terms)) => {
+                let mut ids = Vec::with_capacity(terms.len());
+                let mut out = Vec::with_capacity(terms.len());
+                for term in terms {
+                    if !term.live() || is_remote_term(&term) {
+                        continue;
+                    }
+                    let id = term_cache_id(&term);
+                    if id.is_empty() {
+                        continue;
+                    }
+                    view::put_term(&self.session, &id, &term);
+                    ids.push(id);
+                    out.push(term);
+                }
+                view::put_ids(&self.session, &ids);
+                Ok(out)
+            }
+            Ok(None) => self.terminals_legacy(),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Legacy `hc --json ls` + N × `hc --json get <id>` listing used when
+    /// `hc connect` is unavailable or unsupported by a test mock.
+    fn terminals_legacy(&self) -> Result<Vec<Term>, CoreError> {
+        let ids = self.row_ids()?;
+        view::put_ids(&self.session, &ids);
         let mut out = Vec::new();
         for id in ids {
             if let Ok(term) = self.term(&id)
                 && term.live()
+                && !is_remote_term(&term)
             {
                 out.push(term);
             }
         }
         Ok(out)
+    }
+
+    /// Runs a single JSON-RPC 2.0 `terminal.list` request over `hc connect`.
+    ///
+    /// Returns:
+    /// - `Ok(Some(terms))` when `hc connect` succeeded and returned a valid
+    ///   `terminal.list` result.
+    /// - `Ok(None)` when `hc connect` is unsupported or returned a non-zero
+    ///   exit / invalid JSON-RPC reply so the caller falls back to `ls` + `get`.
+    /// - `Err(CoreError { code: "timeout", .. })` when `hc connect` timed out
+    ///   (avoids paying a second timeout on fallback).
+    fn list_terminals_rpc(&self) -> Result<Option<Vec<Term>>, CoreError> {
+        const REQUEST: &str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"terminal.list\",\"params\":{}}\n";
+        let mut cmd = self.cmd(CALL_TIMEOUT).arg("connect");
+        if !self.session.is_empty() {
+            cmd = cmd.args(["--session", &self.session]);
+        }
+        cmd.stdin = Some(REQUEST.to_string());
+        let out = match self.runner.run(&cmd) {
+            Ok(out) => out,
+            Err(_) => return Ok(None),
+        };
+        if out.timed_out {
+            return Err(CoreError {
+                code: "timeout".into(),
+                message: "`hc connect` timed out".into(),
+            });
+        }
+        if !out.success() {
+            return Ok(None);
+        }
+        Ok(parse_terminal_list_rpc(&out.stdout))
     }
 
     /// The local terminal ids `hc ls` lists for this session, in its order.
@@ -1915,20 +2021,22 @@ mod tests {
         let second = herdr.terminals().unwrap();
         assert_eq!(first.len(), 2);
         assert_eq!(second.len(), 2);
-        assert_eq!(fake.calls.borrow().iter().filter(|c| c.as_str() == "hc --json ls").count(), 1, "{:?}", fake.calls.borrow());
-        assert_eq!(fake.calls.borrow().iter().filter(|c| c.starts_with("hc --json get")).count(), 2, "{:?}", fake.calls.borrow());
+        assert_eq!(fake.calls.borrow().iter().filter(|c| c.as_str() == "hc connect").count(), 1, "{:?}", fake.calls.borrow());
+        assert_eq!(fake.calls.borrow().iter().filter(|c| c.starts_with("hc --json get")).count(), 0, "{:?}", fake.calls.borrow());
 
-        // A label write is the whole change: no `hc get` needed to see it.
+        // A label write is the whole change: no `hc get` or second `hc connect` needed to see it.
         herdr.set_labels("t52", &[("hp_ws_label".to_string(), "REXA".to_string())]).unwrap();
         let labels = herdr.workspace_label("sp1").unwrap();
         assert_eq!(labels, "REXA");
-        assert_eq!(fake.calls.borrow().iter().filter(|c| c.starts_with("hc --json get")).count(), 2, "{:?}", fake.calls.borrow());
+        assert_eq!(fake.calls.borrow().iter().filter(|c| c.as_str() == "hc connect").count(), 1, "{:?}", fake.calls.borrow());
+        assert_eq!(fake.calls.borrow().iter().filter(|c| c.starts_with("hc --json get")).count(), 0, "{:?}", fake.calls.borrow());
 
         // Outside a pass the session is read as it is.
         view::end();
-        let gets = fake.calls.borrow().iter().filter(|c| c.starts_with("hc --json get")).count();
+        let connects = fake.calls.borrow().iter().filter(|c| c.as_str() == "hc connect").count();
         herdr.terminals().unwrap();
-        assert!(fake.calls.borrow().iter().filter(|c| c.starts_with("hc --json get")).count() > gets + 1);
+        assert_eq!(fake.calls.borrow().iter().filter(|c| c.as_str() == "hc connect").count(), connects + 1);
+        assert_eq!(fake.calls.borrow().iter().filter(|c| c.starts_with("hc --json get")).count(), 0);
     }
 
     /// A terminal that core starts or ends is not in the held view: the write
@@ -2367,30 +2475,30 @@ mod tests {
 
         view::begin();
         assert_eq!(herdr.terminals().unwrap().len(), 2);
-        let ls_count = || fake.calls.borrow().iter().filter(|c| c.as_str() == "hc --json ls").count();
+        let connect_count = || fake.calls.borrow().iter().filter(|c| c.as_str() == "hc connect").count();
         let get_count = |pane: &str| fake.calls.borrow().iter().filter(|c| c.as_str() == format!("hc --json get {pane}")).count();
-        assert_eq!(ls_count(), 1);
-        assert_eq!(get_count("t1"), 1);
-        assert_eq!(get_count("t2"), 1);
+        assert_eq!(connect_count(), 1);
+        assert_eq!(get_count("t1"), 0);
+        assert_eq!(get_count("t2"), 0);
 
-        // send/keys/interrupt only forget the target pane (`t1`), keeping `hc ls` and `t2` cached.
+        // send/keys/interrupt only forget the target pane (`t1`), keeping the session list and `t2` cached.
         herdr.agent_prompt_started("t1", "hello").unwrap();
         assert_eq!(herdr.terminals().unwrap().len(), 2);
-        assert_eq!(ls_count(), 1, "send must not drop session terminal list");
-        assert_eq!(get_count("t1"), 2, "target pane must be refreshed");
-        assert_eq!(get_count("t2"), 1, "other panes must stay cached");
+        assert_eq!(connect_count(), 1, "send must not drop session terminal list");
+        assert_eq!(get_count("t1"), 1, "target pane must be refreshed");
+        assert_eq!(get_count("t2"), 0, "other panes must stay cached");
 
         herdr.agent_send_keys("t1", &["enter".to_string()]).unwrap();
         assert_eq!(herdr.terminals().unwrap().len(), 2);
-        assert_eq!(ls_count(), 1);
-        assert_eq!(get_count("t1"), 3);
-        assert_eq!(get_count("t2"), 1);
+        assert_eq!(connect_count(), 1);
+        assert_eq!(get_count("t1"), 2);
+        assert_eq!(get_count("t2"), 0);
 
         herdr.interrupt("t1").unwrap();
         assert_eq!(herdr.terminals().unwrap().len(), 2);
-        assert_eq!(ls_count(), 1);
-        assert_eq!(get_count("t1"), 4);
-        assert_eq!(get_count("t2"), 1);
+        assert_eq!(connect_count(), 1);
+        assert_eq!(get_count("t1"), 3);
+        assert_eq!(get_count("t2"), 0);
 
         view::end();
     }
@@ -2553,6 +2661,128 @@ mod tests {
         assert!(!agent.ready_for_brief("unknown-harness"));
         agent.interactive_ready = false;
         assert!(!agent.ready_for_brief("agy"));
+    }
+
+    #[test]
+    fn terminals_uses_single_hc_connect_rpc_and_parses_full_records() {
+        let runner = crate::runner::fake::FakeRunner::new();
+        let rpc_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "hidden_finished": 2,
+                "machines": [],
+                "terminals": [
+                    {
+                        "address": "t10",
+                        "name": "hp-demo-1",
+                        "cwd": "/tmp/demo",
+                        "foreground": {"argv": ["agy"], "cwd": "/tmp/demo/sub", "name": "agy", "pid": 4242},
+                        "keep": true,
+                        "labels": {
+                            "hp_project": "demo",
+                            "hp_ws": "sp1",
+                            "hp_agent": "hpc-demo",
+                            "hp_kind": "agy"
+                        },
+                        "state": "live",
+                        "reported": true,
+                        "status": {"app": "antigravity", "state": "done", "msg": "ready"},
+                        "status_ms": 1796460202205u64,
+                        "turn": 7,
+                        "reason": null,
+                        "pid": 1001,
+                        "exit_code": null
+                    }
+                ]
+            }
+        });
+        runner.on("hc connect", crate::runner::fake::ok(&format!("{rpc_reply}\n")));
+
+        let herdr = Core::new("hc", "work", &runner);
+        let terms = herdr.terminals().unwrap();
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0].address, "t10");
+        assert_eq!(terms[0].name.as_deref(), Some("hp-demo-1"));
+        assert_eq!(terms[0].cwd(), "/tmp/demo");
+        assert_eq!(terms[0].foreground_cwd(), "/tmp/demo/sub");
+        assert_eq!(terms[0].status_ms, Some(1796460202205));
+        assert_eq!(terms[0].label("hp_project"), "demo");
+        assert_eq!(terms[0].label("hp_kind"), "agy");
+        assert_eq!(terms[0].turn, 7);
+        assert!(terms[0].reported);
+        let status = terms[0].status.as_ref().unwrap();
+        assert_eq!(status.state, "done");
+        assert_eq!(status.app.as_deref(), Some("antigravity"));
+        assert_eq!(status.msg.as_deref(), Some("ready"));
+
+        assert_eq!(runner.count("hc connect"), 1);
+        assert_eq!(runner.count("hc --json ls"), 0);
+        assert_eq!(runner.count("hc --json get"), 0);
+        let call = &runner.calls.borrow()[0];
+        assert_eq!(call.args, vec!["connect", "--session", "work"]);
+        assert!(call.stdin.as_deref().unwrap_or("").contains("\"terminal.list\""));
+    }
+
+    #[test]
+    fn terminals_falls_back_to_ls_and_get_when_hc_connect_fails() {
+        // Case 1: FakeCore with connect disabled (non-zero unsupported error).
+        let fake = crate::fake_hc::FakeCore::new();
+        fake.disable_connect();
+        fake.terminal("hp-demo-1", "/tmp/demo", &[("hp_project", "demo"), ("hp_ws", "sp1")]);
+        fake.set_status("hp-demo-1", "idle");
+
+        let herdr = Core::new("hc", "", &fake);
+        let terms = herdr.terminals().unwrap();
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0].pane_id(), "hp-demo-1");
+        assert_eq!(terms[0].label("hp_project"), "demo");
+        assert_eq!(fake.calls.borrow().iter().filter(|c| c.as_str() == "hc connect").count(), 1);
+        assert_eq!(fake.calls.borrow().iter().filter(|c| c.as_str() == "hc --json ls").count(), 1);
+        assert_eq!(fake.calls.borrow().iter().filter(|c| c.starts_with("hc --json get")).count(), 1);
+
+        // Case 2: Scripted FakeRunner that only mocks `ls` and `get` (no rule for `connect`).
+        let runner = crate::runner::fake::FakeRunner::new();
+        runner.on("ls", crate::runner::fake::ok(r#"{"terminals":[{"address":"t1","name":"hp-a"}]}"#));
+        runner.on(
+            "get hp-a",
+            crate::runner::fake::ok(r#"{"address":"t1","name":"hp-a","labels":{"hp_project":"a"},"cwd":"/tmp/a","state":"live","turn":2,"reason":null}"#),
+        );
+        let herdr2 = Core::new("hc", "", &runner);
+        let terms2 = herdr2.terminals().unwrap();
+        assert_eq!(terms2.len(), 1);
+        assert_eq!(terms2[0].label("hp_project"), "a");
+        assert_eq!(terms2[0].turn, 2);
+    }
+
+    #[test]
+    fn terminals_excludes_remote_addresses_containing_slash() {
+        let fake = crate::fake_hc::FakeCore::new();
+        fake.terminal("hp-local-1", "/tmp/local", &[("hp_project", "demo")]);
+        {
+            let mut terms = fake.terminals.borrow_mut();
+            terms.push(crate::fake_hc::Terminal {
+                address: "box/t7".into(),
+                name: String::new(),
+                cwd: "/home/dev/demo".into(),
+                state: "live".into(),
+                ..Default::default()
+            });
+            terms.push(crate::fake_hc::Terminal {
+                address: "t9".into(),
+                name: "peer/hp-remote".into(),
+                cwd: "/home/dev/demo".into(),
+                state: "live".into(),
+                ..Default::default()
+            });
+        }
+
+        let herdr = Core::new("hc", "", &fake);
+        let terms = herdr.terminals().unwrap();
+        assert_eq!(terms.len(), 1, "remote terminals with '/' must be excluded: {terms:?}");
+        assert_eq!(terms[0].pane_id(), "hp-local-1");
+        assert_eq!(fake.calls.borrow().iter().filter(|c| c.as_str() == "hc connect").count(), 1);
+        assert_eq!(fake.calls.borrow().iter().filter(|c| c.starts_with("hc --json get")).count(), 0);
     }
 
     #[test]
