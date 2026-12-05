@@ -15,8 +15,10 @@ use crate::threads;
 use crate::{inbox, pr, routine};
 
 /// A nudge waits until the coordinator's input box has looked empty for this
-/// long: Herdr 0.9.1 cannot say when a key was last pressed in a pane, and
-/// typing shows in the box.
+/// long. `herdr-core` enforces its own `draft_wait` window (default 60s) on
+/// `hc send`, which blocks until timeout; checking the input box here lets
+/// the ticker skip nudging quietly while a user has an unsubmitted draft,
+/// avoiding `CALL_TIMEOUT` errors.
 pub const NUDGE_QUIET_SECS: i64 = 10;
 /// How long a lane's nudge must already have been held before `hp context`
 /// calls it news ([`held_note`]). Every wait the nudge actually has must have

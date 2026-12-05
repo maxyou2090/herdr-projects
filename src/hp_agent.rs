@@ -142,11 +142,35 @@ fn screen_with(hc: &str, terminal: &str) -> Option<String> {
     screen_text(&buf)
 }
 
+/// Parsed reply from `hc --json read`, including optional completeness
+/// metadata (`complete` and `why`: `gap`, `unaligned`, `working`, `blocked`,
+/// `error`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScreenRead {
+    text: String,
+    #[allow(dead_code)]
+    complete: bool,
+    #[allow(dead_code)]
+    why: Option<String>,
+}
+
+fn parse_screen_read(stdout: &[u8]) -> Option<ScreenRead> {
+    let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    let text = value.get("text")?.as_str()?.to_string();
+    let complete = value.get("complete").and_then(serde_json::Value::as_bool).unwrap_or(true);
+    let why = value
+        .get("why")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(ScreenRead { text, complete, why })
+}
+
 /// The `text` of `hc --json read`'s answer — the pane's screen, styling
 /// dropped, which is what `prompt_box` and `trust_screen` read.
 fn screen_text(stdout: &[u8]) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
-    Some(value.get("text")?.as_str()?.to_string())
+    parse_screen_read(stdout).map(|read| read.text)
 }
 
 /// Runs the agent to its end, reporting the states its screen proves while it
@@ -273,6 +297,24 @@ mod tests {
         assert_eq!(screen_text(b"no such terminal"), None);
         assert_eq!(screen_text(br#"{"error":{"kind":"not_found"}}"#), None);
         assert_eq!(screen_text(br#"{"text":null}"#), None);
+    }
+
+    #[test]
+    fn parse_screen_read_handles_complete_and_why_variants() {
+        for why in ["gap", "unaligned", "working", "blocked", "error"] {
+            let payload = format!(r#"{{"complete":false,"how":"stitched","why":"{why}","text":"hello"}}"#);
+            let parsed = parse_screen_read(payload.as_bytes()).expect("should parse incomplete read");
+            assert_eq!(parsed.text, "hello");
+            assert!(!parsed.complete);
+            assert_eq!(parsed.why.as_deref(), Some(why));
+            assert_eq!(screen_text(payload.as_bytes()).as_deref(), Some("hello"));
+        }
+
+        let legacy = br#"{"text":"plain"}"#;
+        let parsed = parse_screen_read(legacy).expect("should parse omitted complete/why");
+        assert_eq!(parsed.text, "plain");
+        assert!(parsed.complete);
+        assert_eq!(parsed.why, None);
     }
 
     #[cfg(unix)]

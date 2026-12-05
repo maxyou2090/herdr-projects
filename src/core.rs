@@ -192,6 +192,10 @@ pub struct Agent {
     pub terminal_id: String,
     #[serde(default)]
     pub state_change_seq: u64,
+    /// Unix epoch milliseconds when core last recorded a status change for this
+    /// terminal (`status_ms` from `hc get` / `terminal.list`).
+    #[serde(default)]
+    pub status_ms: Option<u64>,
     #[serde(default)]
     pub agent_session: Option<AgentSession>,
     #[serde(default)]
@@ -242,6 +246,29 @@ impl Agent {
     }
 }
 
+/// True when a core terminal or Space id belongs to a remote machine
+/// (`machine/tN`, `machine/sp...`) introduced by `hc machine` / `herdr home`.
+pub(crate) fn is_remote_address(id: &str) -> bool {
+    id.contains('/')
+}
+
+/// True when `space` is a local `herdr-app` Space id (`sp...`, never a remote
+/// `machine/sp...` or `sp.../…` address).
+pub(crate) fn is_app_space(space: &str) -> bool {
+    space.starts_with("sp") && !is_remote_address(space)
+}
+
+/// Converts core's `status_ms` (milliseconds since Unix epoch) into an
+/// ISO-8601 UTC timestamp truncated to the whole second (matching
+/// `project::now()`). Returns `None` when absent, zero, or out of range.
+pub(crate) fn status_ms_timestamp(status_ms: Option<u64>) -> Option<String> {
+    let ms = status_ms.filter(|&ms| ms > 0)?;
+    let ms_i64 = i64::try_from(ms).ok()?;
+    let ts = jiff::Timestamp::from_millisecond(ms_i64).ok()?;
+    let whole = jiff::Timestamp::from_second(ts.as_second()).ok()?;
+    Some(whole.to_string())
+}
+
 /// The directory a pane's agent works in.
 pub fn own_dir<'a>(cwd: &'a str, foreground_cwd: &'a str) -> &'a str {
     if foreground_cwd.is_empty() { cwd } else { foreground_cwd }
@@ -271,6 +298,42 @@ pub struct Created {
     pub workspace_id: String,
     pub tab_id: String,
     pub pane_id: String,
+}
+
+/// Structured reply from `hc --json read`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReadOutput {
+    pub text: String,
+    /// Whether core considers the read complete (`true` when omitted by older cores).
+    pub complete: bool,
+    /// Optional reason when `complete` is `false` (e.g. `"gap"`, `"unaligned"`,
+    /// `"working"`, `"blocked"`, `"error"`).
+    pub why: Option<String>,
+}
+
+impl ReadOutput {
+    pub(crate) fn from_json(value: &serde_json::Value) -> Self {
+        let text = value["text"].as_str().unwrap_or_default().to_string();
+        let complete = value["complete"].as_bool().unwrap_or(true);
+        let why = value["why"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Self { text, complete, why }
+    }
+
+    /// A short human-readable note when core reported an incomplete read, or
+    /// `None` when the read was complete.
+    pub fn incomplete_note(&self) -> Option<String> {
+        if self.complete {
+            return None;
+        }
+        Some(match self.why.as_deref() {
+            Some(why) => format!("[incomplete read: {why}]"),
+            None => "[incomplete read]".to_string(),
+        })
+    }
 }
 
 /// The outcome `hc interrupt` reported after pressing the stop key.
@@ -315,7 +378,11 @@ struct Term {
     #[serde(default)]
     last_cwd: Option<String>,
     #[serde(default)]
+    foreground: Option<TermForeground>,
+    #[serde(default)]
     status: Option<TermStatus>,
+    #[serde(default)]
+    status_ms: Option<u64>,
     #[serde(default)]
     turn: u64,
     #[serde(default)]
@@ -394,6 +461,12 @@ impl TerminalFate {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+struct TermForeground {
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
 struct TermStatus {
     #[serde(default)]
     state: String,
@@ -427,6 +500,14 @@ impl Term {
     }
     fn cwd(&self) -> String {
         if self.cwd.is_empty() { self.last_cwd.clone().unwrap_or_default() } else { self.cwd.clone() }
+    }
+    fn foreground_cwd(&self) -> String {
+        self.foreground
+            .as_ref()
+            .and_then(|fg| fg.cwd.as_deref())
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.cwd())
     }
 }
 
@@ -780,20 +861,23 @@ impl<'a> Core<'a> {
         Ok(out)
     }
 
-    /// The terminal ids `hc ls` lists for this session, in its order.
+    /// The local terminal ids `hc ls` lists for this session, in its order.
+    /// Remote peer terminals (`machine/tN`, containing `'/'`) are skipped so
+    /// slow or disconnected remote machines never stall local ticks or pollute
+    /// Space ownership checks.
     fn row_ids(&self) -> Result<Vec<String>, CoreError> {
         let result = self.json(&["ls"], CALL_TIMEOUT)?;
         let rows = result["terminals"].as_array().cloned().unwrap_or_default();
         let mut out = Vec::new();
         for row in rows {
-            let id = row["name"]
-                .as_str()
-                .filter(|n| !n.is_empty())
-                .or_else(|| row["address"].as_str())
-                .unwrap_or_default()
-                .to_string();
+            let address = row["address"].as_str().unwrap_or_default();
+            let name = row["name"].as_str().filter(|n| !n.is_empty());
+            if is_remote_address(address) || name.is_some_and(is_remote_address) {
+                continue;
+            }
+            let id = name.unwrap_or(address);
             if !id.is_empty() {
-                out.push(id);
+                out.push(id.to_string());
             }
         }
         Ok(out)
@@ -940,7 +1024,7 @@ impl<'a> Core<'a> {
             tab_id: t.label(L_TAB),
             workspace_id: t.label(L_WS),
             cwd: t.cwd(),
-            foreground_cwd: t.cwd(),
+            foreground_cwd: t.foreground_cwd(),
             terminal_id: t.address.clone(),
             tokens: t.labels.clone(),
         }
@@ -957,9 +1041,10 @@ impl<'a> Core<'a> {
             agent_status: if t.reported { status.state.clone() } else { String::new() },
             agent_status_msg: if t.reported { clean_status_msg(status.msg.as_deref()) } else { String::new() },
             cwd: t.cwd(),
-            foreground_cwd: t.cwd(),
+            foreground_cwd: t.foreground_cwd(),
             terminal_id: t.address.clone(),
             state_change_seq: t.turn,
+            status_ms: if t.reported { t.status_ms } else { None },
             agent_session: {
                 let value = t.label(L_SESSION);
                 (!value.is_empty()).then_some(AgentSession { value })
@@ -1058,6 +1143,7 @@ impl<'a> Core<'a> {
         let mut args: Vec<String> = vec![
             "run".into(),
             "--bg".into(),
+            "--keep".into(),
             "--no-parent".into(),
             "--name".into(),
             name.to_string(),
@@ -1143,7 +1229,7 @@ impl<'a> Core<'a> {
             .find(|t| t.label(L_WS) == workspace && !t.label(L_WS_LABEL).is_empty())
             .map(|t| t.label(L_WS_LABEL))
             .unwrap_or_default();
-        if workspace.starts_with("sp") && crate::app::running(self.runner) {
+        if is_app_space(workspace) && crate::app::running(self.runner) {
             let tab = format!("{}-{}", workspace, suffix());
             let name = self.next_name(label)?;
             let term = self.start(
@@ -1262,16 +1348,7 @@ impl<'a> Core<'a> {
 
     /// One pane as this binary sees panes, or an error when it is not live.
     pub fn pane_get(&self, pane: &str) -> Result<Pane, CoreError> {
-        let term = self.term(pane)?;
-        Ok(Pane {
-            pane_id: term.pane_id(),
-            tab_id: term.label(L_TAB),
-            workspace_id: term.label(L_WS),
-            cwd: term.cwd(),
-            foreground_cwd: term.cwd(),
-            terminal_id: term.address.clone(),
-            tokens: term.labels.clone(),
-        })
+        Ok(Self::term_to_pane(&self.term(pane)?))
     }
 
     /// The kind of agent a pane runs, from the label this binary writes.
@@ -1284,7 +1361,7 @@ impl<'a> Core<'a> {
     /// Ends every terminal of a Space. One that will not go does not keep the
     /// others: the first refusal is returned once the rest are tried.
     pub fn workspace_close(&self, workspace: &str) -> Result<(), CoreError> {
-        if workspace.starts_with("sp") && crate::app::running(self.runner) && crate::app::space_close(self.runner, workspace) {
+        if is_app_space(workspace) && crate::app::running(self.runner) && crate::app::space_close(self.runner, workspace) {
             view::forget();
             return Ok(());
         }
@@ -1416,7 +1493,7 @@ impl<'a> Core<'a> {
         if let Err(error) = self.workspace_rename(space, label) {
             notes.push(format!("could not name Space {space} `{label}` ({error})"));
         }
-        if !space.starts_with("sp") || !crate::app::running(self.runner) {
+        if !is_app_space(space) || !crate::app::running(self.runner) {
             return notes;
         }
         match crate::app::space_name(self.runner, space) {
@@ -1445,7 +1522,7 @@ impl<'a> Core<'a> {
         if let Err(error) = self.tab_rename(tab, label) {
             notes.push(format!("could not name tab {tab} `{label}` ({error})"));
         }
-        if space.is_empty() || !space.starts_with("sp") || !crate::app::running(self.runner) {
+        if space.is_empty() || !is_app_space(space) || !crate::app::running(self.runner) {
             return notes;
         }
         let address = self.term(pane).map(|term| term.address).unwrap_or_default();
@@ -1488,7 +1565,7 @@ impl<'a> Core<'a> {
         // it (`herdr.tab`); the window itself is then the only source of the tab
         // id, and hp's record needs one either way.
         if tab.is_empty()
-            && space.starts_with("sp")
+            && is_app_space(&space)
             && crate::app::running(self.runner)
             && let Some(shown) = crate::app::shown(self.runner, &space, &term.address)
         {
@@ -1561,27 +1638,7 @@ impl<'a> Core<'a> {
 
     /// One agent by pane id.
     fn agent(&self, pane: &str) -> Result<Agent, CoreError> {
-        let term = self.term(pane)?;
-        let status = term.status.clone().unwrap_or_default();
-        Ok(Agent {
-            pane_id: term.pane_id(),
-            tab_id: term.label(L_TAB),
-            workspace_id: term.label(L_WS),
-            name: term.label(L_AGENT),
-            agent: crate::agents::canonical_kind(&term.label(L_KIND)).to_string(),
-            agent_status: if term.reported { status.state.clone() } else { String::new() },
-            agent_status_msg: if term.reported { clean_status_msg(status.msg.as_deref()) } else { String::new() },
-            cwd: term.cwd(),
-            foreground_cwd: term.cwd(),
-            terminal_id: term.address.clone(),
-            state_change_seq: term.turn,
-            agent_session: {
-                let value = term.label(L_SESSION);
-                (!value.is_empty()).then_some(AgentSession { value })
-            },
-            interactive_ready: term.reported,
-            tokens: term.labels.clone(),
-        })
+        Ok(Self::term_to_agent(&self.term(pane)?))
     }
 
     /// Submits a prompt. core refuses to type into a `blocked` program unless
@@ -1618,15 +1675,27 @@ impl<'a> Core<'a> {
 
     /// The agent's screen and history as core keeps it: plain text, which is
     /// all `hc read` prints.
+    #[cfg(test)]
     pub fn agent_read(&self, target: &str, lines: Option<usize>) -> Result<String, CoreError> {
+        self.agent_read_detail(target, lines).map(|out| out.text)
+    }
+
+    /// Like [`Self::agent_read`], preserving core's `complete` and `why` metadata
+    /// (`gap`, `unaligned`, `working`, `blocked`, `error`).
+    pub fn agent_read_detail(&self, target: &str, lines: Option<usize>) -> Result<ReadOutput, CoreError> {
         let lines = lines.map(|n| n.to_string()).unwrap_or_else(|| "0".into());
         let result = self.json(&["read", target, "--lines", &lines], CALL_TIMEOUT)?;
-        Ok(result["text"].as_str().unwrap_or_default().to_string())
+        Ok(ReadOutput::from_json(&result))
     }
 
     pub fn agent_screen(&self, target: &str) -> Result<String, CoreError> {
+        self.agent_screen_detail(target).map(|out| out.text)
+    }
+
+    /// Like [`Self::agent_screen`], preserving core's `complete` and `why` metadata.
+    pub fn agent_screen_detail(&self, target: &str) -> Result<ReadOutput, CoreError> {
         let result = self.json(&["read", target], CALL_TIMEOUT)?;
-        Ok(result["text"].as_str().unwrap_or_default().to_string())
+        Ok(ReadOutput::from_json(&result))
     }
 
     /// The trust-screen line on the pane's screen now, read right before typing
@@ -1661,10 +1730,27 @@ impl<'a> Core<'a> {
         sent
     }
 
-    /// With no windows to focus, the honest answer is how to reach the pane.
+    /// Focuses `target` in the Herdr desktop app when it is running; falls back
+    /// to printing `hc attach <target>` when headless or if the app refuses.
     pub fn agent_focus(&self, target: &str) -> Result<(), CoreError> {
+        if self.focus_via_app(target) {
+            return Ok(());
+        }
         println!("hc attach {target}");
         Ok(())
+    }
+
+    fn focus_via_app(&self, target: &str) -> bool {
+        if target.is_empty() || !crate::app::running(self.runner) {
+            return false;
+        }
+        let address = self
+            .term(target)
+            .ok()
+            .map(|term| term.address)
+            .filter(|addr| !addr.is_empty())
+            .unwrap_or_else(|| target.to_string());
+        crate::app::agent_focus(self.runner, &address)
     }
 
     pub fn agent_rename(&self, pane: &str, name: &str) -> Result<(), CoreError> {
@@ -2467,5 +2553,151 @@ mod tests {
         assert!(!agent.ready_for_brief("unknown-harness"));
         agent.interactive_ready = false;
         assert!(!agent.ready_for_brief("agy"));
+    }
+
+    #[test]
+    fn row_ids_filters_remote_terminals_and_keeps_local() {
+        let runner = crate::runner::fake::FakeRunner::new();
+        let herdr = Core::new("hc", "", &runner);
+        runner.on(
+            "hc --json ls",
+            crate::runner::fake::ok(
+                &serde_json::json!({
+                    "terminals": [
+                        {"address": "t1", "name": null},
+                        {"address": "t2", "name": "hp-demo-1"},
+                        {"address": "vps/t1", "name": null},
+                        {"address": "vps/t2", "name": "vps/hp-remote"},
+                        {"address": "home-mac/t3", "name": "hp-remote-named"}
+                    ]
+                })
+                .to_string(),
+            ),
+        );
+        let ids = herdr.row_ids().unwrap();
+        assert_eq!(ids, vec!["t1", "hp-demo-1"]);
+
+        assert!(is_app_space("sp123"));
+        assert!(!is_app_space("vps/sp123"));
+        assert!(!is_app_space("sp123/extra"));
+        assert!(!is_app_space("hpw-demo-1"));
+    }
+
+    #[test]
+    fn foreground_cwd_and_status_ms_parsed_from_hc_get() {
+        let fake = crate::fake_hc::FakeCore::new();
+        let t1 = fake.terminal("hp-fg-1", "/launch/dir", &[(L_AGENT, "hpc-demo"), (L_KIND, "pi")]);
+        fake.set_status(&t1.name, "idle");
+        fake.set_foreground_cwd(&t1.name, Some("/work/subdir"));
+        fake.set_status_ms(&t1.name, Some(1_700_000_000_500));
+
+        let t2 = fake.terminal("hp-fg-2", "/fallback/dir", &[(L_AGENT, "hpc-demo-2"), (L_KIND, "pi")]);
+        fake.set_status(&t2.name, "done");
+
+        let herdr = Core::new("hc", "", &fake);
+        let (agents, panes) = herdr.lists().unwrap();
+        let a1 = agents.iter().find(|a| a.pane_id == "hp-fg-1").unwrap();
+        assert_eq!(a1.cwd, "/launch/dir");
+        assert_eq!(a1.foreground_cwd, "/work/subdir");
+        assert!(a1.works_in("/work/subdir"));
+        assert!(!a1.works_in("/launch/dir"));
+        assert_eq!(a1.status_ms, Some(1_700_000_000_500));
+        assert_eq!(status_ms_timestamp(a1.status_ms).as_deref(), Some("2023-11-14T22:13:20Z"));
+
+        let p1 = panes.iter().find(|p| p.pane_id == "hp-fg-1").unwrap();
+        assert_eq!(p1.cwd, "/launch/dir");
+        assert_eq!(p1.foreground_cwd, "/work/subdir");
+
+        let a2 = agents.iter().find(|a| a.pane_id == "hp-fg-2").unwrap();
+        assert_eq!(a2.cwd, "/fallback/dir");
+        assert_eq!(a2.foreground_cwd, "/fallback/dir");
+        assert_eq!(a2.status_ms, None);
+        assert_eq!(status_ms_timestamp(None), None);
+        assert_eq!(status_ms_timestamp(Some(0)), None);
+    }
+
+    #[test]
+    fn agent_focus_uses_herdr_app_when_running_and_falls_back_when_headless() {
+        // Running herdr-app: resolves terminal name -> address and calls agent.focus.
+        let runner = crate::runner::fake::FakeRunner::new();
+        runner.on("status", crate::runner::fake::ok("{}"));
+        runner.on(
+            "hc --json get hp-demo-1",
+            crate::runner::fake::ok(r#"{"address":"t7","name":"hp-demo-1","state":"live"}"#),
+        );
+        runner.on("do agent.focus --terminal t7", crate::runner::fake::ok("{}"));
+        let herdr = Core::new("hc", "", &runner);
+        assert!(herdr.focus_via_app("hp-demo-1"));
+        assert!(herdr.agent_focus("hp-demo-1").is_ok());
+        assert!(runner.count("do agent.focus --terminal t7") >= 2);
+
+        // Headless (herdr-app status fails): does not invoke agent.focus, falls back cleanly.
+        let headless = crate::runner::fake::FakeRunner::new();
+        headless.on("status", crate::runner::fake::fail(1, "not running"));
+        let herdr_headless = Core::new("hc", "", &headless);
+        assert!(!herdr_headless.focus_via_app("hp-demo-1"));
+        assert!(herdr_headless.agent_focus("hp-demo-1").is_ok());
+        assert_eq!(headless.count("agent.focus"), 0);
+
+        // Running herdr-app refuses agent.focus: returns false and falls back cleanly.
+        let refusing = crate::runner::fake::FakeRunner::new();
+        refusing.on("status", crate::runner::fake::ok("{}"));
+        refusing.on(
+            "hc --json get hp-demo-1",
+            crate::runner::fake::ok(r#"{"address":"t7","name":"hp-demo-1","state":"live"}"#),
+        );
+        refusing.on("do agent.focus --terminal t7", crate::runner::fake::ok(r#"{"error":"no running terminal \"t7\""}"#));
+        let herdr_refusing = Core::new("hc", "", &refusing);
+        assert!(!herdr_refusing.focus_via_app("hp-demo-1"));
+        assert!(herdr_refusing.agent_focus("hp-demo-1").is_ok());
+    }
+
+    #[test]
+    fn start_passes_keep_flag_to_hc_run() {
+        let fake = crate::fake_hc::FakeCore::new();
+        let herdr = Core::new("hc", "", &fake);
+        let _ = herdr.workspace_create(Path::new("/tmp"), "demo", "c-1").unwrap();
+        let run_call = fake
+            .calls
+            .borrow()
+            .iter()
+            .find(|c| c.contains(" run "))
+            .cloned()
+            .expect("expected hc run call");
+        assert!(run_call.contains("--bg") && run_call.contains("--keep"), "hc run must pass --bg --keep: {run_call}");
+    }
+
+    #[test]
+    fn read_output_parses_complete_and_why_variants() {
+        let runner = crate::runner::fake::FakeRunner::new();
+        let herdr = Core::new("hc", "", &runner);
+
+        runner.on(
+            "read t1 --lines 50",
+            crate::runner::fake::ok(r#"{"text":"line1\nline2","complete":false,"why":"gap"}"#),
+        );
+        let out = herdr.agent_read_detail("t1", Some(50)).unwrap();
+        assert_eq!(out.text, "line1\nline2");
+        assert!(!out.complete);
+        assert_eq!(out.why.as_deref(), Some("gap"));
+        assert_eq!(out.incomplete_note().as_deref(), Some("[incomplete read: gap]"));
+        assert_eq!(herdr.agent_read("t1", Some(50)).unwrap(), "line1\nline2");
+
+        for why in ["gap", "unaligned", "working", "blocked", "error"] {
+            let parsed = ReadOutput::from_json(&serde_json::json!({
+                "text": "partial",
+                "complete": false,
+                "why": why,
+            }));
+            assert!(!parsed.complete);
+            assert_eq!(parsed.why.as_deref(), Some(why));
+            assert_eq!(parsed.incomplete_note().as_deref(), Some(format!("[incomplete read: {why}]").as_str()));
+        }
+
+        // Omitted `complete` defaults to true (backwards compatibility).
+        let legacy = ReadOutput::from_json(&serde_json::json!({"text": "ok"}));
+        assert!(legacy.complete);
+        assert_eq!(legacy.why, None);
+        assert_eq!(legacy.incomplete_note(), None);
     }
 }
