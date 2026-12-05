@@ -19,7 +19,7 @@ use crate::{inbox, pr, routine};
 /// `hc send`, which blocks until timeout; checking the input box here lets
 /// the ticker skip nudging quietly while a user has an unsubmitted draft,
 /// avoiding `CALL_TIMEOUT` errors.
-pub const NUDGE_QUIET_SECS: i64 = 10;
+pub const NUDGE_QUIET_SECS: i64 = 4;
 /// How long a lane's nudge must already have been held before `hp context`
 /// calls it news ([`held_note`]). Every wait the nudge actually has must have
 /// run out first: a coordinator idle for `NUDGE_IDLE_SECS`, its input box
@@ -55,7 +55,7 @@ pub const NUDGE_RETRY_MAX_SECS: i64 = 15 * 60;
 /// of the window (30 min) after it crosses it, not up to a whole window late,
 /// and a run lost to an unreachable session still leaves two more inside the
 /// window. It is also the cost bound: one audit per
-/// `AUDIT_EVERY_SECS / TICK` = 120 ticks, and in that run the agent and pane
+/// `AUDIT_EVERY_SECS / TICK` = 360 ticks, and in that run the agent and pane
 /// lists are the ones the tick already made.
 pub const AUDIT_EVERY_SECS: i64 = crate::audit::WORKING_STALE_SECS / 3;
 /// The inbox kind of an audit finding. Its own kind, not `thread-error`: an
@@ -588,7 +588,7 @@ pub const REPEAT_WINDOW_SECS: i64 = 180;
 
 /// Minimum interval between `hc read` calls for a working coordinator turn
 /// before it enters the final [`REPEAT_WINDOW_SECS`] before `limit`: avoids
-/// reading every coordinator screen every 15s during ordinary turns while still
+/// reading every coordinator screen every 5s during ordinary turns while still
 /// keeping the 10-minute stuck-screen baseline accurate.
 pub const SCREEN_THROTTLE_SECS: i64 = 150;
 
@@ -673,7 +673,7 @@ pub fn interrupt_long_turns(project: &Project, state: &mut State, settings: &Set
         let Some(secs) = turn_clock(state, &pane.pane_id, now).and_then(|clock| clock.working_secs) else {
             continue;
         };
-        // Do not read the screen every 15s for ordinary short turns when the
+        // Do not read the screen every 5s for ordinary short turns when the
         // configured limit exceeds the watch window: start watching once the
         // turn approaches `limit` within `max(SCREEN_STUCK_SECS, REPEAT_WINDOW_SECS)`
         // so both the 10-minute stuck-screen guarantee and the repeat window
@@ -684,7 +684,7 @@ pub fn interrupt_long_turns(project: &Project, state: &mut State, settings: &Set
         }
         // Before the repeat-detection window (`limit - REPEAT_WINDOW_SECS`),
         // throttle screen reads to every `SCREEN_THROTTLE_SECS` once this turn
-        // has its initial baseline, instead of reading every 15s tick.
+        // has its initial baseline, instead of reading every 5s tick.
         if secs < limit.saturating_sub(REPEAT_WINDOW_SECS)
             && let Some(prev) = state.screens.get(&pane.pane_id)
             && prev.turn == pane.state_change_seq
@@ -1317,7 +1317,7 @@ pub struct Memory {
     /// [`PR_INTERVAL_SECS`] so `other_pr_open` does not bypass PR throttling.
     pub open_own_prs: std::collections::HashMap<(String, String), (jiff::Timestamp, BTreeSet<u32>)>,
     /// `"{slug}\0{thread_id}"` -> last `stuck::retry_failure` screen check so
-    /// idle panes are not re-read every 15s while `(state_change_seq, state)` is unchanged.
+    /// idle panes are not re-read every 5s while `(state_change_seq, state)` is unchanged.
     pub stuck_screen: std::collections::HashMap<String, StuckCheck>,
     /// `"{slug}\0{thread_id}"` or `"{slug}\0coord:{pane_id}"` -> last
     /// transient-network-error screen check for quiet `idle`/`done` panes.
@@ -3035,7 +3035,7 @@ fn merged_thread_may_resolve(t: &Thread, seen: &str, now: jiff::Timestamp) -> bo
 }
 
 /// Short TTL for negative (disjoint/empty) `other_pr_open` cache entries so
-/// merge-grace windows do not fire `gh pr list` every 15s while still picking
+/// merge-grace windows do not fire `gh pr list` every 5s while still picking
 /// up newly opened follow-up PRs within a minute.
 const NEGATIVE_PR_TTL_SECS: i64 = 60;
 
@@ -3044,7 +3044,7 @@ const NEGATIVE_PR_TTL_SECS: i64 = 60;
 /// open: the next pass asks again. Positive results are cached per `(host, repo)`
 /// in `memory` for [`PR_INTERVAL_SECS`], while negative results use a shorter
 /// [`NEGATIVE_PR_TTL_SECS`] TTL plus same-tick dedup so merge-grace windows do
-/// not fire `gh pr list` every 15s.
+/// not fire `gh pr list` every 5s.
 fn other_pr_open(ctx: &Ctx, project: &Project, t: &Thread, mut memory: Option<&mut Memory>, now: jiff::Timestamp) -> bool {
     let report = std::fs::read_to_string(thread::home_report_path(project, &t.id)).unwrap_or_default();
     let host = pr::host_of(&t.origin);
@@ -4922,7 +4922,7 @@ mod tests {
     }
 
     /// The idle window is [`crate::coordinator::NUDGE_IDLE_SECS`]: a coordinator
-    /// idle for 15 seconds, with an empty box on two checks ten seconds apart,
+    /// idle for 15 seconds, with an empty box on two checks four seconds apart,
     /// is prompted on that second check — while the box's own quiet wait, not
     /// the idle one, is what keeps the prompt out of a draft.
     #[test]
@@ -4944,10 +4944,10 @@ mod tests {
             NudgeOutcome::Held(BOX_NOT_QUIET),
             "the box was only first seen empty now, so its own wait starts here"
         );
-        // Ten seconds of an empty box later, the very next tick delivers, and the
+        // Four seconds of an empty box later, the very next tick delivers, and the
         // announcement is spent on the items' hash.
         assert_eq!(
-            nudge(&project, &mut state, &settings, &herdr, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-10-08T14:10:10Z")).unwrap(),
+            nudge(&project, &mut state, &settings, &herdr, crate::lanes::FALLBACK_ID, Some(&pane), at("2026-10-08T14:10:04Z")).unwrap(),
             NudgeOutcome::Delivered
         );
         assert_eq!(runner.count("send w1:p1"), 1);
@@ -5104,9 +5104,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let project = project::create(root.path(), "demo", vec![]).unwrap();
         let now = at("2026-10-08T14:10:00Z");
-        // 15s idle + 10s quiet box + one 15s tick: the whole time a nudge may
+        // 15s idle + 4s quiet box + one 5s tick: the whole time a nudge may
         // legitimately still be waiting.
-        assert_eq!(HELD_NOTE_AFTER_SECS, 40, "the threshold is the nudge's three waits");
+        assert_eq!(HELD_NOTE_AFTER_SECS, 24, "the threshold is the nudge's three waits");
         let heading = |secs: i64, reason: &str| {
             let mut state = State { tick_at: now.to_string(), ..Default::default() };
             state.hold("", reason, now - jiff::SignedDuration::from_secs(secs));
@@ -5121,11 +5121,11 @@ mod tests {
         // One second past the nudge's whole waiting time the same holds are news.
         assert_eq!(
             heading(HELD_NOTE_AFTER_SECS, NO_COORDINATOR).as_deref(),
-            Some("no prompt reached a coordinator for 40s: items wait but no coordinator is idle long enough")
+            Some("no prompt reached a coordinator for 24s: items wait but no coordinator is idle long enough")
         );
         assert_eq!(
             heading(HELD_NOTE_AFTER_SECS, BOX_NOT_QUIET).as_deref(),
-            Some("no prompt reached a coordinator for 40s: items wait for the coordinator's input box to look empty")
+            Some("no prompt reached a coordinator for 24s: items wait for the coordinator's input box to look empty")
         );
         assert_eq!(
             heading(44 * 60, NO_COORDINATOR).as_deref(),
@@ -5135,7 +5135,7 @@ mod tests {
         // that is merely busy: nothing will ever make it idle (t-0053).
         assert_eq!(
             heading(HELD_NOTE_AFTER_SECS, NO_COORDINATOR_GONE).as_deref(),
-            Some("no prompt reached a coordinator for 40s: items wait because the coordinator's terminal is gone; restart it with `open` in the project")
+            Some("no prompt reached a coordinator for 24s: items wait because the coordinator's terminal is gone; restart it with `open` in the project")
         );
     }
 
@@ -6240,7 +6240,7 @@ mod tests {
         );
         assert_eq!(runner_draft.count("send w1:p1"), 0);
 
-        // Once the box is empty and quiet for 10s, the retry goes out.
+        // Once the box is empty and quiet for 4s, the retry goes out.
         assert_eq!(
             nudge(&project, &mut state, &settings, &herdr, crate::lanes::FALLBACK_ID, Some(&pane_err), at("2026-10-08T14:11:20Z")).unwrap(),
             NudgeOutcome::Held(BOX_NOT_QUIET)

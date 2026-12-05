@@ -3454,7 +3454,7 @@ mod tests {
         let discovered = discover(&project, &record, &[], &[a], "2026-09-23T10:00:30Z");
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].pair_since, "2026-09-23T10:00:00Z");
-        // Immediately eligible for nudge without waiting another 15s tick.
+        // Immediately eligible for nudge without waiting another 5s tick.
         let targets = nudge_target(&project, &discovered, now_ts);
         assert_eq!(targets.len(), 1);
     }

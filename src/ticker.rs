@@ -23,13 +23,13 @@ use crate::runner::{Cmd, Runner};
 use crate::steps::{self, Memory, Transition};
 use crate::{inbox, thread};
 
-pub const TICK: Duration = Duration::from_secs(15);
+pub const TICK: Duration = Duration::from_secs(5);
 /// How often a brief is checked for between ticks after an agent start.
 const BRIEF_POLL: Duration = Duration::from_secs(2);
 /// Only `.toml` files modified within this window are parsed during the 2s
 /// `brief_pass_in` poll; older (typically resolved) records are skipped by
 /// `stat` without opening or parsing. Full open-thread checks still run every
-/// 15s in `tick_cheap`.
+/// 5s in `tick_cheap`.
 const BRIEF_MTIME_WINDOW: Duration = Duration::from_secs(3600);
 const STOP_WAIT: Duration = Duration::from_secs(60);
 const IDLE_EXIT: Duration = Duration::from_secs(300);
@@ -193,7 +193,7 @@ pub const ROUNDS_KEPT: usize = 10;
 /// `<root>/.state/ticker.json`: what the last rounds cost.
 ///
 /// One file per root, not per project: a round is one pass over every project
-/// under the root, and `TICK` is the loop's own 15 seconds, so the number is
+/// under the root, and `TICK` is the loop's own 5 seconds, so the number is
 /// about the loop and not about any one project. Each project's own
 /// `.state/ticker.json` stays what it always was (what that project compares
 /// against last tick). Written once per round, next to the round's line in
@@ -233,7 +233,7 @@ pub fn load_rounds(root: &Path) -> Rounds {
     crate::project::read_json(&rounds_path(root)).unwrap_or_default()
 }
 
-/// Records one round: one read, one write, in the same 15-second beat as
+/// Records one round: one read, one write, in the same 5-second beat as
 /// `tick_at` (no `Instant::now()` and no file of its own).
 fn record_round(root: &Path, took: Duration, stages: Vec<Stage>) -> Result<Rounds> {
     let mut rounds = load_rounds(root);
@@ -439,7 +439,7 @@ fn legacy_paths(home: &Path) -> [PathBuf; 2] {
 /// starts inherits it: measured on the same binary and root, a round took
 /// 9–25 s under `Background` and 0.9–1.5 s under `Standard`, because one
 /// `hc`/`herdr-app` spawn cost 40–55 ms there against 8–12 ms in a terminal
-/// (a `true` cost 15 ms against 3 ms). A loop with a 15-second beat cannot pay
+/// (a `true` cost 15 ms against 3 ms). A loop with a 5-second beat cannot pay
 /// that: it must keep up, and the work it does is unavoidable subprocess calls,
 /// not CPU it could yield. `Standard` is launchd's own default for an agent,
 /// so writing it is saying what was already true for everything else.
@@ -1923,7 +1923,7 @@ fn thread_pass(
         // turn: no report is coming, so it is reported for the coordinator
         // instead. Only `pi` prints the retry-failure phrase, and we cache the
         // screen verdict per `(state_change_seq, state)` so quiet idle panes do
-        // not trigger `hc read` every 15s.
+        // not trigger `hc read` every 5s.
         let stuck_key = format!("{slug}\0{}", t.id);
         let agent_kind = matched_agent
             .map(|a| a.agent.as_str())
@@ -3580,7 +3580,7 @@ mod tests {
     #[test]
     fn a_round_over_the_tick_is_a_warning_with_the_way_to_the_stages() {
         let normal = Rounds { round_ms: 93, round_ms_recent: vec![110; 10], ..Rounds::default() };
-        assert_eq!(rounds_line(&normal), (RoundHealth::Fine, "last 93ms, median of 10 110ms (TICK 15000ms)".to_string()));
+        assert_eq!(rounds_line(&normal), (RoundHealth::Fine, "last 93ms, median of 10 110ms (TICK 5000ms)".to_string()));
         // An even count is the mean of the two middles, so one slow round
         // cannot claim the median by itself.
         assert!(rounds_line(&Rounds { round_ms: 10, round_ms_recent: vec![1, 2, 3, 4], ..Rounds::default() }).1.contains("median of 4 2ms"));
@@ -3591,7 +3591,7 @@ mod tests {
         assert_eq!(health, RoundHealth::Slow, "over the tick is a warning: {text}");
         assert_eq!(
             text,
-            format!("last 21840ms, median of 10 19300ms (TICK 15000ms) — over the 15000ms TICK; set {TIMINGS_VAR}=1 for the per-stage breakdown")
+            format!("last 21840ms, median of 10 19300ms (TICK 5000ms) — over the 5000ms TICK; set {TIMINGS_VAR}=1 for the per-stage breakdown")
         );
 
         // With them, the line says where the time went — the deployed ticker's
@@ -3611,7 +3611,7 @@ mod tests {
             rounds_line(&with_stages),
             (
                 RoundHealth::Slow,
-                "last 21840ms, median of 10 19300ms (TICK 15000ms) — over the 15000ms TICK; most of it: housekeeping 12000ms, lists 6100ms, pr 2950ms"
+                "last 21840ms, median of 10 19300ms (TICK 5000ms) — over the 5000ms TICK; most of it: housekeeping 12000ms, lists 6100ms, pr 2950ms"
                     .to_string()
             )
         );
@@ -3624,7 +3624,7 @@ mod tests {
         // round, and a median that stays slow while the last round was quick.
         assert_eq!(rounds_line(&Rounds { round_ms: 16000, round_ms_recent: vec![16000, 100, 100, 100], ..Rounds::default() }).0, RoundHealth::Slow);
         assert_eq!(rounds_line(&Rounds { round_ms: 900, round_ms_recent: vec![100, 21000, 21000, 21000], ..Rounds::default() }).0, RoundHealth::Slow);
-        assert_eq!(rounds_line(&Rounds { round_ms: 15000, round_ms_recent: vec![15000], ..Rounds::default() }).0, RoundHealth::Fine, "exactly the tick still keeps up");
+        assert_eq!(rounds_line(&Rounds { round_ms: 5000, round_ms_recent: vec![5000], ..Rounds::default() }).0, RoundHealth::Fine, "exactly the tick still keeps up");
     }
 
     #[test]
