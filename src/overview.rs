@@ -155,7 +155,7 @@ fn in_use(ctx: &Ctx, project: &Project) -> bool {
 }
 
 /// A live coordinator: the ticker's own list of coordinator panes
-/// (`.state/coordinators.json`, one per lane, written every 15 s), else the
+/// (`.state/coordinators.json`, one per lane, written every 5 s), else the
 /// pane the project's record names — asked about in the session that record
 /// names, so a coordinator in another core session still counts, and asked
 /// only when the ticker's file says nothing (a stopped ticker, a root the

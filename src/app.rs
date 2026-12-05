@@ -38,7 +38,7 @@ const LS_TIMEOUT: Duration = Duration::from_secs(3);
 ///
 /// A round asks the window once (`begin`), so a window that has stopped
 /// answering used to cost a fixed two timeouts *every* round and push the loop
-/// past its own 15-second beat for ever, while every caller's fallback — core's
+/// past its own 5-second beat for ever, while every caller's fallback — core's
 /// own labels — was already correct. Five minutes is long enough that the cost
 /// is paid once per outage, short enough that a window reopened by a person is
 /// used again while they are still looking at it. A window that is simply not

@@ -466,7 +466,7 @@ fn report(
     }
 
     // How long a round takes, which is the one number that says whether the loop
-    // keeps up with its own 15 seconds: a slow round pushes every start, brief
+    // keeps up with its own 5 seconds: a slow round pushes every start, brief
     // and nudge to the next one. A warning, never a failure — the ticker still
     // works, and the line itself names the stages the last round spent most of
     // its time in (`round_stages` in the root's `.state/ticker.json`, recorded
@@ -626,7 +626,7 @@ fn report(
                             // coordinator running" sends a person to `open`, which
                             // would start a second coordinator beside this live one.
                             crate::coordinator::Fate::Unlabeled { .. } => format!(
-                                "pane {} belongs to `{slug}` and its program reports a status, but it carries no `hp_agent`/`hp_kind`, so it does not count as an agent anywhere in hp. The ticker writes both labels on its next tick (about 15 seconds); do not `open` a second coordinator before that",
+                                "pane {} belongs to `{slug}` and its program reports a status, but it carries no `hp_agent`/`hp_kind`, so it does not count as an agent anywhere in hp. The ticker writes both labels on its next tick (about 5 seconds); do not `open` a second coordinator before that",
                                 record.pane_id
                             ),
                             crate::coordinator::Fate::Lost { detail } => format!(
@@ -1363,7 +1363,7 @@ mod tests {
         };
         write(&crate::ticker::Rounds { round_ms: 93, round_ms_recent: vec![110; 10], ..crate::ticker::Rounds::default() });
         let (text, fast) = lines(&root);
-        assert!(text.contains("[ok  ] ticker round: last 93ms, median of 10 110ms (TICK 15000ms)"), "{text}");
+        assert!(text.contains("[ok  ] ticker round: last 93ms, median of 10 110ms (TICK 5000ms)"), "{text}");
         assert_eq!(fast, healthy, "a healthy round changes nothing else");
 
         // Over the tick: a warning naming the stages the last round spent most
@@ -1382,7 +1382,7 @@ mod tests {
         let (text, slow) = lines(&root);
         assert!(
             text.contains(
-                "[warn] ticker round: last 21840ms, median of 10 19300ms (TICK 15000ms) — over the 15000ms TICK; most of it: housekeeping 12000ms, lists 6100ms"
+                "[warn] ticker round: last 21840ms, median of 10 19300ms (TICK 5000ms) — over the 5000ms TICK; most of it: housekeeping 12000ms, lists 6100ms"
             ),
             "{text}"
         );

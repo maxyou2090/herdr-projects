@@ -361,7 +361,7 @@ impl Default for Settings {
             auto_resolve_nopr: NoprWindow::Off,
             // On by default (W15): the ticker prompts only a coordinator that
             // has been idle for a quarter minute and whose input box has looked
-            // empty for ten seconds, because on herdr 0.9.1 a prompt merges with
+            // empty for four seconds, because on herdr 0.9.1 a prompt merges with
             // half-typed text (docs/history/herdr-notes-herdr1.md, stage 2).
             nudge: true,
             auto_resume_network: true,
