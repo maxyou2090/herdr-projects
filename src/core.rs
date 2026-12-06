@@ -54,6 +54,7 @@ pub const L_TAB: &str = "hp_tab";
 pub const L_TAB_LABEL: &str = "hp_tab_label";
 pub const L_AGENT: &str = "hp_agent";
 pub const L_KIND: &str = "hp_kind";
+pub const L_ROLE: &str = "hp_role";
 pub const L_SESSION: &str = "hp_session";
 pub const L_WORKTREE: &str = "hp_worktree";
 /// The app's own copies on a terminal it made. Nothing here writes them: a
@@ -1828,12 +1829,61 @@ impl<'a> Core<'a> {
         reply.map(|value| InterruptOutcome::parse(value.get("outcome").and_then(|v| v.as_str()).unwrap_or("")))
     }
 
-    /// Pasting text without a submit is not something core offers: `send` is
-    /// paste plus Enter, and that is what every caller here wants.
+    /// Pasting text without a submit is not something core offers via `hc send`:
+    /// `send` is paste plus Enter, and that is what every caller here wants.
     pub fn pane_send_text(&self, pane: &str, text: &str) -> Result<(), CoreError> {
         let sent = self.json(&["send", pane, "--", text], CALL_TIMEOUT).map(|_| ());
         view::forget_pane(&self.session, pane);
         sent
+    }
+
+    /// Writes exact UTF-8 bytes into a live terminal over framed `hc connect`
+    /// (`terminal.attach` + `AUTOMATIC_INPUT`) **without** pressing Enter.
+    /// Used by `hp shell --prefill` so arbitrary shell characters (quotes,
+    /// pipes, spaces, `--flags`) land cleanly in the shell input buffer.
+    pub fn pane_write_text(&self, pane: &str, text: &str) -> Result<(), CoreError> {
+        let mut cmd = self.cmd(CALL_TIMEOUT).arg("connect");
+        if !self.session.is_empty() {
+            cmd = cmd.args(["--session", &self.session]);
+        }
+        let out = self.runner.hc_write_raw(&cmd, pane, text.as_bytes()).map_err(|e| CoreError {
+            code: "unreachable".into(),
+            message: format!("{e:#}"),
+        })?;
+        view::forget_pane(&self.session, pane);
+        if out.timed_out {
+            return Err(CoreError {
+                code: "timeout".into(),
+                message: "`hc connect` write timed out".into(),
+            });
+        }
+        if out.success() {
+            return Ok(());
+        }
+        let body = serde_json::from_str::<serde_json::Value>(out.stderr.trim()).ok();
+        if let Some(error) = body.as_ref().and_then(|b| b.get("error")) {
+            let kind = error["kind"]
+                .as_str()
+                .or_else(|| error["data"]["kind"].as_str())
+                .unwrap_or("failed")
+                .to_string();
+            let code = match kind.as_str() {
+                "not_found" | "unknown_terminal" => "pane_not_found".to_string(),
+                _ => kind,
+            };
+            let message = error["message"].as_str().unwrap_or("").to_string();
+            return Err(CoreError { code, message });
+        }
+        Err(CoreError {
+            code: "failed".into(),
+            message: format!("`hc connect` write failed: {}", out.error_text()),
+        })
+    }
+
+    /// Focuses `target` in the Herdr desktop app when it is running, returning
+    /// whether the app accepted the focus request (never prints to stdout).
+    pub fn focus_pane(&self, target: &str) -> bool {
+        self.focus_via_app(target)
     }
 
     /// Focuses `target` in the Herdr desktop app when it is running; falls back

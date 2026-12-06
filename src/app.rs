@@ -280,6 +280,17 @@ pub fn space_name(runner: &dyn Runner, space: &str) -> Option<String> {
     space_name_in(&ls(runner)?, space)
 }
 
+/// The first Space id in `herdr-app ls` whose displayed name matches `name`.
+pub fn find_space_by_name(runner: &dyn Runner, name: &str) -> Option<String> {
+    let view = ls(runner)?;
+    view["spaces"]
+        .as_array()?
+        .iter()
+        .find(|s| s["name"].as_str() == Some(name))
+        .and_then(|s| s["id"].as_str())
+        .map(str::to_string)
+}
+
 /// [`space_name`] over a view already read.
 pub fn space_name_in(view: &serde_json::Value, space: &str) -> Option<String> {
     let found = view["spaces"].as_array()?.iter().find(|s| s["id"] == space)?;

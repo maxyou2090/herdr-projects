@@ -56,6 +56,8 @@ pub struct FakeCore {
     pub terminals: RefCell<Vec<Terminal>>,
     /// Every command line the adapter ran, for assertions.
     pub calls: RefCell<Vec<String>>,
+    /// Raw writes sent via framed `hc connect` without Enter: `(terminal, text)`.
+    pub prefilled: RefCell<Vec<(String, String)>>,
     /// When true, `hc connect` fails as unsupported so tests can verify the
     /// legacy `hc --json ls` + `hc --json get` fallback path.
     pub disable_connect: Cell<bool>,
@@ -523,6 +525,19 @@ impl Runner for FakeCore {
         self.calls.borrow_mut().push(cmd.display());
         Ok(Some(0))
     }
+
+    fn hc_write_raw(&self, _cmd: &Cmd, terminal: &str, bytes: &[u8]) -> Result<Output> {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        self.calls.borrow_mut().push(format!("hc write_raw {terminal} -- {text}"));
+        match self.find(terminal) {
+            Some(term) if term.state == "live" => {
+                self.prefilled.borrow_mut().push((terminal.to_string(), text));
+                ok("")
+            }
+            Some(_) => fail("finished", &format!("{terminal} has finished")),
+            None => fail("not_found", &format!("no terminal {terminal}")),
+        }
+    }
 }
 
 /// The desktop app over a [`FakeCore`]: `herdr-app status`, `ls` and
@@ -645,6 +660,14 @@ impl<'a> FakeApp<'a> {
                 self.renamed.borrow_mut().push((id, name));
                 ok("{}")
             }
+            ["do", "agent.focus", rest @ ..] => {
+                let terminal = flag(rest, "--terminal");
+                if self.core.find(&terminal).is_some_and(|t| t.state == "live") {
+                    ok("{}")
+                } else {
+                    fail("not_found", &format!("no running terminal {terminal}"))
+                }
+            }
             other => fail("unsupported", &format!("the fake app does not model `{}`", other.join(" "))),
         }
     }
@@ -668,6 +691,12 @@ impl Runner for FakeApp<'_> {
     fn run_foreground(&self, cmd: &Cmd, poll: &mut dyn FnMut() -> bool) -> Result<Option<i32>> {
         self.calls.borrow_mut().push(cmd.display());
         self.core.run_foreground(cmd, poll)
+    }
+
+    fn hc_write_raw(&self, cmd: &Cmd, terminal: &str, bytes: &[u8]) -> Result<Output> {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        self.calls.borrow_mut().push(format!("hc write_raw {terminal} -- {text}"));
+        self.core.hc_write_raw(cmd, terminal, bytes)
     }
 }
 

@@ -903,7 +903,9 @@ pub fn classify_all(project: &Project, record: &Coordinator, agents: &[Agent]) -
         return agents
             .iter()
             .map(|agent| {
-                if crate::coordinator::is_coordinator(record, agent) {
+                if agent.tokens.get(crate::core::L_ROLE).map(String::as_str) == Some("shell") {
+                    LaneResolution::None
+                } else if crate::coordinator::is_coordinator(record, agent) {
                     LaneResolution::Known { lane: lane.clone(), rule: Rule::Dir }
                 } else {
                     LaneResolution::None
@@ -915,7 +917,13 @@ pub fn classify_all(project: &Project, record: &Coordinator, agents: &[Agent]) -
     let home = project_home(project);
     agents
         .iter()
-        .map(|agent| resolve(&registry, agent, &home, &project.slug))
+        .map(|agent| {
+            if agent.tokens.get(crate::core::L_ROLE).map(String::as_str) == Some("shell") {
+                LaneResolution::None
+            } else {
+                resolve(&registry, agent, &home, &project.slug)
+            }
+        })
         .collect()
 }
 

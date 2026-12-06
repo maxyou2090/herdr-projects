@@ -122,6 +122,14 @@ pub trait Runner {
     /// While it runs, `poll` is called about twice a second until it returns
     /// true. Returns the exit code, `None` when a signal ended it.
     fn run_foreground(&self, cmd: &Cmd, poll: &mut dyn FnMut() -> bool) -> Result<Option<i32>>;
+
+    /// Writes raw bytes into a live herdr-core terminal over framed `hc connect`
+    /// (`hello {framed:true}` -> `terminal.attach` -> `AUTOMATIC_INPUT` -> `CLOSE`),
+    /// without submitting Enter.
+    fn hc_write_raw(&self, cmd: &Cmd, terminal: &str, bytes: &[u8]) -> Result<Output> {
+        let _ = (cmd, terminal, bytes);
+        anyhow::bail!("hc_write_raw is not supported by this runner")
+    }
 }
 
 pub struct RealRunner;
@@ -279,6 +287,204 @@ impl Runner for RealRunner {
         };
         Ok(status.code())
     }
+
+    fn hc_write_raw(&self, cmd: &Cmd, terminal: &str, bytes: &[u8]) -> Result<Output> {
+        if bytes.is_empty() {
+            return Ok(Output { code: Some(0), ..Output::default() });
+        }
+        let mut command = Command::new(&cmd.program);
+        command.args(&cmd.args);
+        for key in &cmd.env_remove {
+            command.env_remove(key);
+        }
+        for (key, value) in &cmd.env {
+            command.env(key, value);
+        }
+        if let Some(cwd) = &cmd.cwd {
+            command.current_dir(cwd);
+        }
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("could not run `{}`", cmd.program))?;
+        let pgid = child.id() as i32;
+
+        let stdin = child.stdin.take().context("hc connect stdin unavailable")?;
+        let stdout = child.stdout.take().context("hc connect stdout unavailable")?;
+        let stderr_thread = child.stderr.take().map(read_all);
+
+        let term_owned = terminal.to_string();
+        let payload = bytes.to_vec();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let io_handle = std::thread::spawn(move || {
+            let result = framed_write_session(stdin, stdout, &term_owned, &payload);
+            let _ = tx.send(result);
+        });
+
+        let deadline = Instant::now() + cmd.timeout;
+        match rx.recv_timeout(cmd.timeout) {
+            Ok(Ok(())) => {
+                let _ = io_handle.join();
+                let started = Instant::now();
+                let mut timed_out = false;
+                let status = loop {
+                    if let Some(status) = child.try_wait()? {
+                        break Some(status);
+                    }
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        break kill_timeout(&mut child);
+                    }
+                    std::thread::sleep(poll_delay(started.elapsed()));
+                };
+                let stderr = stderr_thread
+                    .map(|reader| join_text_bounded(reader, PIPE_JOIN_GRACE, pgid))
+                    .unwrap_or_default();
+                Ok(Output {
+                    code: if timed_out { None } else { status.and_then(|s| s.code()).or(Some(0)) },
+                    stdout: String::new(),
+                    stderr,
+                    timed_out,
+                })
+            }
+            Ok(Err(err_text)) => {
+                let _ = kill_timeout(&mut child);
+                let _ = io_handle.join();
+                let stderr = stderr_thread
+                    .map(|reader| join_text_bounded(reader, PIPE_JOIN_GRACE, pgid))
+                    .unwrap_or_default();
+                let combined = if err_text.is_empty() { stderr } else { err_text };
+                Ok(Output {
+                    code: Some(1),
+                    stdout: String::new(),
+                    stderr: combined,
+                    timed_out: false,
+                })
+            }
+            Err(_) => {
+                let _ = kill_timeout(&mut child);
+                let _ = stderr_thread.map(|reader| join_text_bounded(reader, PIPE_JOIN_GRACE, pgid));
+                Ok(Output {
+                    code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: true,
+                })
+            }
+        }
+    }
+}
+
+fn encode_frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9 + payload.len());
+    out.extend_from_slice(&channel.to_le_bytes());
+    out.push(kind);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn read_frame(r: &mut impl Read) -> std::io::Result<Option<(u32, u8, Vec<u8>)>> {
+    let mut header = [0u8; 9];
+    match r.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let channel = u32::from_le_bytes(header[0..4].try_into().unwrap());
+    let kind = header[4];
+    let len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+    if len > (16 << 20) {
+        return Err(std::io::Error::other(format!("framed reply too large: {len} bytes")));
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload)?;
+    Ok(Some((channel, kind, payload)))
+}
+
+fn framed_write_session(
+    mut stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    terminal: &str,
+    bytes: &[u8],
+) -> std::result::Result<(), String> {
+    use std::io::BufRead as _;
+    const FRAME_DATA: u8 = 0;
+    const FRAME_CLOSE: u8 = 2;
+    const FRAME_AUTOMATIC_INPUT: u8 = 6;
+
+    // 1. Switch hc connect into framed mode with `hello`.
+    let hello = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"framed\":true}}\n";
+    stdin.write_all(hello.as_bytes()).map_err(|e| format!("hello write failed: {e}"))?;
+    stdin.flush().map_err(|e| format!("hello flush failed: {e}"))?;
+
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).map_err(|e| format!("hello reply read failed: {e}"))?;
+    if n == 0 {
+        return Err("hc connect closed before hello reply".into());
+    }
+    let hello_reply: serde_json::Value =
+        serde_json::from_str(line.trim()).map_err(|e| format!("hello reply did not parse: {e}"))?;
+    if hello_reply.get("error").is_some() {
+        return Err(hello_reply.to_string());
+    }
+
+    // 2. Attach without resizing (cols=0, rows=0, resumed=true) to obtain a data channel.
+    let attach = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "terminal.attach",
+        "params": {
+            "terminal": terminal,
+            "cols": 0,
+            "rows": 0,
+            "resumed": true,
+        }
+    })
+    .to_string();
+    let attach_frame = encode_frame(0, FRAME_DATA, attach.as_bytes());
+    stdin.write_all(&attach_frame).map_err(|e| format!("attach write failed: {e}"))?;
+    stdin.flush().map_err(|e| format!("attach flush failed: {e}"))?;
+
+    let channel = loop {
+        let Some((ch, kind, payload)) =
+            read_frame(&mut reader).map_err(|e| format!("attach reply read failed: {e}"))?
+        else {
+            return Err("hc connect closed before terminal.attach reply".into());
+        };
+        if ch != 0 || kind != FRAME_DATA {
+            continue;
+        }
+        let Ok(reply) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+            continue;
+        };
+        if reply.get("id").and_then(|v| v.as_u64()) != Some(2) {
+            continue;
+        }
+        if reply.get("error").is_some() {
+            return Err(reply.to_string());
+        }
+        let Some(assigned) = reply["result"]["channel"].as_u64() else {
+            return Err(format!("terminal.attach reply missing channel: {reply}"));
+        };
+        break assigned as u32;
+    };
+
+    // 3. Write exact raw bytes without Enter, then close the channel and stdin.
+    let data_frame = encode_frame(channel, FRAME_AUTOMATIC_INPUT, bytes);
+    let close_frame = encode_frame(channel, FRAME_CLOSE, &[]);
+    stdin.write_all(&data_frame).map_err(|e| format!("data frame write failed: {e}"))?;
+    stdin.write_all(&close_frame).map_err(|e| format!("close frame write failed: {e}"))?;
+    stdin.flush().map_err(|e| format!("flush failed: {e}"))?;
+    drop(stdin);
+    Ok(())
 }
 
 unsafe extern "C" {
