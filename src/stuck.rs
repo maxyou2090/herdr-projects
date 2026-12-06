@@ -103,6 +103,36 @@ fn has_transient_network_phrase(lower: &str) -> bool {
     lower.trim() == "eof" || contains_bounded_token(lower, ": eof")
 }
 
+/// Kind of transient, automatically resumable agent interruption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransientErrorKind {
+    /// Unambiguous transient network/transport error.
+    Network,
+    /// `agy` bare transient `Verification Required` + `Error ID:` API error
+    /// (with no interactive browser/CAPTCHA prompt).
+    AgyVerification,
+}
+
+/// Lowercase substrings indicating an interactive human verification flow
+/// (browser URL, CAPTCHA, etc.) that must never be auto-resumed.
+const INTERACTIVE_VERIFICATION_PHRASES: &[&str] = &[
+    "https://",
+    "http://",
+    "captcha",
+    "open your browser",
+    "open a browser",
+    "open the browser",
+    "open in browser",
+    "open browser",
+    "in your browser",
+    "visit the url",
+    "complete verification",
+];
+
+fn has_interactive_verification(lower: &str) -> bool {
+    INTERACTIVE_VERIFICATION_PHRASES.iter().any(|p| lower.contains(p))
+}
+
 /// True when `msg` (e.g. OSC 7501 `status.msg`) or `screen` (plain or ANSI)
 /// reports an unambiguous transient network error, and neither contains any
 /// strictly excluded non-network error (429, quota, rate limit, auth, billing,
@@ -121,6 +151,42 @@ pub fn is_transient_network_error(msg: &str, screen: &str) -> bool {
         return false;
     }
     has_transient_network_phrase(&msg_lower) || has_transient_network_phrase(&screen_plain)
+}
+
+/// True when `agy` hit its bare transient `Verification Required` + `Error ID:`
+/// API error (not an interactive browser/CAPTCHA verification flow, and not
+/// paired with any strictly excluded error such as quota/429/401/403/billing).
+///
+/// When `screen` is non-empty, inspects the current-turn tail above the input
+/// box (so an unrelated URL from an earlier turn never vetoes recovery) and
+/// requires `Error ID:` alongside `Verification Required`. When `screen` is
+/// empty (pre-read cache check), matches on `msg` alone.
+pub fn is_transient_agy_verification_error(msg: &str, screen: &str) -> bool {
+    let msg_lower = msg.to_ascii_lowercase();
+    if has_excluded_error(&msg_lower) || has_interactive_verification(&msg_lower) {
+        return false;
+    }
+    if screen.is_empty() {
+        return msg_lower.contains("verification required");
+    }
+    let tail_lower = crate::prompt_box::tail_above_input_box("agy", screen, 10).to_ascii_lowercase();
+    if has_excluded_error(&tail_lower) || has_interactive_verification(&tail_lower) {
+        return false;
+    }
+    (msg_lower.contains("verification required") || tail_lower.contains("verification required"))
+        && tail_lower.contains("error id:")
+}
+
+/// Classifies whether `(msg, screen)` for harness `kind` represents a transient
+/// error that `steps::auto_resume_network` may automatically resume.
+pub fn classify_transient_error(kind: &str, msg: &str, screen: &str) -> Option<TransientErrorKind> {
+    if is_transient_network_error(msg, screen) {
+        return Some(TransientErrorKind::Network);
+    }
+    if crate::harness::canonical_kind(kind) == "agy" && is_transient_agy_verification_error(msg, screen) {
+        return Some(TransientErrorKind::AgyVerification);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -227,5 +293,80 @@ Error ID: fda4d8bc-5638-4d31-8ab2-c9d8196b2598-96
         assert!(!is_transient_network_error("", ""));
         assert!(!is_transient_network_error("Error: file not found", ""));
         assert!(!is_transient_network_error("", "All tests passed. Ready for review."));
+    }
+
+    #[test]
+    fn transient_agy_verification_error_matches_bare_api_error_and_rejects_interactive_or_excluded() {
+        let bare_screen = "\
+⚠ Verification Required
+Error ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium
+";
+        assert_eq!(
+            classify_transient_error("agy", "Verification Required", bare_screen),
+            Some(TransientErrorKind::AgyVerification)
+        );
+        assert_eq!(
+            classify_transient_error("agy", "", bare_screen),
+            Some(TransientErrorKind::AgyVerification)
+        );
+        assert_eq!(
+            classify_transient_error("agy", "Verification Required", ""),
+            Some(TransientErrorKind::AgyVerification)
+        );
+        // Earlier turn URL above a user prompt divider does not veto current turn's bare error.
+        let earlier_turn_url = format!(
+            "> create PR\nOpened https://github.com/org/repo/pull/1\n> continue\n{bare_screen}"
+        );
+        assert_eq!(
+            classify_transient_error("agy", "Verification Required", &earlier_turn_url),
+            Some(TransientErrorKind::AgyVerification)
+        );
+
+        // Non-agy harnesses do not match Verification Required.
+        assert_eq!(classify_transient_error("claude", "Verification Required", bare_screen), None);
+        assert_eq!(classify_transient_error("codex", "Verification Required", bare_screen), None);
+
+        // Missing Error ID on screen does not match.
+        let no_error_id = "\
+⚠ Verification Required
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+";
+        assert_eq!(classify_transient_error("agy", "Verification Required", no_error_id), None);
+
+        // Interactive verification URLs, browser prompts, and CAPTCHAs are strictly rejected.
+        for interactive in [
+            "⚠ Verification Required\nPlease visit https://accounts.google.com/verify\nError ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47",
+            "⚠ Verification Required\nOpen your browser to continue.\nError ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47",
+            "⚠ Verification Required\nPlease solve the CAPTCHA challenge.\nError ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47",
+            "⚠ Verification Required\nhttp://localhost:8080/auth\nError ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47",
+        ] {
+            assert_eq!(
+                classify_transient_error("agy", "Verification Required", interactive),
+                None,
+                "interactive verification must be rejected: {interactive}"
+            );
+        }
+
+        // Excluded errors still veto even with Verification Required + Error ID.
+        for excluded_msg in [
+            "429 Verification Required",
+            "403 Forbidden: Verification Required",
+            "401 Unauthorized: Verification Required",
+            "Verification Required: insufficient_quota",
+        ] {
+            assert_eq!(
+                classify_transient_error("agy", excluded_msg, bare_screen),
+                None,
+                "excluded msg must veto: {excluded_msg}"
+            );
+        }
     }
 }

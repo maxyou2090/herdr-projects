@@ -120,6 +120,10 @@ const DEFAULT_OUTAGE_SECS: i64 = 600;
 /// Prompt sent automatically to an interrupted thread or mid-turn coordinator
 /// once connectivity returns after a transient network error.
 pub const NETWORK_RESUME_PROMPT: &str = "Network is back. Please continue from where you were interrupted.";
+/// Prompt sent automatically to an interrupted thread or mid-turn coordinator
+/// after a transient non-network API error (such as `agy`'s bare
+/// `Verification Required` + `Error ID:`).
+pub const TRANSIENT_RESUME_PROMPT: &str = "Please continue from where you were interrupted.";
 /// Maximum automatic network-error recovery prompts per interrupted turn.
 pub const NETWORK_RESUME_MAX_ATTEMPTS: u32 = 3;
 /// Exponential backoff in seconds before automatic network-error recovery
@@ -2267,7 +2271,7 @@ pub fn auto_resume_network(
         let survey_dismissed = state.survey_dismissed_at.get(&t.pane_id).cloned();
         if matches!(status, "idle" | "done")
             && !state.network_resume.contains_key(&key)
-            && !crate::stuck::is_transient_network_error(&agent.agent_status_msg, "")
+            && crate::stuck::classify_transient_error(kind, &agent.agent_status_msg, "").is_none()
             && memory
                 .network_screen
                 .get(&cache_key)
@@ -2287,7 +2291,7 @@ pub fn auto_resume_network(
                 continue;
             }
         };
-        let is_net_err = crate::stuck::is_transient_network_error(&agent.agent_status_msg, &screen);
+        let err_kind = crate::stuck::classify_transient_error(kind, &agent.agent_status_msg, &screen);
         if matches!(status, "idle" | "done") {
             memory.network_screen.insert(
                 cache_key,
@@ -2295,7 +2299,7 @@ pub fn auto_resume_network(
                     seq,
                     state: status.to_string(),
                     survey_dismissed_at: survey_dismissed,
-                    is_network_error: is_net_err,
+                    is_network_error: err_kind.is_some(),
                 },
             );
         }
@@ -2305,7 +2309,7 @@ pub fn auto_resume_network(
             &t.pane_id,
             kind,
             seq,
-            is_net_err,
+            err_kind,
             &screen,
             state,
             herdr,
@@ -2359,7 +2363,7 @@ pub fn auto_resume_network(
         let survey_dismissed = state.survey_dismissed_at.get(&pane.pane_id).cloned();
         if matches!(status, "idle" | "done")
             && !state.network_resume.contains_key(&key)
-            && !crate::stuck::is_transient_network_error(&pane.agent_status_msg, "")
+            && crate::stuck::classify_transient_error(&pane.agent, &pane.agent_status_msg, "").is_none()
             && memory
                 .network_screen
                 .get(&cache_key)
@@ -2379,11 +2383,11 @@ pub fn auto_resume_network(
                 continue;
             }
         };
-        let is_net_err = if matches!(status, "idle" | "done") {
+        let err_kind = if matches!(status, "idle" | "done") {
             let tail = crate::prompt_box::tail_above_input_box(&pane.agent, &screen, NETWORK_SCREEN_TAIL_LINES);
-            crate::stuck::is_transient_network_error(&pane.agent_status_msg, &tail)
+            crate::stuck::classify_transient_error(&pane.agent, &pane.agent_status_msg, &tail)
         } else {
-            crate::stuck::is_transient_network_error(&pane.agent_status_msg, &screen)
+            crate::stuck::classify_transient_error(&pane.agent, &pane.agent_status_msg, &screen)
         };
         if matches!(status, "idle" | "done") {
             memory.network_screen.insert(
@@ -2392,7 +2396,7 @@ pub fn auto_resume_network(
                     seq,
                     state: status.to_string(),
                     survey_dismissed_at: survey_dismissed,
-                    is_network_error: is_net_err,
+                    is_network_error: err_kind.is_some(),
                 },
             );
         }
@@ -2403,7 +2407,7 @@ pub fn auto_resume_network(
             &pane.pane_id,
             &pane.agent,
             seq,
-            is_net_err,
+            err_kind,
             &screen,
             state,
             herdr,
@@ -2423,7 +2427,7 @@ fn try_auto_resume_pane(
     pane_id: &str,
     kind: &str,
     seq: u64,
-    is_net_err: bool,
+    err_kind: Option<crate::stuck::TransientErrorKind>,
     screen: &str,
     state: &mut State,
     herdr: &Core,
@@ -2431,10 +2435,10 @@ fn try_auto_resume_pane(
     now: jiff::Timestamp,
     out: &mut AutoResumeOutcome,
 ) {
-    if !is_net_err {
+    let Some(err_kind) = err_kind else {
         state.network_resume.remove(key);
         return;
-    }
+    };
     if let Some(entry) = state.network_resume.get_mut(key)
         && entry.attempts >= NETWORK_RESUME_MAX_ATTEMPTS
     {
@@ -2486,14 +2490,18 @@ fn try_auto_resume_pane(
     if thread::seconds_since(&entry.since, now) < backoff {
         return;
     }
-    match herdr.agent_prompt_started(pane_id, NETWORK_RESUME_PROMPT) {
+    let (prompt, reason) = match err_kind {
+        crate::stuck::TransientErrorKind::Network => (NETWORK_RESUME_PROMPT, "transient network error"),
+        crate::stuck::TransientErrorKind::AgyVerification => (TRANSIENT_RESUME_PROMPT, "transient verification error"),
+    };
+    match herdr.agent_prompt_started(pane_id, prompt) {
         Ok(started) => {
             entry.attempts += 1;
             entry.since = now.to_string();
             entry.seq = seq;
             entry.in_flight = started;
             out.notes.push(format!(
-                "{label}: auto-resumed after transient network error on pane {pane_id} (attempt {}/{NETWORK_RESUME_MAX_ATTEMPTS}, started={started})",
+                "{label}: auto-resumed after {reason} on pane {pane_id} (attempt {}/{NETWORK_RESUME_MAX_ATTEMPTS}, started={started})",
                 entry.attempts
             ));
         }
@@ -7326,6 +7334,171 @@ TL;DR: Checked my-net, all services are healthy.
         assert!(s4.stopped.is_empty() && s4.errors.is_empty());
         let after = core.calls.borrow().iter().filter(|c| c.contains(" interrupt ")).count();
         assert_eq!(before, after, "capped turn must not send more interrupts");
+    }
+
+    const AGY_VERIFICATION_REQUIRED_SCREEN: &str = "\
+⚠ Verification Required
+Error ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium
+";
+
+    #[test]
+    fn auto_resume_network_resumes_agy_transient_verification_on_thread_and_coordinator() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+
+        // Thread: agy transient Verification Required + Error ID + empty prompt.
+        core.terminal("t-ver", &dir, &[("hp_agent", "hpt-demo-1"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        let p_thread = "t-ver".to_string();
+        core.set_status_msg(&p_thread, "error", "Verification Required");
+        core.set_screen(&p_thread, AGY_VERIFICATION_REQUIRED_SCREEN);
+        core.set_turn(&p_thread, 10);
+
+        // Coordinator: agy transient Verification Required + Error ID + empty prompt.
+        core.terminal("c-ver", &dir, &[("hp_agent", "hpc-demo-1"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        let p_coord = "c-ver".to_string();
+        core.set_status_msg(&p_coord, "error", "Verification Required");
+        core.set_screen(&p_coord, AGY_VERIFICATION_REQUIRED_SCREEN);
+        core.set_turn(&p_coord, 5);
+
+        let t = thread::allocate(&project, |t| {
+            t.title = "Verify work".into();
+            t.status = Status::Open;
+            t.pane_id = p_thread.clone();
+            t.cwd = dir.clone();
+            t.agent = "agy".into();
+            t.agent_name = "hpt-demo-1".into();
+            t.prompt_pending = false;
+        })
+        .unwrap();
+
+        let coord = crate::coordinator::LivePane {
+            pane_id: p_coord.clone(),
+            agent: "agy".into(),
+            agent_status: "error".into(),
+            agent_status_msg: "Verification Required".into(),
+            state_change_seq: 5,
+            pair_since: "2026-12-03T10:00:00Z".into(),
+            ..Default::default()
+        };
+
+        let hc = Core::new("hc", "", &core);
+        let settings = Settings::default();
+        let mut state = State::default();
+        let env = crate::paths::Env::for_test(root.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.path().to_path_buf(), config_dir: root.path().join("cfg"), runner: &core, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+        let online_fn = || true;
+
+        // T=0s: starts 15s backoff for both thread and coordinator; nothing sent yet.
+        let (agents, panes) = hc.lists().unwrap();
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[coord.clone()], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:00Z"));
+        assert!(out.notes.is_empty() && out.errors.is_empty(), "{out:?}");
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 0);
+        assert_eq!(state.network_resume["coord:c-ver"].attempts, 0);
+
+        // T+15s: attempt 1 sent to both thread and coordinator using TRANSIENT_RESUME_PROMPT.
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[coord.clone()], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:15Z"));
+        assert_eq!(out.notes.len(), 2, "{out:?}");
+        assert!(out.notes.iter().any(|n| n.contains("t-0001") && n.contains("attempt 1/3")), "{out:?}");
+        assert!(out.notes.iter().any(|n| n.contains("coordinator") && n.contains("attempt 1/3")), "{out:?}");
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 1);
+        assert_eq!(state.network_resume["coord:c-ver"].attempts, 1);
+        assert!(core.calls.borrow().iter().any(|c| c.contains("send t-ver") && c.contains(TRANSIENT_RESUME_PROMPT)));
+        assert!(core.calls.borrow().iter().any(|c| c.contains("send c-ver") && c.contains(TRANSIENT_RESUME_PROMPT)));
+
+        // Thread keeps hitting Verification Required -> attempt 2 after 60s, attempt 3 after 180s, then stops.
+        core.set_status_msg(&p_thread, "error", "Verification Required");
+        core.set_turn(&p_thread, 12);
+        let (agents, panes) = hc.lists().unwrap();
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:01:15Z"));
+        assert!(out.notes.iter().any(|n| n.contains("attempt 2/3")), "{out:?}");
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 2);
+
+        core.set_status_msg(&p_thread, "error", "Verification Required");
+        core.set_turn(&p_thread, 14);
+        let (agents, panes) = hc.lists().unwrap();
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:04:15Z"));
+        assert!(out.notes.iter().any(|n| n.contains("attempt 3/3")), "{out:?}");
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 3);
+
+        // Attempt 4 is capped: no further sends.
+        core.set_status_msg(&p_thread, "error", "Verification Required");
+        core.set_turn(&p_thread, 16);
+        let (agents, panes) = hc.lists().unwrap();
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:20:00Z"));
+        assert!(out.notes.is_empty(), "must stop after 3 attempts: {out:?}");
+        assert_eq!(
+            core.calls.borrow().iter().filter(|c| c.contains("send t-ver") && c.contains(TRANSIENT_RESUME_PROMPT)).count(),
+            3
+        );
+    }
+
+    #[test]
+    fn auto_resume_network_skips_agy_interactive_verification_url() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+
+        let interactive_screen = "\
+⚠ Verification Required
+Please verify your account in your browser: https://accounts.google.com/verify?token=abc
+Error ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium
+";
+
+        core.terminal("t-url", &dir, &[("hp_agent", "hpt-demo-1"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        core.set_status_msg("t-url", "error", "Verification Required");
+        core.set_screen("t-url", interactive_screen);
+        core.set_turn("t-url", 3);
+
+        let t = thread::allocate(&project, |t| {
+            t.title = "Interactive verify".into();
+            t.status = Status::Open;
+            t.pane_id = "t-url".into();
+            t.cwd = dir.clone();
+            t.agent = "agy".into();
+            t.agent_name = "hpt-demo-1".into();
+            t.prompt_pending = false;
+        })
+        .unwrap();
+
+        let hc = Core::new("hc", "", &core);
+        let (agents, panes) = hc.lists().unwrap();
+        let settings = Settings::default();
+        let mut state = State::default();
+        let env = crate::paths::Env::for_test(root.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.path().to_path_buf(), config_dir: root.path().join("cfg"), runner: &core, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+
+        let probe_calls = AtomicUsize::new(0);
+        let probe_fn = || {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        let mut probe = NetProbe::new(&probe_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[t], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:00Z"));
+        assert!(out.notes.is_empty() && out.errors.is_empty(), "{out:?}");
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0, "interactive verification URL must never probe or resume");
+        assert!(!state.network_resume.contains_key("thread:t-0001"));
+        assert!(!core.calls.borrow().iter().any(|c| c.contains("send t-url")));
     }
 }
 
