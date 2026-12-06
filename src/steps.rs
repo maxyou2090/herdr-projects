@@ -268,6 +268,10 @@ pub struct State {
     /// pane.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub screens: BTreeMap<String, Screen>,
+    /// open thread id -> last observed unchanged screen while an `agy` thread
+    /// is waiting silently on a background task ([`watch_bg_tasks`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bg_task_screens: BTreeMap<String, BgTaskScreen>,
     /// queued `--after` thread id -> failure signature already reported to the
     /// coordinator via a `thread-state` inbox item.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -396,6 +400,23 @@ pub struct Screen {
     pub turn: u64,
     /// command key -> this turn's sightings of it ([`Repeat`], [`repeat_key`]).
     pub repeats: BTreeMap<String, Repeat>,
+}
+
+/// Per-thread tracking for the silent background-task watchdog
+/// ([`watch_bg_tasks`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BgTaskScreen {
+    /// FNV-1a over the normalized text ([`screen_digest`]).
+    pub hash: u64,
+    /// When `hash` was first seen in the background-task wait state, UTC.
+    /// Empty when the thread was last read in an active turn (kept only for
+    /// [`SCREEN_THROTTLE_SECS`] read throttling).
+    pub since: String,
+    /// When the screen was last read by [`watch_bg_tasks`], UTC.
+    pub last_read: String,
+    /// Whether an inbox alert has already been emitted for this unchanged stretch.
+    pub notified: bool,
 }
 
 /// One command's sightings during a turn ([`Screen::repeats`]).
@@ -596,6 +617,11 @@ pub const REPEAT_WINDOW_SECS: i64 = 180;
 /// keeping the 10-minute stuck-screen baseline accurate.
 pub const SCREEN_THROTTLE_SECS: i64 = 150;
 
+/// How long an open `agy` thread's screen may remain unchanged while idle with
+/// a running background task before the ticker writes an inbox alert for its
+/// coordinator lane (without interrupting the task).
+pub const BG_TASK_STALE_SECS: i64 = 12 * 60;
+
 /// How much of a command the log carries. A terminal line is wider than a log
 /// line, and a mongo pipeline can be hundreds of characters: enough to name the
 /// command, not enough to bury the rest of the tick.
@@ -771,6 +797,146 @@ pub fn interrupt_long_turns(project: &Project, state: &mut State, settings: &Set
         }
     }
     stops
+}
+
+/// What one pass of [`watch_bg_tasks`] did: the thread ids that received a
+/// stale background-task inbox alert, log notes, and any read/write errors.
+#[derive(Debug, Default)]
+pub struct BgTaskWatch {
+    pub notified: Vec<String>,
+    pub notes: Vec<String>,
+    pub errors: Vec<anyhow::Error>,
+}
+
+/// Watches **open `agy` threads** (never coordinators) that are reporting
+/// `working` while waiting silently on an asynchronous background task
+/// (`prompt_box::is_agy_idle_with_background_timer`).
+///
+/// When such a thread's normalized screen ([`screen_digest`]) stays unchanged
+/// for at least [`BG_TASK_STALE_SECS`] (12 minutes), writes one generic
+/// `thread-state` inbox item to the thread's coordinator lane (falling back to
+/// the default lane when empty). Never sends `Esc` / `hc interrupt` so a
+/// legitimate long-running task is never killed.
+///
+/// Screen reads are throttled to [`SCREEN_THROTTLE_SECS`] (matching
+/// [`interrupt_long_turns`]), except right when an unnotified quiet stretch
+/// crosses [`BG_TASK_STALE_SECS`] so the alert fires promptly. Emits at most
+/// once per unchanged stretch and resets whenever the screen changes, the
+/// thread leaves the background-task wait state, or the thread is resolved or
+/// gone.
+pub fn watch_bg_tasks(
+    project: &Project,
+    state: &mut State,
+    hc: &crate::core::Core,
+    threads: &[Thread],
+    agents: &[crate::core::Agent],
+    panes: &[crate::core::Pane],
+    now: jiff::Timestamp,
+) -> BgTaskWatch {
+    let mut watch = BgTaskWatch::default();
+    // Drop tracking for threads that are no longer open or whose pane is gone.
+    state.bg_task_screens.retain(|id, _| {
+        threads.iter().any(|t| {
+            t.id == *id
+                && t.status == Status::Open
+                && !t.prompt_pending
+                && !t.pane_id.is_empty()
+                && panes.iter().any(|p| p.pane_id == t.pane_id)
+        })
+    });
+
+    for t in threads {
+        if t.status != Status::Open || t.prompt_pending || t.pane_id.is_empty() {
+            continue;
+        }
+        if !panes.iter().any(|p| p.pane_id == t.pane_id) {
+            continue;
+        }
+        let Some(agent) = agents.iter().find(|a| thread::agent_matches(t, a)) else {
+            state.bg_task_screens.remove(&t.id);
+            continue;
+        };
+        let kind = if !agent.agent.is_empty() { agent.agent.as_str() } else { t.agent.as_str() };
+        if crate::harness::canonical_kind(kind) != "agy" || agent.agent_status != "working" {
+            state.bg_task_screens.remove(&t.id);
+            continue;
+        }
+
+        // Throttle screen reads to `SCREEN_THROTTLE_SECS`, except when an
+        // unnotified background-task quiet stretch has already reached
+        // `BG_TASK_STALE_SECS` and needs a confirming read.
+        if let Some(prev) = state.bg_task_screens.get(&t.id)
+            && !prev.last_read.is_empty()
+            && crate::thread::seconds_since(&prev.last_read, now) < SCREEN_THROTTLE_SECS
+        {
+            let due_to_notify = !prev.since.is_empty()
+                && !prev.notified
+                && crate::thread::seconds_since(&prev.since, now) >= BG_TASK_STALE_SECS;
+            if !due_to_notify {
+                continue;
+            }
+        }
+
+        let screen = match hc.agent_screen(&t.pane_id) {
+            Ok(screen) => screen,
+            Err(error) => {
+                watch.errors.push(anyhow::anyhow!("{error}").context(format!("{}: bg-task read {}", t.id, t.pane_id)));
+                continue;
+            }
+        };
+
+        if !crate::prompt_box::is_agy_idle_with_background_timer(&screen) {
+            // Active turn (not silent background-task wait): reset quiet-stretch
+            // tracking while keeping `last_read` so we stay throttled.
+            state.bg_task_screens.insert(
+                t.id.clone(),
+                BgTaskScreen {
+                    hash: 0,
+                    since: String::new(),
+                    last_read: now.to_string(),
+                    notified: false,
+                },
+            );
+            continue;
+        }
+
+        let hash = screen_digest(&screen);
+        let entry = state.bg_task_screens.entry(t.id.clone()).or_default();
+        entry.last_read = now.to_string();
+        if entry.since.is_empty() || entry.hash != hash {
+            entry.hash = hash;
+            entry.since = now.to_string();
+            entry.notified = false;
+            continue;
+        }
+
+        let unchanged_secs = crate::thread::seconds_since(&entry.since, now);
+        if unchanged_secs >= BG_TASK_STALE_SECS && !entry.notified {
+            let summary = format!(
+                "{} has been waiting on a background task with an unchanged screen for {}; inspect with `hp thread read {} {}` to check whether it is still making progress or wedged.",
+                thread_label(t),
+                span_text(unchanged_secs),
+                project.slug,
+                t.id,
+            );
+            let lane = if !t.lane.is_empty() { t.lane.clone() } else { inbox::lane_of_thread(project, &t.id) };
+            match inbox::write_in(project, &lane, "thread-state", &t.id, "waiting on background task", &summary, "") {
+                Ok(_) => {
+                    entry.notified = true;
+                    watch.notified.push(t.id.clone());
+                    watch.notes.push(format!(
+                        "{}: waiting on background task with unchanged screen for {}; notified coordinator",
+                        t.id,
+                        span_text(unchanged_secs)
+                    ));
+                }
+                Err(error) => {
+                    watch.errors.push(error.context(format!("{}: write bg-task watchdog inbox item", t.id)));
+                }
+            }
+        }
+    }
+    watch
 }
 
 /// The record of `pane`'s screen, brought up to date with what this tick read:
@@ -1981,6 +2147,7 @@ impl State {
         self.idle_noted.retain(|id, _| open_ids.contains(id));
         self.error_seen.retain(|id, _| open_ids.contains(id));
         self.nopr_steady.retain(|id, _| open_ids.contains(id));
+        self.bg_task_screens.retain(|id, _| open_ids.contains(id));
         self.network_resume.retain(|key, _| match key.strip_prefix("thread:") {
             Some(id) => open_ids.contains(id),
             None => true,
@@ -7499,6 +7666,155 @@ Error ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47
         assert_eq!(probe_calls.load(Ordering::SeqCst), 0, "interactive verification URL must never probe or resume");
         assert!(!state.network_resume.contains_key("thread:t-0001"));
         assert!(!core.calls.borrow().iter().any(|c| c.contains("send t-url")));
+    }
+
+    #[test]
+    fn watch_bg_tasks_alerts_open_agy_thread_at_12m_dedupes_resets_and_never_interrupts() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+
+        let bg_screen_a = "\
+Started background command.
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+  ● [10:00:00] Long command running
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks
+";
+        let bg_screen_b = "\
+Progress line appeared.
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+  ● [10:00:00] Long command running
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks
+";
+
+        core.terminal("t-bg", &dir, &[("hp_agent", "hpt-demo-1"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        core.set_status("t-bg", "working");
+        core.set_turn("t-bg", 5);
+        core.set_screen("t-bg", bg_screen_a);
+
+        let t = thread::allocate(&project, |t| {
+            t.title = "Background job".into();
+            t.status = Status::Open;
+            t.pane_id = "t-bg".into();
+            t.cwd = dir.clone();
+            t.agent = "agy".into();
+            t.agent_name = "hpt-demo-1".into();
+            t.lane = "c-2".into();
+            t.prompt_pending = false;
+        })
+        .unwrap();
+
+        let hc = Core::new("hc", "", &core);
+        let (agents, panes) = hc.lists().unwrap();
+        let mut state = State::default();
+
+        // 1. Initial observation at 10:00:00 and subsequent ticks < 12m: no inbox item, no interrupt.
+        let w0 = watch_bg_tasks(&project, &mut state, &hc, std::slice::from_ref(&t), &agents, &panes, at("2026-12-06T10:00:00Z"));
+        assert!(w0.notified.is_empty() && w0.errors.is_empty(), "{w0:?}");
+        assert!(inbox::unhandled(&project).is_empty());
+        let reads_after_w0 = core.calls.borrow().iter().filter(|c| c.contains(" read t-bg")).count();
+        assert_eq!(reads_after_w0, 1);
+
+        // Throttled tick 5s later must not re-read the screen.
+        let w1 = watch_bg_tasks(&project, &mut state, &hc, std::slice::from_ref(&t), &agents, &panes, at("2026-12-06T10:00:05Z"));
+        assert!(w1.notified.is_empty());
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains(" read t-bg")).count(), 1);
+
+        // At 11m59s (< 12m): still no inbox item and no interrupt.
+        let w2 = watch_bg_tasks(&project, &mut state, &hc, std::slice::from_ref(&t), &agents, &panes, at("2026-12-06T10:11:59Z"));
+        assert!(w2.notified.is_empty());
+        assert!(inbox::unhandled(&project).is_empty());
+
+        // 2. At 12m00s (>= BG_TASK_STALE_SECS): emits 1 inbox item to the thread's lane, NO interrupt.
+        let w3 = watch_bg_tasks(&project, &mut state, &hc, std::slice::from_ref(&t), &agents, &panes, at("2026-12-06T10:12:00Z"));
+        assert_eq!(w3.notified, vec![t.id.clone()]);
+        assert!(w3.errors.is_empty(), "{w3:?}");
+        let items = inbox::unhandled(&project);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].lane, "c-2");
+        assert_eq!(items[0].subject, t.id);
+        assert!(inbox::THREAD_SUBJECT_KINDS.contains(&items[0].kind.as_str()), "kind must be cleaned up by resolve: {}", items[0].kind);
+        assert!(items[0].summary.contains("background task") && items[0].summary.contains("12m") && items[0].summary.contains("hp thread read"), "{}", items[0].summary);
+        assert!(!core.calls.borrow().iter().any(|c| c.contains(" interrupt ")), "must never interrupt: {:?}", core.calls.borrow());
+
+        // Subsequent ticks while screen stays unchanged (even past throttle) must NOT re-emit.
+        let w4 = watch_bg_tasks(&project, &mut state, &hc, std::slice::from_ref(&t), &agents, &panes, at("2026-12-06T10:15:00Z"));
+        assert!(w4.notified.is_empty());
+        let w5 = watch_bg_tasks(&project, &mut state, &hc, std::slice::from_ref(&t), &agents, &panes, at("2026-12-06T10:25:00Z"));
+        assert!(w5.notified.is_empty());
+        assert_eq!(inbox::unhandled(&project).len(), 1);
+
+        // 3. Screen changes -> resets timer and dedup state.
+        core.set_screen("t-bg", bg_screen_b);
+        let w6 = watch_bg_tasks(&project, &mut state, &hc, std::slice::from_ref(&t), &agents, &panes, at("2026-12-06T10:28:00Z"));
+        assert!(w6.notified.is_empty());
+        assert!(!state.bg_task_screens[&t.id].notified);
+        assert_eq!(state.bg_task_screens[&t.id].since, "2026-12-06T10:28:00Z");
+
+        // 11m after the screen change -> still no second alert.
+        let w7 = watch_bg_tasks(&project, &mut state, &hc, std::slice::from_ref(&t), &agents, &panes, at("2026-12-06T10:39:00Z"));
+        assert!(w7.notified.is_empty());
+        assert_eq!(inbox::unhandled(&project).len(), 1);
+
+        // 12m after the screen change -> emits a fresh alert for the new quiet stretch.
+        let w8 = watch_bg_tasks(&project, &mut state, &hc, std::slice::from_ref(&t), &agents, &panes, at("2026-12-06T10:40:00Z"));
+        assert_eq!(w8.notified, vec![t.id.clone()]);
+        assert_eq!(inbox::unhandled(&project).len(), 2);
+        assert!(!core.calls.borrow().iter().any(|c| c.contains(" interrupt ")));
+    }
+
+    #[test]
+    fn watch_bg_tasks_and_interrupt_long_turns_never_alert_or_interrupt_coordinator_with_bg_timer() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+
+        let coord_timer_screen = "\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+  ● [10:00:00] 1h 30m timer running
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks
+";
+
+        let pane_id = "coord-1";
+        core.terminal(pane_id, &dir, &[("hp_agent", "hpc-demo"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        core.set_status(pane_id, "working");
+        core.set_turn(pane_id, 9);
+        core.set_screen(pane_id, coord_timer_screen);
+
+        let hc = Core::new("hc", "", &core);
+        let (agents, panes) = hc.lists().unwrap();
+        let coord = crate::coordinator::LivePane {
+            pane_id: pane_id.into(),
+            agent: "agy".into(),
+            agent_status: "working".into(),
+            state_change_seq: 9,
+            pair_since: "2026-12-06T09:50:00Z".into(),
+            ..Default::default()
+        };
+
+        let mut state = turn_started_at(pane_id, "2026-12-06T10:00:00Z");
+
+        // Run both watch_bg_tasks (with no open threads) and interrupt_long_turns across >= 15m unchanged.
+        let w1 = watch_bg_tasks(&project, &mut state, &hc, &[], &agents, &panes, at("2026-12-06T10:00:15Z"));
+        let s1 = interrupt_long_turns(&project, &mut state, &Settings::default(), &hc, std::slice::from_ref(&coord), at("2026-12-06T10:00:15Z"));
+        let w2 = watch_bg_tasks(&project, &mut state, &hc, &[], &agents, &panes, at("2026-12-06T10:15:00Z"));
+        let s2 = interrupt_long_turns(&project, &mut state, &Settings::default(), &hc, std::slice::from_ref(&coord), at("2026-12-06T10:15:00Z"));
+
+        assert!(w1.notified.is_empty() && w2.notified.is_empty());
+        assert!(s1.stopped.is_empty() && s2.stopped.is_empty());
+        assert!(inbox::unhandled(&project).is_empty(), "coordinator must never get a bg-task watchdog inbox item");
+        assert!(!core.calls.borrow().iter().any(|c| c.contains(" interrupt ")), "coordinator must never be interrupted");
     }
 }
 
