@@ -603,13 +603,14 @@ impl<'a> FakeApp<'a> {
             .borrow()
             .iter()
             .map(|(space, name)| {
-                let mut tabs = vec![serde_json::json!({
-                    "id": format!("placeholder-{space}"),
-                    "name": self.tab_name(&format!("placeholder-{space}")),
-                    "terminals": [],
-                })];
-                for term in terminals.iter().filter(|t| t.labels.get("herdr.space") == Some(space)) {
-                    let tab = Self::tab_for(&term.address);
+                let mut tabs = Vec::new();
+                for term in terminals.iter().filter(|t| t.state == "live" && t.labels.get("herdr.space") == Some(space)) {
+                    let tab = term
+                        .labels
+                        .get("herdr.tab")
+                        .filter(|id| !id.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| Self::tab_for(&term.address));
                     tabs.push(serde_json::json!({
                         "id": tab,
                         "name": self.tab_name(&tab),
@@ -634,12 +635,37 @@ impl<'a> FakeApp<'a> {
             ["ls"] => ok(self.ls_json()),
             ["do", "space.new", rest @ ..] => {
                 let name = flag(rest, "--name");
+                let folder = flag(rest, "--folder");
+                let tab_name = flag(rest, "--tab");
                 let mut next = self.next.borrow_mut();
                 *next += 1;
-                let space = format!("sp{next}");
+                let id_num = *next;
                 drop(next);
+                let space = format!("sp{id_num}");
+                let tab = format!("tb{id_num}");
                 self.spaces.borrow_mut().push((space.clone(), name));
-                ok(serde_json::json!({"space": space, "tab": format!("placeholder-{space}"), "terminal": "tshell"}).to_string())
+                if !tab_name.is_empty() {
+                    self.tab_names.borrow_mut().insert(tab.clone(), tab_name);
+                }
+                let term = self.core.terminal("", &folder, &[("herdr.space", &space), ("herdr.tab", &tab)]);
+                ok(serde_json::json!({"space": space, "tab": tab, "terminal": term.address}).to_string())
+            }
+            ["do", "tab.new", rest @ ..] => {
+                let space = flag(rest, "--space");
+                let name = flag(rest, "--name");
+                let folder = flag(rest, "--folder");
+                if !self.spaces.borrow().iter().any(|(id, _)| *id == space) {
+                    return fail("not_found", &format!("no space {space}"));
+                }
+                let mut next = self.next.borrow_mut();
+                *next += 1;
+                let tab = format!("tb{}", *next);
+                drop(next);
+                if !name.is_empty() {
+                    self.tab_names.borrow_mut().insert(tab.clone(), name);
+                }
+                let term = self.core.terminal("", &folder, &[("herdr.space", &space), ("herdr.tab", &tab)]);
+                ok(serde_json::json!({"space": space, "tab": tab, "terminal": term.address}).to_string())
             }
             ["do", "space.rename", rest @ ..] => {
                 let id = flag(rest, "--id");
@@ -652,7 +678,16 @@ impl<'a> FakeApp<'a> {
                     None => fail("not_found", &format!("no space {id}")),
                 }
             }
-            ["do", "tab.close", _rest @ ..] => ok("{}"),
+            ["do", "tab.close", rest @ ..] => {
+                let id = flag(rest, "--id");
+                if !id.is_empty() {
+                    self.core
+                        .terminals
+                        .borrow_mut()
+                        .retain(|t| t.labels.get("herdr.tab").map(String::as_str) != Some(id.as_str()));
+                }
+                ok("{}")
+            }
             ["do", "tab.rename", rest @ ..] => {
                 let id = flag(rest, "--id");
                 let name = flag(rest, "--name");
@@ -777,11 +812,13 @@ mod tests {
         let tab = crate::labels::thread_tab_label("t-0047");
         let created = herdr.workspace_create(home.path(), &space, &tab).unwrap();
         assert_eq!(fake.spaces.borrow()[0].1, "Herdr Projects Threads", "the Space is the project's, not the thread's");
-        let address = &child.terminals.borrow()[0].address;
-        assert_eq!(fake.renamed.borrow().last(), Some(&(FakeApp::tab_for(address), tab.clone())), "the app's tab carries the id too");
-        let label = child.terminals.borrow()[0].labels.get(L_TAB_LABEL).cloned();
-        assert_eq!(label.as_deref(), Some("t-0047"), "the core label says the same, so there is one name");
-        assert!(!created.pane_id.is_empty() && !created.tab_id.is_empty());
+        assert!(created.tab_id.starts_with("tb"), "real shared tab id: {}", created.tab_id);
+        assert_eq!(fake.tab_names.borrow().get(&created.tab_id), Some(&tab), "the app's tab carries the id too");
+        let term = &child.terminals.borrow()[0];
+        assert!(term.name.is_empty(), "app-created terminal has no hp-... name: {:?}", term.name);
+        assert_eq!(created.pane_id, term.address, "pane_id is the terminal address");
+        assert_eq!(term.labels.get("herdr.tab").map(String::as_str), Some(created.tab_id.as_str()));
+        assert_eq!(term.labels.get(L_TAB_LABEL).map(String::as_str), Some("t-0047"), "the core label says the same, so there is one name");
     }
 
     /// A second thread joins the Space through `tab_create`, on a Space the app
@@ -832,11 +869,13 @@ mod tests {
         let (home, child) = core();
         let fake = FakeApp::new(&child);
         let herdr = Core::new("hc", "", &fake);
-        herdr.workspace_create(home.path(), "Herdr Projects", "coordinator").unwrap();
+        let created = herdr.workspace_create(home.path(), "Herdr Projects", "coordinator").unwrap();
         assert_eq!(fake.spaces.borrow()[0].1, "Herdr Projects", "the Space is the project, not the tab");
-        let address = &child.terminals.borrow()[0].address;
-        assert_eq!(fake.renamed.borrow().last(), Some(&(FakeApp::tab_for(address), "coordinator".to_string())));
-        let label = child.terminals.borrow()[0].labels.get(L_TAB_LABEL).cloned();
-        assert_eq!(label.as_deref(), Some("coordinator"));
+        assert!(created.tab_id.starts_with("tb"), "real shared tab id: {}", created.tab_id);
+        assert_eq!(fake.tab_names.borrow().get(&created.tab_id).map(String::as_str), Some("coordinator"));
+        let term = &child.terminals.borrow()[0];
+        assert!(term.name.is_empty(), "app-created terminal has no hp-... name: {:?}", term.name);
+        assert_eq!(created.pane_id, term.address);
+        assert_eq!(term.labels.get(L_TAB_LABEL).map(String::as_str), Some("coordinator"));
     }
 }

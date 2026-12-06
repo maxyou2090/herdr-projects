@@ -3563,4 +3563,149 @@ mod coordinator_caller_tests {
         assert_eq!(ids(filter_rows(all(), ListFilter::Group(parse_group_token("RESOLVED").unwrap()))), vec!["t-0005"]);
         assert!(parse_group_token("bogus").is_err());
     }
+
+    #[test]
+    fn thread_start_with_herdr_app_creates_real_shared_tabs_and_headless_fallback_works() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let cfg = home.path().join("cfg");
+        let project = project::create(&root, "Law", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+
+        // 1. With mock `herdr-app`: first thread creates `<Project> Threads` Space
+        //    with a real `tb...` tab named `t-0001`; second thread adds `t-0002` via `tab.new`.
+        let core = crate::fake_hc::FakeCore::new();
+        let app = crate::fake_hc::FakeApp::new(&core);
+        let coord_space = app.shown_space("Law");
+        let coord_term = core.terminal(
+            "",
+            &dir,
+            &[
+                (crate::core::L_APP_SPACE, coord_space.as_str()),
+                (crate::core::L_APP_TAB, "tb-coord"),
+                (crate::core::L_WS, coord_space.as_str()),
+                (crate::core::L_WS_LABEL, "Law"),
+                (crate::core::L_TAB, "tb-coord"),
+                (crate::core::L_TAB_LABEL, "c-1"),
+                (crate::core::L_AGENT, "hpc-law"),
+                (crate::core::L_KIND, "pi"),
+                (crate::labels::PROJECT_TOKEN, "law"),
+            ],
+        );
+        core.set_status(&coord_term.address, "idle");
+        project
+            .update_coordinator(|c| {
+                c.socket = String::new();
+                c.workspace_id = coord_space.clone();
+                c.tab_id = "tb-coord".into();
+                c.pane_id = coord_term.address.clone();
+                c.agent_name = "hpc-law".into();
+                c.cwd = dir.clone();
+            })
+            .unwrap();
+
+        let ctx = Ctx { env: &env, root: root.clone(), config_dir: cfg.clone(), runner: &app, detached_ticker: false };
+        let t1 = start(
+            &ctx,
+            "law",
+            StartArgs { title: "First task".into(), task: "Do first task".into(), ..StartArgs::default() },
+        )
+        .unwrap();
+        assert!(t1.workspace_id.starts_with("sp"), "expected real sp... Space: {}", t1.workspace_id);
+        assert_ne!(t1.workspace_id, coord_space, "threads use their own Threads Space");
+        assert!(t1.tab_id.starts_with("tb"), "expected real tb... tab: {}", t1.tab_id);
+        assert!(!t1.pane_id.starts_with("hp-"), "pane_id must be terminal address tN: {}", t1.pane_id);
+        assert_eq!(app.tab_names.borrow().get(&t1.tab_id).map(String::as_str), Some(t1.id.as_str()));
+        assert!(app.spaces.borrow().iter().any(|(id, name)| id == &t1.workspace_id && name == "Law Threads"));
+        {
+            let terms = core.terminals.borrow();
+            let term1 = terms.iter().find(|t| t.address == t1.pane_id).expect("t1 terminal exists");
+            assert!(term1.name.is_empty(), "t1 term.name must be None/empty: {:?}", term1.name);
+            assert_eq!(term1.labels.get(crate::core::L_APP_SPACE).map(String::as_str), Some(t1.workspace_id.as_str()));
+            assert_eq!(term1.labels.get(crate::core::L_APP_TAB).map(String::as_str), Some(t1.tab_id.as_str()));
+            assert_eq!(term1.labels.get(crate::core::L_WS).map(String::as_str), Some(t1.workspace_id.as_str()));
+            assert_eq!(term1.labels.get(crate::core::L_WS_LABEL).map(String::as_str), Some("Law Threads"));
+            assert_eq!(term1.labels.get(crate::core::L_TAB).map(String::as_str), Some(t1.tab_id.as_str()));
+            assert_eq!(term1.labels.get(crate::core::L_TAB_LABEL).map(String::as_str), Some(t1.id.as_str()));
+            assert_eq!(term1.labels.get(crate::labels::PROJECT_TOKEN).map(String::as_str), Some("law"));
+        }
+        assert!(
+            !core.calls.borrow().iter().any(|c| c.contains(" run ")),
+            "must not fall back to `hc run` when herdr-app is running: {:?}",
+            core.calls.borrow()
+        );
+
+        // Second thread joins the same `Law Threads` Space via `tab.new`.
+        let t2 = start(
+            &ctx,
+            "law",
+            StartArgs { title: "Second task".into(), task: "Do second task".into(), ..StartArgs::default() },
+        )
+        .unwrap();
+        assert_eq!(t2.workspace_id, t1.workspace_id, "second thread shares the Law Threads Space");
+        assert!(t2.tab_id.starts_with("tb") && t2.tab_id != t1.tab_id, "distinct real tb... tab: {}", t2.tab_id);
+        assert!(!t2.pane_id.starts_with("hp-"), "t2 pane_id must be tN: {}", t2.pane_id);
+        assert_eq!(app.tab_names.borrow().get(&t2.tab_id).map(String::as_str), Some(t2.id.as_str()));
+        {
+            let terms = core.terminals.borrow();
+            let term2 = terms.iter().find(|t| t.address == t2.pane_id).expect("t2 terminal exists");
+            assert!(term2.name.is_empty(), "t2 term.name must be None/empty: {:?}", term2.name);
+            assert_eq!(term2.labels.get(crate::core::L_APP_TAB).map(String::as_str), Some(t2.tab_id.as_str()));
+            assert_eq!(term2.labels.get(crate::core::L_WS_LABEL).map(String::as_str), Some("Law Threads"));
+            assert_eq!(term2.labels.get(crate::core::L_TAB_LABEL).map(String::as_str), Some(t2.id.as_str()));
+        }
+        assert!(
+            app.calls.borrow().iter().any(|c| c.contains("do tab.new")),
+            "second thread must invoke tab.new: {:?}",
+            app.calls.borrow()
+        );
+        assert!(
+            !core.calls.borrow().iter().any(|c| c.contains(" run ")),
+            "must not invoke `hc run` for second thread either: {:?}",
+            core.calls.borrow()
+        );
+
+        // 2. Headless fallback (no `herdr-app`): keeps `hc run --name hp-...`.
+        let headless_root = home.path().join("headless-root");
+        let headless_project = project::create(&headless_root, "Headless", vec![]).unwrap();
+        let headless_dir = headless_project.canonical_dir().to_string_lossy().into_owned();
+        let headless_core = crate::fake_hc::FakeCore::new();
+        let headless_coord = headless_core.terminal(
+            "hp-headless-coord",
+            &headless_dir,
+            &[
+                (crate::core::L_WS, "hpw-headless-1"),
+                (crate::core::L_WS_LABEL, "Headless"),
+                (crate::core::L_AGENT, "hpc-headless"),
+                (crate::core::L_KIND, "pi"),
+                (crate::labels::PROJECT_TOKEN, "headless"),
+            ],
+        );
+        headless_core.set_status(&headless_coord.name, "idle");
+        headless_project
+            .update_coordinator(|c| {
+                c.socket = String::new();
+                c.workspace_id = "hpw-headless-1".into();
+                c.pane_id = headless_coord.name.clone();
+                c.agent_name = "hpc-headless".into();
+                c.cwd = headless_dir.clone();
+            })
+            .unwrap();
+        let headless_ctx = Ctx {
+            env: &env,
+            root: headless_root,
+            config_dir: cfg,
+            runner: &headless_core,
+            detached_ticker: false,
+        };
+        let headless_t = start(
+            &headless_ctx,
+            "headless",
+            StartArgs { title: "Headless task".into(), task: "Run headless".into(), ..StartArgs::default() },
+        )
+        .unwrap();
+        assert!(headless_t.workspace_id.starts_with("hpw-"), "headless workspace: {}", headless_t.workspace_id);
+        assert!(headless_t.pane_id.starts_with("hp-"), "headless pane_id: {}", headless_t.pane_id);
+    }
 }

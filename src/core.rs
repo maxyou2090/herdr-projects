@@ -1282,36 +1282,29 @@ impl<'a> Core<'a> {
     /// app's tab agree.
     pub fn workspace_create(&self, cwd: &Path, label: &str, tab_label: &str) -> Result<Created, CoreError> {
         let dir = cwd.to_string_lossy().into_owned();
-        // A person who works in the Herdr app has to see the project: the app
-        // makes the Space, and the terminal inside it is ours — named by us, so
-        // a record keeps working across restarts, and carrying
-        // `herdr.space` so the window keeps showing it.
+        // A person who works in the Herdr app sees the project as a real Space
+        // and shared `tb...` tab in herdr-core's layout document, with an
+        // unnamed terminal (`term.name = None`, address `tN`) carrying
+        // `herdr.space` and `herdr.tab` so both desktop and iOS Herdr App show
+        // the tab name (`c-1`, `t-0694`) instead of a headless `hp-...` name.
         if crate::app::running(self.runner)
-            && let Some(placed) = crate::app::space_new(self.runner, label, &dir)
+            && let Some(placed) = crate::app::space_new_with_tab(self.runner, label, &dir, tab_label)
         {
-            let tab = format!("{}-{}", placed.space, suffix());
-            let name = self.next_name(label)?;
-            let term = self.start(
-                &name,
-                cwd,
+            view::forget();
+            self.label(
+                &placed.terminal,
                 &[
                     (L_WS, placed.space.as_str()),
                     (L_WS_LABEL, label),
-                    (L_TAB, tab.as_str()),
+                    (L_TAB, placed.tab.as_str()),
                     (L_TAB_LABEL, tab_label),
-                    ("herdr.space", placed.space.as_str()),
                 ],
-                &Vec::new(),
             )?;
-            // The space's own first tab is a placeholder shell: close it once
-            // ours is there (the app will not leave a space without a tab).
-            let _ = crate::app::retry(|| crate::app::tab_close(self.runner, &placed.tab));
-            let address = term.address.clone();
-            let _ = crate::app::retry(|| {
-                crate::app::tab_of(self.runner, &address)
-                    .is_some_and(|tab| crate::app::tab_rename(self.runner, &tab, tab_label))
+            return Ok(Created {
+                workspace_id: placed.space,
+                tab_id: placed.tab,
+                pane_id: placed.terminal,
             });
-            return Ok(self.created(&term));
         }
         let ws = self.next_id("hpw", label)?;
         let tab = format!("{ws}-t");
@@ -1331,32 +1324,33 @@ impl<'a> Core<'a> {
         // terminal has to say it, or `workspace_list` reads the Space under an
         // empty label as soon as it lists one of ours first (t-0062).
         let existing = self.terminals()?;
-        let ws_label = existing
+        let mut ws_label = existing
             .iter()
             .find(|t| t.label(L_WS) == workspace && !t.label(L_WS_LABEL).is_empty())
             .map(|t| t.label(L_WS_LABEL))
             .unwrap_or_default();
-        if is_app_space(workspace) && crate::app::running(self.runner) {
-            let tab = format!("{}-{}", workspace, suffix());
-            let name = self.next_name(label)?;
-            let term = self.start(
-                &name,
-                cwd,
-                &[
-                    (L_WS, workspace),
-                    (L_WS_LABEL, ws_label.as_str()),
-                    (L_TAB, tab.as_str()),
-                    (L_TAB_LABEL, label),
-                    ("herdr.space", workspace),
-                ],
-                &Vec::new(),
-            )?;
-            let address = term.address.clone();
-            let _ = crate::app::retry(|| {
-                crate::app::tab_of(self.runner, &address)
-                    .is_some_and(|tab| crate::app::tab_rename(self.runner, &tab, label))
+        if is_app_space(workspace)
+            && crate::app::running(self.runner)
+            && let Some(placed) = crate::app::tab_new(self.runner, workspace, label, &cwd.to_string_lossy())
+        {
+            view::forget();
+            if ws_label.is_empty() {
+                ws_label = crate::app::space_name(self.runner, &placed.space).unwrap_or_default();
+            }
+            let mut pairs = vec![
+                (L_WS, placed.space.as_str()),
+                (L_TAB, placed.tab.as_str()),
+                (L_TAB_LABEL, label),
+            ];
+            if !ws_label.is_empty() {
+                pairs.push((L_WS_LABEL, ws_label.as_str()));
+            }
+            self.label(&placed.terminal, &pairs)?;
+            return Ok(Created {
+                workspace_id: placed.space,
+                tab_id: placed.tab,
+                pane_id: placed.terminal,
             });
-            return Ok(self.created(&term));
         }
         let tab = format!("{}-{}", workspace, suffix());
         let name = self.next_name(label)?;

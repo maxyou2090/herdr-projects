@@ -912,7 +912,7 @@ mod tests {
         let spaces = app.spaces.borrow();
         assert_eq!(spaces.len(), 1);
         assert_eq!(spaces[0], (attached.space_id.clone(), "REXA Threads".to_string()));
-        let expected_placeholder = format!("placeholder-{}", attached.space_id);
+        let expected_placeholder = format!("tb{}", attached.space_id.trim_start_matches("sp"));
         assert!(
             app.calls.borrow().iter().any(|c| c.contains("tab.close") && c.contains(&expected_placeholder)),
             "placeholder tab must be closed: {:?}",
