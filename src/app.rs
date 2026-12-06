@@ -156,18 +156,19 @@ fn call_strict(runner: &dyn Runner, command: &str, args: &[String]) -> Result<se
 
 fn placed(reply: &serde_json::Value) -> Option<Placed> {
     Some(Placed {
-        space: reply["space"].as_str()?.to_string(),
-        tab: reply["tab"].as_str()?.to_string(),
-        terminal: reply["terminal"].as_str()?.to_string(),
+        space: reply["space"].as_str().filter(|s| !s.is_empty())?.to_string(),
+        tab: reply["tab"].as_str().filter(|s| !s.is_empty())?.to_string(),
+        terminal: reply["terminal"].as_str().filter(|s| !s.is_empty())?.to_string(),
     })
 }
 
 /// A Space for a project: named after it, starting in its folder, not stealing
-/// focus.
-pub fn space_new(runner: &dyn Runner, name: &str, folder: &str) -> Option<Placed> {
+/// focus. When `tab` is non-empty, its first tab is named `tab` immediately in
+/// the shared layout document.
+pub fn space_new_with_tab(runner: &dyn Runner, name: &str, folder: &str, tab: &str) -> Option<Placed> {
     // A Space that did not exist a moment ago: the held view is wrong about
     // the list now.
-    let args = vec![
+    let mut args = vec![
         "--name".to_string(),
         name.to_string(),
         "--folder".to_string(),
@@ -175,7 +176,37 @@ pub fn space_new(runner: &dyn Runner, name: &str, folder: &str) -> Option<Placed
         "--focus".to_string(),
         "false".to_string(),
     ];
+    if !tab.is_empty() {
+        args.push("--tab".to_string());
+        args.push(tab.to_string());
+    }
     let placed = call(runner, "space.new", &args);
+    forget();
+    placed_from(placed.as_ref())
+}
+
+/// A Space for a project: named after it, starting in its folder, not stealing
+/// focus.
+pub fn space_new(runner: &dyn Runner, name: &str, folder: &str) -> Option<Placed> {
+    space_new_with_tab(runner, name, folder, "")
+}
+
+/// A tab in an existing Space: named `name`, starting in `folder`, not stealing
+/// focus.
+pub fn tab_new(runner: &dyn Runner, space: &str, name: &str, folder: &str) -> Option<Placed> {
+    let mut args = vec![
+        "--space".to_string(),
+        space.to_string(),
+        "--folder".to_string(),
+        folder.to_string(),
+        "--focus".to_string(),
+        "false".to_string(),
+    ];
+    if !name.is_empty() {
+        args.push("--name".to_string());
+        args.push(name.to_string());
+    }
+    let placed = call(runner, "tab.new", &args);
     forget();
     placed_from(placed.as_ref())
 }

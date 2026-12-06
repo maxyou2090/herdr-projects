@@ -5613,4 +5613,89 @@ mod default_line_tests {
         let err = open(&ctx, "demo", &OpenOptions::default()).unwrap_err().to_string();
         assert!(err.contains("not allowed for the coordinator"), "{err}");
     }
+
+    #[test]
+    fn open_with_herdr_app_creates_real_shared_tabs_and_headless_fallback_works() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("root");
+        let cfg = home.path().join("cfg");
+        let project = project::create(&root, "My Net", vec![]).unwrap();
+        let env = crate::paths::Env::for_test(home.path(), &[]);
+
+        // 1. With mock `herdr-app`: first lane uses `space.new --tab c-1`,
+        //    second lane uses `tab.new --space sp... --name "c-2 · review"`.
+        let core = crate::fake_hc::FakeCore::new();
+        let app = crate::fake_hc::FakeApp::new(&core);
+        let ctx = Ctx { env: &env, root: root.clone(), config_dir: cfg.clone(), runner: &app, detached_ticker: false };
+
+        open(&ctx, &project.slug, &OpenOptions::default()).unwrap();
+        let coord = project.coordinator().unwrap();
+        assert!(coord.workspace_id.starts_with("sp"), "expected real sp... Space: {}", coord.workspace_id);
+        assert!(coord.tab_id.starts_with("tb"), "expected real tb... tab: {}", coord.tab_id);
+        assert!(!coord.pane_id.starts_with("hp-"), "pane_id must be terminal address tN, not hp-...: {}", coord.pane_id);
+        assert_eq!(app.spaces.borrow()[0], (coord.workspace_id.clone(), "My Net".to_string()));
+        assert_eq!(app.tab_names.borrow().get(&coord.tab_id).map(String::as_str), Some("c-1"));
+        {
+            let terms = core.terminals.borrow();
+            let t1 = terms.iter().find(|t| t.address == coord.pane_id).expect("terminal exists by address");
+            assert!(t1.name.is_empty(), "term.name must be None/empty: {:?}", t1.name);
+            assert_eq!(t1.labels.get(crate::core::L_APP_SPACE).map(String::as_str), Some(coord.workspace_id.as_str()));
+            assert_eq!(t1.labels.get(crate::core::L_APP_TAB).map(String::as_str), Some(coord.tab_id.as_str()));
+            assert_eq!(t1.labels.get(crate::core::L_WS).map(String::as_str), Some(coord.workspace_id.as_str()));
+            assert_eq!(t1.labels.get(crate::core::L_TAB).map(String::as_str), Some(coord.tab_id.as_str()));
+            assert_eq!(t1.labels.get(crate::core::L_TAB_LABEL).map(String::as_str), Some("c-1"));
+            assert_eq!(t1.labels.get(crate::labels::PROJECT_TOKEN).map(String::as_str), Some(project.slug.as_str()));
+            assert_eq!(t1.labels.get(crate::lanes::TOKEN).map(String::as_str), Some("c-1"));
+            assert!(!t1.labels.get(crate::core::L_AGENT).unwrap_or(&String::new()).is_empty());
+            assert!(!t1.labels.get(crate::core::L_KIND).unwrap_or(&String::new()).is_empty());
+        }
+        assert!(
+            !core.calls.borrow().iter().any(|c| c.contains(" run ")),
+            "must not fall back to `hc run` when herdr-app is running: {:?}",
+            core.calls.borrow()
+        );
+
+        // Second lane in the same project Space uses `tab.new`.
+        open(&ctx, &project.slug, &OpenOptions { lane: Some("review".into()), ..OpenOptions::default() }).unwrap();
+        let registry = crate::lanes::Registry::load(&project).unwrap();
+        let c2 = registry.lanes.iter().find(|l| l.id == "c-2").expect("c-2 lane created");
+        assert!(!c2.pane_id.starts_with("hp-"), "c-2 pane_id must be tN: {}", c2.pane_id);
+        {
+            let terms = core.terminals.borrow();
+            let t2 = terms.iter().find(|t| t.address == c2.pane_id).expect("c-2 terminal exists");
+            assert!(t2.name.is_empty(), "c-2 term.name must be None/empty: {:?}", t2.name);
+            let t2_tab = t2.labels.get(crate::core::L_APP_TAB).cloned().unwrap_or_default();
+            assert!(t2_tab.starts_with("tb"), "c-2 must have real tb... tab: {t2_tab}");
+            assert_ne!(t2_tab, coord.tab_id);
+            assert_eq!(t2.labels.get(crate::core::L_APP_SPACE).map(String::as_str), Some(coord.workspace_id.as_str()));
+            assert_eq!(t2.labels.get(crate::lanes::TOKEN).map(String::as_str), Some("c-2"));
+            assert_eq!(app.tab_names.borrow().get(&t2_tab).map(String::as_str), Some("c-2 · review"));
+        }
+        assert!(
+            app.calls.borrow().iter().any(|c| c.contains("do tab.new")),
+            "second lane must invoke tab.new: {:?}",
+            app.calls.borrow()
+        );
+        assert!(
+            !core.calls.borrow().iter().any(|c| c.contains(" run ")),
+            "must not invoke `hc run` for second lane either: {:?}",
+            core.calls.borrow()
+        );
+
+        // 2. Headless fallback (no `herdr-app`): keeps `hc run --name hp-...`.
+        let headless_root = home.path().join("headless-root");
+        let headless_project = project::create(&headless_root, "Headless", vec![]).unwrap();
+        let headless_core = crate::fake_hc::FakeCore::new();
+        let headless_ctx = Ctx {
+            env: &env,
+            root: headless_root,
+            config_dir: cfg,
+            runner: &headless_core,
+            detached_ticker: false,
+        };
+        open(&headless_ctx, &headless_project.slug, &OpenOptions::default()).unwrap();
+        let headless_coord = headless_project.coordinator().unwrap();
+        assert!(headless_coord.workspace_id.starts_with("hpw-"), "headless workspace: {}", headless_coord.workspace_id);
+        assert!(headless_coord.pane_id.starts_with("hp-"), "headless pane_id: {}", headless_coord.pane_id);
+    }
 }
