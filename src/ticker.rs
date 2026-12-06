@@ -2416,6 +2416,15 @@ fn tick_cheap_body(
     let mut nudge_held: std::collections::BTreeMap<String, String> = Default::default();
     let mut nudge_errors: Vec<anyhow::Error> = Vec::new();
     let mut notes: Vec<String> = pass.notes;
+
+    // 12-minute silent background-task watchdog for open `agy` threads (never
+    // coordinators): runs before `nudge` so any newly written inbox alert is
+    // picked up on the same tick.
+    timings.stage(slug, "bg_tasks");
+    let bg_watch = steps::watch_bg_tasks(project, state, &herdr, &open, &agents, &panes, jiff::Timestamp::now());
+    notes.extend(bg_watch.notes);
+    nudge_errors.extend(bg_watch.errors);
+
     timings.stage(slug, "nudge");
     if let Ok((settings, _)) = project.read_project_md() {
         let now = jiff::Timestamp::now();

@@ -355,7 +355,7 @@ fn is_agy_background_timer_line(line: &[char]) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.contains("timer running") || (trimmed.starts_with('●') && lower.contains("cron"))
+    lower.contains("timer running") || (trimmed.starts_with('●') && (lower.contains("cron") || lower.contains("running")))
 }
 
 fn is_agy_active_turn_line(line: &[char]) -> bool {
@@ -886,6 +886,17 @@ mod tests {
 ";
         assert_eq!(check("agy", t1r1_idle_timer), Draft::Empty);
         assert!(is_agy_idle_with_background_timer(t1r1_idle_timer));
+
+        // Async background command (`● [HH:MM:SS] ... running` without `Esc to cancel`) also matches.
+        let bg_cmd_running = "\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+  ● [10:37:37] Long running task running
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks
+";
+        assert!(is_agy_idle_with_background_timer(bg_cmd_running));
 
         // Idle with a timer and a draft in the prompt box is still idle (not on a long turn);
         // nudge's `box_quiet` separately guards against typing over the draft.
