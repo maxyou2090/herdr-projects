@@ -153,14 +153,58 @@ pub fn is_transient_network_error(msg: &str, screen: &str) -> bool {
     has_transient_network_phrase(&msg_lower) || has_transient_network_phrase(&screen_plain)
 }
 
+fn is_agy_verification_banner_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix('⚠') {
+        let rest = rest.trim_start_matches('\u{fe0f}').trim_start();
+        let lower = rest.to_ascii_lowercase();
+        lower == "verification required"
+            || lower.starts_with("verification required:")
+            || lower.starts_with("verification required ")
+            || lower.starts_with("verification required.")
+    } else {
+        trimmed.eq_ignore_ascii_case("verification required")
+    }
+}
+
+fn is_agy_error_id_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(prefix) = trimmed.get(.."error id:".len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("error id:") {
+        return false;
+    }
+    let token = trimmed["error id:".len()..].trim();
+    !token.is_empty() && !token.contains(char::is_whitespace)
+}
+
+/// True when the final non-empty lines directly above the input box end with a
+/// standalone Antigravity CLI `Verification Required` banner followed within
+/// 1–2 non-empty lines by `Error ID: <token>`, with no trailing prose after it.
+fn has_agy_verification_banner(tail: &str) -> bool {
+    let lines: Vec<&str> = tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let window = &lines[lines.len().saturating_sub(6)..];
+    let Some(err_idx) = window.len().checked_sub(1) else {
+        return false;
+    };
+    if !is_agy_error_id_line(window[err_idx]) {
+        return false;
+    }
+    let start = err_idx.saturating_sub(2);
+    window[start..err_idx].iter().any(|line| is_agy_verification_banner_line(line))
+}
+
 /// True when `agy` hit its bare transient `Verification Required` + `Error ID:`
 /// API error (not an interactive browser/CAPTCHA verification flow, and not
 /// paired with any strictly excluded error such as quota/429/401/403/billing).
 ///
-/// When `screen` is non-empty, inspects the current-turn tail above the input
-/// box (so an unrelated URL from an earlier turn never vetoes recovery) and
-/// requires `Error ID:` alongside `Verification Required`. When `screen` is
-/// empty (pre-read cache check), matches on `msg` alone.
+/// When `screen` is non-empty, inspects the current-turn tail directly above
+/// the input box (so an unrelated URL from an earlier turn never vetoes
+/// recovery) and requires the standalone `Verification Required` banner
+/// followed within 1–2 non-empty lines by `Error ID: <token>` at the very end
+/// of the tail (no trailing prose). When `screen` is empty (pre-read cache
+/// check), matches on `msg` alone.
 pub fn is_transient_agy_verification_error(msg: &str, screen: &str) -> bool {
     let msg_lower = msg.to_ascii_lowercase();
     if has_excluded_error(&msg_lower) || has_interactive_verification(&msg_lower) {
@@ -169,12 +213,12 @@ pub fn is_transient_agy_verification_error(msg: &str, screen: &str) -> bool {
     if screen.is_empty() {
         return msg_lower.contains("verification required");
     }
-    let tail_lower = crate::prompt_box::tail_above_input_box("agy", screen, 10).to_ascii_lowercase();
+    let tail = crate::prompt_box::tail_above_input_box("agy", screen, 10);
+    let tail_lower = tail.to_ascii_lowercase();
     if has_excluded_error(&tail_lower) || has_interactive_verification(&tail_lower) {
         return false;
     }
-    (msg_lower.contains("verification required") || tail_lower.contains("verification required"))
-        && tail_lower.contains("error id:")
+    has_agy_verification_banner(&tail)
 }
 
 /// Classifies whether `(msg, screen)` for harness `kind` represents a transient
@@ -368,5 +412,68 @@ Error ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47
                 "excluded msg must veto: {excluded_msg}"
             );
         }
+    }
+
+    #[test]
+    fn transient_agy_verification_error_ignores_markdown_prose_and_trailing_text() {
+        // Regression: coordinator wrote a normal Markdown summary mentioning both
+        // "Verification Required" and "Error ID:" in bullets while status = "done",
+        // status_msg = "" — must NOT match or trigger auto-resume.
+        let markdown_summary = "\
+TL;DR: PR #128 landed and ticker is live.
+
+- Added `is_transient_agy_verification_error` for bare `Verification Required` + `Error ID:` banners.
+- Rejected interactive flows when `Verification Required` includes a browser URL or CAPTCHA.
+- Verified `Error ID:` UUID tokens are not confused with 429/401/403 codes.
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium
+";
+        assert!(!is_transient_agy_verification_error("", markdown_summary));
+        assert_eq!(classify_transient_error("agy", "", markdown_summary), None);
+
+        // Even if both phrases appear on separate lines as part of prose or with
+        // trailing prose paragraphs after a quoted banner, do not match.
+        let quoted_banner_then_prose = "\
+⚠ Verification Required
+Error ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47
+Above is the exact banner we observed on t235 before PR #128.
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+";
+        assert!(!is_transient_agy_verification_error("", quoted_banner_then_prose));
+        assert_eq!(classify_transient_error("agy", "", quoted_banner_then_prose), None);
+
+        // Empty Error ID token (no ID after "Error ID:") must not match.
+        let empty_error_id = "\
+⚠ Verification Required
+Error ID:
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+";
+        assert!(!is_transient_agy_verification_error("", empty_error_id));
+        assert_eq!(classify_transient_error("agy", "Verification Required", empty_error_id), None);
+
+        // Standalone "Verification Required" without warning glyph still matches when
+        // immediately followed by a valid Error ID at the tail.
+        let standalone_no_glyph = "\
+Verification Required
+Error ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+";
+        assert!(is_transient_agy_verification_error("", standalone_no_glyph));
+        assert_eq!(
+            classify_transient_error("agy", "", standalone_no_glyph),
+            Some(TransientErrorKind::AgyVerification)
+        );
     }
 }
