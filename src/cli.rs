@@ -250,6 +250,31 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
+    /// Open a project-tagged shell tab in the shared "Shells" Space
+    Shell {
+        /// Registered project slug
+        slug: String,
+        /// Short tab name (displayed as `<slug>:<name>`)
+        #[arg(long, value_name = "TAB_NAME")]
+        name: String,
+        /// Working directory (default: project's canonical folder)
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Command to run immediately (pastes command and presses Enter)
+        #[arg(long, value_name = "CMD", conflicts_with = "prefill")]
+        run: Option<String>,
+        /// Command to pre-fill in the shell input without pressing Enter
+        #[arg(long, value_name = "CMD", conflicts_with = "run")]
+        prefill: Option<String>,
+        /// Focus the opened tab/Space in the Herdr desktop app
+        #[arg(long)]
+        focus: bool,
+        /// Emit machine-readable JSON metadata
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        session: SessionArgs,
+    },
     /// The background ticker
     Ticker {
         #[command(subcommand)]
@@ -1351,6 +1376,19 @@ pub fn run() -> Result<()> {
             }
         }
         Command::Set { slug, key, value } => crate::settings::set(&ctx, &slug, &key, &value),
+        Command::Shell { slug, name, cwd, run, prefill, focus, json, session } => crate::shell::run(
+            &ctx,
+            &slug,
+            &crate::shell::ShellOptions {
+                name,
+                cwd,
+                run,
+                prefill,
+                focus,
+                json,
+                session: session.into(),
+            },
+        ),
         Command::OpenFile { path } => crate::settings::open_file(&ctx, &path),
         Command::OpenUrl { url } => {
             if !url.starts_with("https://") {

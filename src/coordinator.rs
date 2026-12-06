@@ -115,6 +115,9 @@ pub fn pane_matches(record: &Coordinator, pane: &Pane) -> bool {
 /// never came back to the project folder). Nothing else in the agent list can
 /// claim a recorded pane id, so this cannot take another project's agent.
 pub fn is_coordinator(record: &Coordinator, agent: &Agent) -> bool {
+    if agent.tokens.get(crate::core::L_ROLE).map(String::as_str) == Some("shell") {
+        return false;
+    }
     agent.works_in(&record.cwd) || recorded_pane(record, agent)
 }
 
@@ -174,6 +177,9 @@ fn pane_in_project(record: &Coordinator, pane: &Pane) -> bool {
 /// itself is open when any pane of the project is in it, thread or not, because
 /// that is what "the project's Space is open" means.
 fn pane_is_coordinator(record: &Coordinator, pane: &Pane) -> bool {
+    if pane.tokens.get(crate::core::L_ROLE).map(String::as_str) == Some("shell") {
+        return false;
+    }
     let Some(slug) = recorded_slug(record) else {
         return false;
     };
