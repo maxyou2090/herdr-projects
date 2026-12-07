@@ -4388,4 +4388,48 @@ mod tests {
             core.calls.borrow()
         );
     }
+
+    #[test]
+    fn thread_pass_skips_false_pane_closed_when_snapshot_predates_fresh_placement() {
+        let f = fixture();
+        let now_str = project::now();
+        let placed = thread::allocate(&f.project, |t| {
+            t.title = "Freshly placed".into();
+            t.status = thread::Status::Open;
+            t.kind = thread::Kind::Local;
+            t.pane_id = "p-new".into();
+            t.cwd = "/tmp/fresh".into();
+            t.prompt_pending = true;
+            t.launched_at = String::new();
+            t.last_state_change = now_str.clone();
+            t.last_group = thread::Group::Working.token().to_string();
+        })
+        .unwrap();
+
+        let runner = FakeRunner::new();
+        let ctx = Ctx { env: &f.env, root: f.root.clone(), config_dir: f.root.join("cfg"), runner: &runner, detached_ticker: false };
+        let socket = f.project.coordinator().unwrap().socket;
+        let herdr = Core::new(ctx.env.hc_bin(), &socket, ctx.runner);
+        let mut memory = Memory::new(&ctx);
+        let mut thread_cache = steps::ThreadCache::new();
+
+        // Snapshot taken before `p-new` existed: `agents` and `panes` do not include it.
+        let pass = thread_pass(&f.project, &herdr, &socket, std::slice::from_ref(&placed), &[], &[], None, &mut memory, &mut thread_cache).unwrap();
+        assert!(
+            pass.transitions.is_empty(),
+            "freshly placed thread within startup grace must not emit pane closed transition: {:?}",
+            pass.transitions
+        );
+
+        let mut state = steps::State::default();
+        steps::write_thread_items_with(&f.project, &mut state, &pass.transitions, false, &Default::default(), &mut thread_cache).unwrap();
+        assert!(
+            inbox::unhandled(&f.project).is_empty(),
+            "no inbox item must be emitted for a freshly placed thread missing from a stale snapshot"
+        );
+
+        let reloaded = thread::load(&f.project, &placed.id).unwrap();
+        assert_eq!(reloaded.last_group, thread::Group::Working.token());
+        assert_ne!(reloaded.state_line, "needs you · pane closed");
+    }
 }
