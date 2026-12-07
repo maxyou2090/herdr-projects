@@ -14,6 +14,10 @@ use crate::runner::{Cmd, Runner};
 pub const STARTING_TIMEOUT_SECS: i64 = 300;
 pub const BLOCKED_DEBOUNCE_SECS: i64 = 30;
 pub const NOT_READY_SECS: i64 = 60;
+/// Grace period after `finish_placement` writes `pane_id` + `last_group = "working"`
+/// before a stale pane snapshot (or unsettled pane cwd) can classify a freshly
+/// placed or restarted thread as `WaitingOnYou` (`pane closed`).
+pub const PANE_STARTUP_GRACE_SECS: i64 = 15;
 /// How much of `MEMORY.md` plus explicitly attached `--memory` files one brief
 /// inlines, in UTF-8 bytes: what is left over is listed by name. Bytes, not
 /// characters, because the reader (`read`, in pi) cuts at 51_200 bytes: 30_000
@@ -1252,6 +1256,30 @@ pub fn seconds_since(timestamp: &str, now: jiff::Timestamp) -> i64 {
         .unwrap_or(0)
 }
 
+/// True when a freshly placed or restarted thread has a recorded `pane_id` that
+/// is not yet visible in the current pane snapshot, has not been launched yet,
+/// and is still within [`PANE_STARTUP_GRACE_SECS`] of placement.
+pub fn in_pane_startup_grace(thread: &Thread, live: &Live, now: jiff::Timestamp) -> bool {
+    if thread.status != Status::Open
+        || !thread.prompt_pending
+        || !thread.launched_at.is_empty()
+        || thread.pane_id.is_empty()
+        || live.pane_exists
+        || live.agent_state.is_some()
+    {
+        return false;
+    }
+    let anchor = if !thread.last_state_change.is_empty() {
+        thread.last_state_change.as_str()
+    } else {
+        thread.created.as_str()
+    };
+    !anchor.is_empty()
+        && anchor
+            .parse::<jiff::Timestamp>()
+            .is_ok_and(|then| (now.as_second() - then.as_second()).max(0) < PANE_STARTUP_GRACE_SECS)
+}
+
 /// The group of a thread. First matching row wins. One function, so the CLI
 /// and the ticker always agree.
 pub fn group(thread: &Thread, live: &Live, now: jiff::Timestamp) -> Group {
@@ -1277,12 +1305,15 @@ pub fn group(thread: &Thread, live: &Live, now: jiff::Timestamp) -> Group {
             Group::Queued
         };
     }
-    // 2c: unqueued and awaiting placement by the ticker on the next tick.
+    // 2c: unqueued and awaiting placement by the ticker on the next tick, or
+    // freshly placed/restarted whose new pane has not appeared in the current
+    // snapshot yet (and whose agent has not been launched yet).
     if thread.status == Status::Open
         && thread.prompt_pending
-        && thread.pane_id.is_empty()
+        && thread.launched_at.is_empty()
         && !live.pane_exists
         && live.agent_state.is_none()
+        && (thread.pane_id.is_empty() || in_pane_startup_grace(thread, live, now))
     {
         return Group::Working;
     }
@@ -1656,6 +1687,61 @@ mod tests {
         let acked = Thread { acked_report_hash: "h".into(), ..t };
         assert_eq!(group(&acked, &gone, now()), Group::Idle);
         assert_eq!(group(&open_thread(), &gone, now()), Group::WaitingOnYou);
+    }
+
+    #[test]
+    fn row2c_pane_startup_grace_prevents_false_pane_closed_before_launch() {
+        let gone = Live { pane_exists: false, agent_state: None, ..Live::default() };
+
+        // 1. Freshly placed thread (non-empty pane_id, prompt_pending, launched_at empty, within grace) -> Working.
+        let fresh = Thread {
+            pane_id: "w2:p9".into(),
+            prompt_pending: true,
+            launched_at: String::new(),
+            created: ago(2),
+            last_state_change: ago(2),
+            ..open_thread()
+        };
+        assert_eq!(group(&fresh, &gone, now()), Group::Working);
+        assert!(in_pane_startup_grace(&fresh, &gone, now()));
+        assert_eq!(crate::labels::state_line(Group::Working, &fresh, &gone, now()), "working");
+
+        // Future timestamp (anchor > now, e.g. placement raced ahead of pass timestamp) is handled cleanly.
+        let future = Thread {
+            last_state_change: (now() + jiff::SignedDuration::from_secs(3)).to_string(),
+            ..fresh.clone()
+        };
+        assert_eq!(group(&future, &gone, now()), Group::Working);
+
+        // 2. Same thread at or past PANE_STARTUP_GRACE_SECS -> WaitingOnYou.
+        let expired = Thread {
+            created: ago(PANE_STARTUP_GRACE_SECS),
+            last_state_change: ago(PANE_STARTUP_GRACE_SECS),
+            ..fresh.clone()
+        };
+        assert_eq!(group(&expired, &gone, now()), Group::WaitingOnYou);
+        assert!(!in_pane_startup_grace(&expired, &gone, now()));
+
+        // 3. Restarted thread (old created, fresh last_state_change, launched_at empty) -> Working within grace.
+        let restarted = Thread {
+            created: ago(3600),
+            last_state_change: ago(3),
+            ..fresh.clone()
+        };
+        assert_eq!(group(&restarted, &gone, now()), Group::Working);
+        let restarted_expired = Thread {
+            last_state_change: ago(PANE_STARTUP_GRACE_SECS),
+            ..restarted
+        };
+        assert_eq!(group(&restarted_expired, &gone, now()), Group::WaitingOnYou);
+
+        // 4. Already-launched thread (launched_at non-empty, !pane_exists) -> immediately WaitingOnYou.
+        let launched = Thread {
+            launched_at: ago(1),
+            ..fresh
+        };
+        assert_eq!(group(&launched, &gone, now()), Group::WaitingOnYou);
+        assert!(!in_pane_startup_grace(&launched, &gone, now()));
     }
 
     fn reported(activity: &str, done: bool, age: i64, state: &str) -> Live {

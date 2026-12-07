@@ -1733,6 +1733,8 @@ fn row(t: &Thread, all_threads: &[Thread], root: &Path, view: Option<&SessionVie
         } else {
             "waiting to place".to_string()
         }
+    } else if thread::in_pane_startup_grace(&fresh, &live, now) {
+        "starting".to_string()
     } else if !live.pane_exists {
         "pane closed".to_string()
     } else if live.agent_state.as_deref() == Some("error") && !live.agent_status_msg.trim().is_empty() {
