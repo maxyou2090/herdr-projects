@@ -137,9 +137,6 @@ pub const SURVEY_DISMISS_COOLDOWN_SECS: i64 = 60;
 pub const CODEX_UPDATE_DISMISS_COOLDOWN_SECS: i64 = 60;
 /// Timeout for each TCP attempt in [`default_connectivity_probe`].
 const NET_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-/// Maximum non-empty lines above the prompt box inspected for a transient
-/// network error when a coordinator is `idle`/`done`.
-const NETWORK_SCREEN_TAIL_LINES: usize = 10;
 
 /// `.state/ticker.json`: what the ticker compared against last time.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -2438,7 +2435,7 @@ pub fn auto_resume_network(
         let survey_dismissed = state.survey_dismissed_at.get(&t.pane_id).cloned();
         if matches!(status, "idle" | "done")
             && !state.network_resume.contains_key(&key)
-            && crate::stuck::classify_transient_error(kind, &agent.agent_status_msg, "").is_none()
+            && crate::stuck::classify_transient_error_for_status(kind, status, &agent.agent_status_msg, "").is_none()
             && memory
                 .network_screen
                 .get(&cache_key)
@@ -2458,7 +2455,7 @@ pub fn auto_resume_network(
                 continue;
             }
         };
-        let err_kind = crate::stuck::classify_transient_error(kind, &agent.agent_status_msg, &screen);
+        let err_kind = crate::stuck::classify_transient_error_for_status(kind, status, &agent.agent_status_msg, &screen);
         if matches!(status, "idle" | "done") {
             memory.network_screen.insert(
                 cache_key,
@@ -2530,7 +2527,7 @@ pub fn auto_resume_network(
         let survey_dismissed = state.survey_dismissed_at.get(&pane.pane_id).cloned();
         if matches!(status, "idle" | "done")
             && !state.network_resume.contains_key(&key)
-            && crate::stuck::classify_transient_error(&pane.agent, &pane.agent_status_msg, "").is_none()
+            && crate::stuck::classify_transient_error_for_status(&pane.agent, status, &pane.agent_status_msg, "").is_none()
             && memory
                 .network_screen
                 .get(&cache_key)
@@ -2550,12 +2547,7 @@ pub fn auto_resume_network(
                 continue;
             }
         };
-        let err_kind = if matches!(status, "idle" | "done") {
-            let tail = crate::prompt_box::tail_above_input_box(&pane.agent, &screen, NETWORK_SCREEN_TAIL_LINES);
-            crate::stuck::classify_transient_error(&pane.agent, &pane.agent_status_msg, &tail)
-        } else {
-            crate::stuck::classify_transient_error(&pane.agent, &pane.agent_status_msg, &screen)
-        };
+        let err_kind = crate::stuck::classify_transient_error_for_status(&pane.agent, status, &pane.agent_status_msg, &screen);
         if matches!(status, "idle" | "done") {
             memory.network_screen.insert(
                 cache_key,
@@ -7444,6 +7436,121 @@ TL;DR: Checked my-net, all services are healthy.
         let out = auto_resume_network(&project, &mut state, &settings, &hc, &[], std::slice::from_ref(&coord), &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:15Z"));
         assert!(out.notes.is_empty() && out.errors.is_empty(), "{out:?}");
         assert_eq!(core.calls.borrow().iter().filter(|c| c.contains("read t238-old")).count(), 1);
+    }
+
+    #[test]
+    fn auto_resume_network_ignores_idle_markdown_bullets_and_resumes_standalone_banner_or_error_status() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "law", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+
+        // 1. `done`/`idle` coordinator (`t23d` live regression): normal Markdown bullet
+        //    summary mentioning ECONNRESET/ETIMEDOUT/ENOTFOUND must NOT trigger auto-resume.
+        let markdown_screen = "\
+> review t-0715
+
+TL;DR: 已完成 t-0715 审查。
+
+• 改动要点（threads/t-0715.md）：logSanitizer.ts 新增严格诊断码白名单，放行 ECONNRESET/ETIMEDOUT/ENOTFOUND/ERR_*/...
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium
+";
+        core.terminal("t23d", &dir, &[("hp_agent", "hpc-law-1"), ("hp_kind", "agy"), ("hp_project", "law")]);
+        core.set_status_msg("t23d", "done", "");
+        core.set_turn("t23d", 40);
+        core.set_screen("t23d", markdown_screen);
+
+        let coord_markdown = crate::coordinator::LivePane {
+            pane_id: "t23d".into(),
+            agent: "agy".into(),
+            agent_status: "done".into(),
+            agent_status_msg: String::new(),
+            state_change_seq: 40,
+            pair_since: "2026-12-03T10:00:00Z".into(),
+            ..Default::default()
+        };
+
+        let hc = Core::new("hc", "", &core);
+        let settings = Settings::default();
+        let mut state = State::default();
+        let env = crate::paths::Env::for_test(root.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.path().to_path_buf(), config_dir: root.path().join("cfg"), runner: &core, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+        let probe_calls = AtomicUsize::new(0);
+        let online_fn = || {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+
+        let (agents, panes) = hc.lists().unwrap();
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[], std::slice::from_ref(&coord_markdown), &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:00Z"));
+        assert!(out.notes.is_empty() && out.errors.is_empty(), "{out:?}");
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0, "Markdown bullet summary must not probe or resume");
+        assert!(!state.network_resume.contains_key("coord:t23d"));
+        assert!(!core.calls.borrow().iter().any(|c| c.contains("send t23d")));
+
+        // 2. `idle` coordinator with a real standalone CLI error banner at the bottom
+        //    still matches TransientErrorKind::Network and auto-resumes.
+        let banner_screen = "\
+> check status
+
+⚠ API Error: fetch failed (ECONNRESET)
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium
+";
+        core.terminal("t23e", &dir, &[("hp_agent", "hpc-law-2"), ("hp_kind", "agy"), ("hp_project", "law")]);
+        core.set_status_msg("t23e", "idle", "");
+        core.set_turn("t23e", 41);
+        core.set_screen("t23e", banner_screen);
+
+        let coord_banner = crate::coordinator::LivePane {
+            pane_id: "t23e".into(),
+            agent: "agy".into(),
+            agent_status: "idle".into(),
+            agent_status_msg: String::new(),
+            state_change_seq: 41,
+            pair_since: "2026-12-03T10:00:00Z".into(),
+            ..Default::default()
+        };
+
+        // 3. `status == "error"` with `status_msg = "ECONNRESET"` still matches and auto-resumes.
+        core.terminal("t23f", &dir, &[("hp_agent", "hpc-law-3"), ("hp_kind", "agy"), ("hp_project", "law")]);
+        core.set_status_msg("t23f", "error", "ECONNRESET");
+        core.set_turn("t23f", 42);
+        core.set_screen("t23f", AGY_EMPTY_SCREEN);
+
+        let coord_error = crate::coordinator::LivePane {
+            pane_id: "t23f".into(),
+            agent: "agy".into(),
+            agent_status: "error".into(),
+            agent_status_msg: "ECONNRESET".into(),
+            state_change_seq: 42,
+            pair_since: "2026-12-03T10:00:00Z".into(),
+            ..Default::default()
+        };
+
+        let (agents, panes) = hc.lists().unwrap();
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[], &[coord_banner.clone(), coord_error.clone()], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:00Z"));
+        assert!(out.notes.is_empty() && out.errors.is_empty(), "{out:?}");
+        assert_eq!(state.network_resume["coord:t23e"].attempts, 0);
+        assert_eq!(state.network_resume["coord:t23f"].attempts, 0);
+
+        // 15s later -> both auto-resume with NETWORK_RESUME_PROMPT.
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &[], &[coord_banner, coord_error], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:15Z"));
+        assert_eq!(out.notes.len(), 2, "{out:?}");
+        assert!(core.calls.borrow().iter().any(|c| c.contains("send t23e") && c.contains(NETWORK_RESUME_PROMPT)));
+        assert!(core.calls.borrow().iter().any(|c| c.contains("send t23f") && c.contains(NETWORK_RESUME_PROMPT)));
     }
 
     #[test]

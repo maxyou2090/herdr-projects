@@ -41,6 +41,7 @@ const TRANSIENT_NETWORK_PHRASES: &[&str] = &[
     "tls handshake timeout",
     "unexpected eof",
     "context deadline exceeded",
+    "socket hang up",
 ];
 
 /// Lowercase substrings that strictly exclude an error from transient network
@@ -221,10 +222,107 @@ pub fn is_transient_agy_verification_error(msg: &str, screen: &str) -> bool {
     has_agy_verification_banner(&tail)
 }
 
+/// Maximum non-empty lines above the prompt box inspected for a transient
+/// error when a pane is `idle`/`done`.
+pub const IDLE_SCREEN_TAIL_LINES: usize = 10;
+
+/// Lowercase line prefixes indicating a standalone harness CLI error line
+/// (as opposed to normal Markdown prose or bullet summaries).
+const STANDALONE_ERROR_PREFIXES: &[&str] = &[
+    "error:",
+    "api error:",
+    "network error",
+    "stream error:",
+    "typeerror:",
+    "fetch failed",
+    "request failed",
+    "connection error",
+    "reconnecting",
+    "socket hang up",
+    "unexpected eof",
+    "eligibility check failed:",
+    "there was a network issue connecting to the server",
+];
+
+fn is_standalone_cli_error_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(trimmed.chars().next(), Some('⚠' | '✗' | '×' | '✕' | '✖')) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    STANDALONE_ERROR_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+}
+
+/// True when the very end of `tail` (final 1–3 non-empty lines, with no normal
+/// prose paragraph after it) contains a standalone CLI error line carrying a
+/// transient network signature.
+fn has_standalone_transient_network_banner(tail: &str) -> bool {
+    let plain = crate::trust_screen::plain_text(tail);
+    let lines: Vec<&str> = plain.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    for line in lines.iter().rev().take(3) {
+        if is_agy_error_id_line(line) {
+            continue;
+        }
+        if !is_standalone_cli_error_line(line) {
+            return false;
+        }
+        if has_transient_network_phrase(&line.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when an `idle`/`done` pane reports a transient network error either in
+/// `msg` itself or as a standalone CLI error banner at the very end of the
+/// current turn's tail above the input box (never matching bare error codes
+/// inside normal Markdown bullets or prose).
+fn is_idle_transient_network_error(kind: &str, msg: &str, screen: &str) -> bool {
+    let msg_lower = msg.to_ascii_lowercase();
+    if has_excluded_error(&msg_lower) {
+        return false;
+    }
+    if screen.is_empty() {
+        return has_transient_network_phrase(&msg_lower);
+    }
+    let tail = crate::prompt_box::tail_above_input_box(kind, screen, IDLE_SCREEN_TAIL_LINES);
+    let tail_lower = tail.to_ascii_lowercase();
+    if has_excluded_error(&tail_lower) {
+        return false;
+    }
+    if has_transient_network_phrase(&msg_lower) {
+        return true;
+    }
+    has_standalone_transient_network_banner(&tail)
+}
+
 /// Classifies whether `(msg, screen)` for harness `kind` represents a transient
 /// error that `steps::auto_resume_network` may automatically resume.
 pub fn classify_transient_error(kind: &str, msg: &str, screen: &str) -> Option<TransientErrorKind> {
     if is_transient_network_error(msg, screen) {
+        return Some(TransientErrorKind::Network);
+    }
+    if crate::harness::canonical_kind(kind) == "agy" && is_transient_agy_verification_error(msg, screen) {
+        return Some(TransientErrorKind::AgyVerification);
+    }
+    None
+}
+
+/// Status-aware variant of [`classify_transient_error`]:
+/// - When `status == "error"`, keeps full `(msg, screen)` transient matching.
+/// - When `status` is `"idle"` or `"done"` (or any non-`"error"` state), keeps
+///   matching when `msg` itself carries a transient network error, but when
+///   falling back to the screen tail only matches a standalone CLI error banner
+///   at the very end of `tail_above_input_box` (never bare error codes buried
+///   in Markdown bullets or prose).
+pub fn classify_transient_error_for_status(kind: &str, status: &str, msg: &str, screen: &str) -> Option<TransientErrorKind> {
+    if status == "error" {
+        return classify_transient_error(kind, msg, screen);
+    }
+    if is_idle_transient_network_error(kind, msg, screen) {
         return Some(TransientErrorKind::Network);
     }
     if crate::harness::canonical_kind(kind) == "agy" && is_transient_agy_verification_error(msg, screen) {
@@ -474,6 +572,90 @@ Error ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47
         assert_eq!(
             classify_transient_error("agy", "", standalone_no_glyph),
             Some(TransientErrorKind::AgyVerification)
+        );
+    }
+
+    #[test]
+    fn idle_done_ignores_markdown_prose_with_network_codes_and_matches_standalone_cli_banners() {
+        // Live false-positive regression (`law c-1` / `t23d`): `done`/`idle` coordinator
+        // with empty status_msg finished a normal Markdown bullet summary mentioning
+        // ECONNRESET/ETIMEDOUT/ENOTFOUND.
+        let markdown_bullets = "\
+TL;DR: 已完成 t-0715 改动审查，等待合并。
+
+• 改动要点（threads/t-0715.md）：logSanitizer.ts 新增严格诊断码白名单，放行 ECONNRESET/ETIMEDOUT/ENOTFOUND/ERR_*/...
+- Also verified fetch failed and connection reset handling in unit tests.
+* No remaining timeout issues.
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium
+";
+        for status in ["idle", "done"] {
+            assert_eq!(
+                classify_transient_error_for_status("agy", status, "", markdown_bullets),
+                None,
+                "status={status} must ignore Markdown bullets mentioning network error codes"
+            );
+        }
+
+        // Quoted CLI error line followed by normal prose paragraph must NOT match on idle/done.
+        let quoted_error_then_prose = "\
+⚠ API Error: fetch failed (ECONNRESET)
+Above is the error line we reproduced before applying the patch.
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+";
+        assert_eq!(classify_transient_error_for_status("agy", "done", "", quoted_error_then_prose), None);
+
+        // Real standalone CLI error banners at the very bottom of the tail MUST match on idle/done.
+        let standalone_banners = [
+            "⚠ API Error: fetch failed (ECONNRESET)",
+            "Error: stream disconnected: ETIMEDOUT",
+            "✗ Network error: connection reset by peer",
+            "× Request failed: ENOTFOUND api.example.com",
+            "Reconnecting... (socket hang up)",
+            "⚠ There was a network issue connecting to the server, please try again.\nError ID: fda4d8bc-5638-4d31-8ab2-c9d8196b2598-96",
+        ];
+        for banner in standalone_banners {
+            let screen = format!(
+                "Working on step 2...\n\n{banner}\n\n────────────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────────────\n"
+            );
+            for status in ["idle", "done"] {
+                assert_eq!(
+                    classify_transient_error_for_status("agy", status, "", &screen),
+                    Some(TransientErrorKind::Network),
+                    "status={status} should match standalone CLI banner: {banner}"
+                );
+            }
+        }
+
+        // Standalone CLI banner with an excluded error (429/quota/auth) is still rejected.
+        let excluded_banner = "\
+⚠ API Error: 429 Too Many Requests (fetch failed)
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+";
+        assert_eq!(classify_transient_error_for_status("agy", "idle", "", excluded_banner), None);
+
+        // Real error state (`status == "error"`) with `status_msg = "ECONNRESET"` still matches.
+        assert_eq!(
+            classify_transient_error_for_status("agy", "error", "ECONNRESET", ""),
+            Some(TransientErrorKind::Network)
+        );
+        assert_eq!(
+            classify_transient_error_for_status("agy", "error", "ECONNRESET", markdown_bullets),
+            Some(TransientErrorKind::Network)
+        );
+        // Non-empty `status_msg` matching transient network error also matches on idle/done.
+        assert_eq!(
+            classify_transient_error_for_status("agy", "idle", "ECONNRESET", ""),
+            Some(TransientErrorKind::Network)
         );
     }
 }
