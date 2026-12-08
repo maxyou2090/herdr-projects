@@ -491,13 +491,24 @@ pub fn threads_space(project: &Project, workspaces: &[Workspace], panes: &[Pane]
     // Whose panes are in a Space. A pane says `hp_project=<slug>`; nothing else a
     // Space carries is as hard to get wrong, and a Space another project's panes
     // are in is that project's, whatever a drifted record or a copy of a name
-    // says.
+    // says. Ignore `hp_role=shell` panes (opened via `hp shell` inside the shared
+    // `"Shells"` Space) so they never cause `threads_space` to claim a Space.
     fn owner(p: &Pane) -> Option<&str> {
+        if crate::shell::is_shell_pane(p) {
+            return None;
+        }
         p.tokens.get(crate::labels::PROJECT_TOKEN).map(String::as_str).filter(|slug| !slug.is_empty())
     }
+    let has_shell_pane = |id: &str| panes.iter().any(|p| p.workspace_id == id && crate::shell::is_shell_pane(p));
     let mine = |id: &str| panes.iter().any(|p| p.workspace_id == id && owner(p) == Some(project.slug.as_str()));
     let foreign = |id: &str| panes.iter().any(|p| p.workspace_id == id && owner(p).is_some_and(|slug| slug != project.slug));
-    let usable = |w: &Workspace| !homes.contains(&w.workspace_id) && !own_old(w) && !foreign(&w.workspace_id);
+    let usable = |w: &Workspace| {
+        !homes.contains(&w.workspace_id)
+            && w.label != crate::shell::SHELLS_SPACE_NAME
+            && !has_shell_pane(&w.workspace_id)
+            && !own_old(w)
+            && !foreign(&w.workspace_id)
+    };
     // 1: the Space a record of this project names. A Space wearing any other name
     // than a thread Space's is another project's, unless this project's panes are
     // in it.
@@ -1982,6 +1993,41 @@ mod tests {
         // A thread's own Space from before the change (labelled with its title)
         // is not one: a restart abandons it, it never joins it.
         assert_eq!(threads_space(&project, &[space("w9", "Research")], &[], &[], Some(&t)), None);
+    }
+
+    #[test]
+    fn threads_space_ignores_shells_space_and_shell_role_panes() {
+        let home = tempfile::tempdir().unwrap();
+        let project = crate::project::create(&home.path().join("root"), "law", vec![]).unwrap();
+        let shell_pane = |pane_id: &str, ws_id: &str| crate::core::Pane {
+            pane_id: pane_id.into(),
+            workspace_id: ws_id.into(),
+            tokens: [
+                (crate::labels::PROJECT_TOKEN.to_string(), "law".to_string()),
+                (crate::core::L_ROLE.to_string(), crate::shell::SHELL_ROLE.to_string()),
+                (crate::core::L_WS_LABEL.to_string(), crate::shell::SHELLS_SPACE_NAME.to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            ..crate::core::Pane::default()
+        };
+
+        // Only non-home Space is "Shells" containing `hp_project=law` + `hp_role=shell` panes,
+        // and no "Law Threads" Space exists: must return None (never hijack "Shells").
+        let shells_ws = space("sp-shells", crate::shell::SHELLS_SPACE_NAME);
+        let panes = [shell_pane("p-api", "sp-shells"), shell_pane("p-web", "sp-shells")];
+        assert_eq!(
+            threads_space(&project, &[space("sp-home", "Law"), shells_ws.clone()], &panes, &[], None),
+            None
+        );
+
+        // Even if a stale record points at "Shells", or a Space with another label holds an
+        // `hp_role=shell` pane, `threads_space` must not select it.
+        let stale_rec = Thread { workspace_id: "sp-shells".into(), ..Thread::default() };
+        assert_eq!(threads_space(&project, &[shells_ws], &[], &[], Some(&stale_rec)), None);
+        let drifted_ws = space("sp-custom", "Law Threads");
+        let drifted_shell = [shell_pane("p-shell", "sp-custom")];
+        assert_eq!(threads_space(&project, &[drifted_ws], &drifted_shell, &[], None), None);
     }
 
     #[test]

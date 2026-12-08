@@ -113,10 +113,17 @@ pub fn empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mut Thre
         // The registry is read here, under the caller's lock, and only when a
         // home Space of this project is a candidate at all.
         let lanes = crate::lanes::Registry::load(project);
-        for w in workspaces.iter().filter(|w| w.worktree.is_none() && w.label == home && !in_use.contains(&w.workspace_id) && !coordinators.contains(&w.workspace_id)) {
+        for w in workspaces.iter().filter(|w| {
+            w.worktree.is_none()
+                && w.label == home
+                && w.label != crate::shell::SHELLS_SPACE_NAME
+                && !in_use.contains(&w.workspace_id)
+                && !coordinators.contains(&w.workspace_id)
+        }) {
             let own: Vec<_> = panes.iter().filter(|p| p.workspace_id == w.workspace_id).collect();
             if own.is_empty()
                 || own.len() != w.pane_count
+                || own.iter().any(|p| is_shell_pane(p))
                 || own.iter().any(|p| live_thread_pane(p))
                 || own.iter().any(|p| coordinator_pane(project, lanes.as_ref(), p))
                 || agents.iter().any(|a| a.workspace_id == w.workspace_id)
@@ -133,10 +140,12 @@ pub fn empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mut Thre
     // thread is that thread's: it stays, whatever the Space is called.
     if let Some(id) = crate::threads::threads_space(project, &workspaces, &panes, &agents, None)
         && let Some(space) = workspaces.iter().find(|w| w.workspace_id == id)
+        && space.label != crate::shell::SHELLS_SPACE_NAME
     {
         let own_panes: Vec<_> = panes.iter().filter(|p| p.workspace_id == id).collect();
         if !coordinators.contains(&id)
             && own_panes.len() == space.pane_count
+            && !own_panes.iter().any(|p| is_shell_pane(p))
             && !own_panes.iter().any(|p| live_thread_pane(p))
             && !agents.iter().any(|a| a.workspace_id == id)
             && own_panes.iter().all(|p| herdr.pane_idle_shell(&p.pane_id))
@@ -145,6 +154,11 @@ pub fn empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mut Thre
         }
     }
     found
+}
+
+/// Whether `pane` is a shell terminal opened via `hp shell` (`hp_role=shell`).
+fn is_shell_pane(p: &Pane) -> bool {
+    crate::shell::is_shell_pane(p)
 }
 
 /// Whether a pane's own labels say it is this project's `coordinator` tab, in a
@@ -381,7 +395,9 @@ fn find_existing_threads_space(
     for t in open {
         if crate::core::is_app_space(&t.workspace_id)
             && !homes.contains(&t.workspace_id)
-            && ls_spaces.iter().any(|(id, _)| id == &t.workspace_id)
+            && ls_spaces
+                .iter()
+                .any(|(id, name)| id == &t.workspace_id && name != crate::shell::SHELLS_SPACE_NAME)
         {
             return Some(t.workspace_id.clone());
         }
@@ -1151,5 +1167,130 @@ mod tests {
         let ls_spaces = vec![("sp-remote/sub".to_string(), "Other".to_string()), ("sp-local".to_string(), "Demo Threads".to_string())];
         let found = find_existing_threads_space(&[remote_thread], &ls_spaces, "Demo Threads", &[]);
         assert_eq!(found.as_deref(), Some("sp-local"));
+    }
+
+    #[test]
+    fn empty_with_never_closes_shells_space_with_project_shell_panes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let project = project::create(&root, "law", vec![]).unwrap();
+        let home_dir = project.canonical_dir().to_string_lossy().into_owned();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        let home_space = app.shown_space("Law");
+        let shells_space = app.shown_space(crate::shell::SHELLS_SPACE_NAME);
+
+        // Two running dev servers opened via `hp shell law --name ...`:
+        // `reported` stays false (not an agent), so `pane_idle_shell` returns true!
+        for (name, tab) in [("p-api", "law:api-dev"), ("p-web", "law:web-dev")] {
+            core.terminal(
+                name,
+                &home_dir,
+                &[
+                    (L_WS, shells_space.as_str()),
+                    (L_WS_LABEL, crate::shell::SHELLS_SPACE_NAME),
+                    (crate::labels::PROJECT_TOKEN, "law"),
+                    (crate::core::L_ROLE, crate::shell::SHELL_ROLE),
+                    (L_TAB_LABEL, tab),
+                ],
+            );
+        }
+
+        project
+            .update_coordinator(|c| {
+                c.socket = "fake-session".into();
+                c.workspace_id = home_space.clone();
+                c.cwd = home_dir.clone();
+            })
+            .unwrap();
+
+        // A resolved thread outside `home_space` makes `twins == true` in `empty_with`.
+        thread::allocate(&project, |t| {
+            t.title = "Resolved thread".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Resolved;
+            t.workspace_id = "sp-old-threads".into();
+        })
+        .unwrap();
+
+        let env = crate::paths::Env::for_test(dir.path(), &[]);
+        let ctx = Ctx {
+            env: &env,
+            root,
+            config_dir: dir.path().join("cfg"),
+            runner: &app,
+            detached_ticker: false,
+        };
+        let herdr = Core::new("hc", "", &app);
+        let mut cache = ThreadCache::new();
+        let found = empty_with(&ctx, &project, &herdr, &mut cache);
+        assert!(found.is_empty(), "must never classify Shells Space as empty: {found:?}");
+    }
+
+    #[test]
+    fn empty_with_skips_orphan_or_thread_space_containing_shell_role_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let project = project::create(&root, "law", vec![]).unwrap();
+        let home_dir = project.canonical_dir().to_string_lossy().into_owned();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        let home_space = app.shown_space("law");
+        let orphan_home = app.shown_space("law");
+        let threads_ws = app.shown_space("law Threads");
+
+        // Orphan home Space containing an `hp_role=shell` pane.
+        core.terminal(
+            "p-orphan-shell",
+            &home_dir,
+            &[
+                (L_WS, orphan_home.as_str()),
+                (L_WS_LABEL, "law"),
+                (crate::labels::PROJECT_TOKEN, "law"),
+                (crate::core::L_ROLE, crate::shell::SHELL_ROLE),
+            ],
+        );
+        // Thread Space containing an `hp_role=shell` pane.
+        core.terminal(
+            "p-thread-shell",
+            &home_dir,
+            &[
+                (L_WS, threads_ws.as_str()),
+                (L_WS_LABEL, "law Threads"),
+                (crate::labels::PROJECT_TOKEN, "law"),
+                (crate::core::L_ROLE, crate::shell::SHELL_ROLE),
+            ],
+        );
+
+        project
+            .update_coordinator(|c| {
+                c.socket = "fake-session".into();
+                c.workspace_id = home_space.clone();
+                c.cwd = home_dir.clone();
+            })
+            .unwrap();
+
+        thread::allocate(&project, |t| {
+            t.title = "Resolved thread".into();
+            t.kind = thread::Kind::Local;
+            t.status = Status::Resolved;
+            t.workspace_id = threads_ws.clone();
+        })
+        .unwrap();
+
+        let env = crate::paths::Env::for_test(dir.path(), &[]);
+        let ctx = Ctx {
+            env: &env,
+            root,
+            config_dir: dir.path().join("cfg"),
+            runner: &app,
+            detached_ticker: false,
+        };
+        let herdr = Core::new("hc", "", &app);
+        let mut cache = ThreadCache::new();
+        let found = empty_with(&ctx, &project, &herdr, &mut cache);
+        assert!(found.is_empty(), "must not close orphan or thread Space holding hp_role=shell pane: {found:?}");
     }
 }
