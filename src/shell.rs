@@ -18,6 +18,11 @@ pub const SHELLS_SPACE_NAME: &str = "Shells";
 /// workspace ownership checks never mistake it for a coordinator or thread.
 pub const SHELL_ROLE: &str = "shell";
 
+/// Whether `pane` is a project shell opened via `hp shell` (`hp_role=shell`).
+pub fn is_shell_pane(pane: &crate::core::Pane) -> bool {
+    pane.tokens.get(L_ROLE).map(String::as_str) == Some(SHELL_ROLE)
+}
+
 const PROMPT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const PROMPT_WAIT_POLL: Duration = Duration::from_millis(100);
 const PROMPT_SETTLE: Duration = Duration::from_millis(150);
