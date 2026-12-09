@@ -36,32 +36,32 @@ const IGNORED_SUBCOMMANDS: &[&str] = &[
     "thread stop",
 ];
 
-/// Global or standard flags never required to appear in `COORDINATOR.md`.
-const IGNORED_GLOBAL_FLAGS: &[&str] = &["--help", "--version", "--root", "--session"];
-
-/// Specific `(subcommand_path, long_flag)` pairs that are rare, user-only, or
-/// terminal-interactive and intentionally omitted from `COORDINATOR.md`.
-const IGNORED_COMMAND_FLAGS: &[(&str, &str)] = &[
-    ("open", "--tab"),
-    ("open", "--rebind"),
-    ("open", "--lane-name"),
-    ("overview", "--wait"),
-    ("profile list", "--project"),
-    ("profile list", "--names"),
-    ("lane list", "--json"),
-    ("thread audit", "--json"),
-    ("thread resolve", "--keep-worktree"),
-    ("thread resolve", "--skip-copy"),
-    ("thread resolve", "--discard-uncopied"),
-    ("sweep", "--yes"),
-    ("routine toggle", "--on"),
+/// Critical safety and workflow `(subcommand_path, long_flag)` pairs that must
+/// stay documented in `COORDINATOR.md` alongside their subcommand. All other
+/// flags are delegated to `hp <cmd> --help`.
+const REQUIRED_COMMAND_FLAGS: &[(&str, &str)] = &[
+    ("open", "--lane"),
+    ("open", "--new"),
+    ("thread start", "--after"),
+    ("thread start", "--base"),
+    ("thread start", "--from-task"),
+    ("thread start", "--profile"),
+    ("thread prompt", "--verbatim"),
+    ("inbox done", "--all-lanes"),
+    ("inbox done", "--force"),
+    ("lane send", "--open"),
+    ("shell", "--run"),
+    ("shell", "--prefill"),
 ];
 
 /// Checks `cmd` (the `clap::Command` tree) against `skill_text` and returns
-/// human-readable drift entries for any coordinator-facing subcommand or
-/// notable `--flag` missing from `skill_text`.
+/// human-readable drift entries for any coordinator-facing leaf subcommand,
+/// `--help` pointer, or critical safety/workflow flag missing from `skill_text`.
 pub fn check_against(cmd: &Command, skill_text: &str) -> Vec<String> {
     let mut missing = Vec::new();
+    if !contains_token(skill_text, "--help") {
+        missing.push("pointer to `--help` (e.g. `hp <cmd> --help`)".to_string());
+    }
     for sub in cmd.get_subcommands() {
         let name = sub.get_name();
         if IGNORED_TOP_LEVEL.contains(&name) {
@@ -89,22 +89,18 @@ fn walk_command(cmd: &Command, path: &str, skill_text: &str, missing: &mut Vec<S
     }
 
     // Leaf command: collect the text windows in `skill_text` that mention this
-    // command, then check its notable long flags within those windows only.
+    // command, then check only critical safety/workflow flags within those windows.
     let windows = command_windows(path, skill_text);
     if windows.is_empty() {
         missing.push(format!("subcommand `hp {path}`"));
     }
 
-    // Check notable long flags on this leaf command within its own windows.
     for arg in cmd.get_arguments() {
         let Some(long) = arg.get_long() else {
             continue;
         };
         let flag = format!("--{long}");
-        if IGNORED_GLOBAL_FLAGS.contains(&flag.as_str()) {
-            continue;
-        }
-        if IGNORED_COMMAND_FLAGS.contains(&(path, flag.as_str())) {
+        if !REQUIRED_COMMAND_FLAGS.contains(&(path, flag.as_str())) {
             continue;
         }
         if !windows.iter().any(|w| contains_token(w, &flag)) {
@@ -247,30 +243,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn check_against_detects_missing_subcommands_and_flags() {
+    fn check_against_detects_missing_subcommands_help_and_required_flags() {
         let cmd = crate::cli::command();
         let stripped = "Only `hp context` is mentioned here.";
         let missing = check_against(&cmd, stripped);
+        assert!(missing.iter().any(|m| m.contains("--help")), "{missing:?}");
         assert!(missing.iter().any(|m| m.contains("hp lane send")), "{missing:?}");
-        assert!(missing.iter().any(|m| m.contains("--after")), "{missing:?}");
-        assert!(missing.iter().any(|m| m.contains("--section")), "{missing:?}");
+        assert!(missing.iter().any(|m| m == "flag `--after` on `hp thread start`"), "{missing:?}");
+        // Non-critical flags are delegated to `--help` and no longer flagged as drift.
+        assert!(!missing.iter().any(|m| m.contains("--section")), "{missing:?}");
     }
 
     #[test]
     fn check_against_enforces_command_windows_and_word_boundaries() {
         let cmd = crate::cli::command();
-        // `--clear` appears only on `hp task notes`, not `hp task thread`.
-        // `--all-lanes` appears on `hp inbox done`, not `--all`.
+        // `--force` appears only on `hp delete`, not `hp inbox done`.
+        // `--lane` appears on `hp lane send`, not `--open` (and `--all-lanes` is distinct from `--all`).
         // Plain English "settings" must not satisfy `hp set`.
         let doc = "\
-Use `hp task notes <slug> <title> --set <t> --append <t> --text-file <f> --clear --lane <l>`.
-Use `hp task thread <slug> <title> <id> --owner <o> --lane <l>`.
-Use `hp inbox done <slug> --all-lanes --seen --lane <l> --force`.
+Run `hp <cmd> --help` for full flags.
+Use `hp delete <slug> --force`.
+Use `hp inbox done <slug> --all-lanes`.
 Check your settings first.
 ";
         let missing = check_against(&cmd, doc);
-        assert!(missing.iter().any(|m| m == "flag `--clear` on `hp task thread`"), "{missing:?}");
-        assert!(missing.iter().any(|m| m == "flag `--all` on `hp inbox done`"), "{missing:?}");
+        assert!(missing.iter().any(|m| m == "flag `--force` on `hp inbox done`"), "{missing:?}");
+        assert!(!missing.iter().any(|m| m == "flag `--all-lanes` on `hp inbox done`"), "{missing:?}");
         assert!(missing.iter().any(|m| m == "subcommand `hp set`"), "{missing:?}");
         assert!(!command_mentioned("set", "Check your settings first."));
         assert!(command_mentioned("set", "Run `hp set demo base main`."));
