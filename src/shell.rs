@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use serde::Serialize;
 
-use crate::core::{Core, L_ROLE, L_TAB_LABEL, L_WS_LABEL};
+use crate::core::{Core, L_APP_SPACE, L_APP_TAB, L_ROLE, L_TAB_LABEL, L_WS_LABEL};
 use crate::labels::PROJECT_TOKEN;
 use crate::paths::{self, Ctx, SessionFlags};
 use crate::project::Project;
@@ -45,9 +45,11 @@ pub struct ShellResult {
     pub slug: String,
     pub tab_name: String,
     pub space_id: String,
+    pub tab_id: String,
     pub pane_id: String,
     pub cwd: String,
     pub mode: String,
+    pub reused: bool,
 }
 
 /// Entry point for `hp shell <SLUG> ...`.
@@ -56,8 +58,9 @@ pub fn run(ctx: &Ctx, slug: &str, opts: &ShellOptions) -> Result<()> {
     if opts.json {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
+        let verb = if result.reused { "reused" } else { "opened" };
         println!(
-            "opened shell {} in {} ({}) [{}]",
+            "{verb} shell {} in {} ({}) [{}]",
             result.tab_name, result.space_id, result.pane_id, result.mode
         );
     }
@@ -94,48 +97,73 @@ pub fn open_with(ctx: &Ctx, slug: &str, opts: &ShellOptions, wait_prompt: bool) 
         bail!("herdr-core is not reachable");
     }
 
-    let created = match find_shells_space(&herdr, ctx.runner) {
-        Some(space_id) => herdr.tab_create(&space_id, &cwd, &tab_name)?,
-        None => herdr.workspace_create(&cwd, SHELLS_SPACE_NAME, &tab_name)?,
+    let (space_id, tab_id, pane_id, result_cwd, reused) = match find_shells_space(&herdr, ctx.runner) {
+        Some(space_id) => {
+            if let Some(existing) = find_existing_shell_pane(&herdr, &space_id, &project.slug, &tab_name) {
+                let tab_id = if !existing.tab_id.is_empty() {
+                    existing.tab_id
+                } else {
+                    existing.tokens.get(L_APP_TAB).cloned().unwrap_or_default()
+                };
+                let existing_cwd = crate::core::own_dir(&existing.cwd, &existing.foreground_cwd);
+                let result_cwd = if existing_cwd.is_empty() {
+                    cwd_text
+                } else {
+                    existing_cwd.to_string()
+                };
+                (space_id, tab_id, existing.pane_id, result_cwd, true)
+            } else {
+                let created = herdr.tab_create(&space_id, &cwd, &tab_name)?;
+                (created.workspace_id, created.tab_id, created.pane_id, cwd_text, false)
+            }
+        }
+        None => {
+            let created = herdr.workspace_create(&cwd, SHELLS_SPACE_NAME, &tab_name)?;
+            (created.workspace_id, created.tab_id, created.pane_id, cwd_text, false)
+        }
     };
 
-    // Label the shell terminal without setting `hp_lane` or `hp_agent` so
-    // `coordinator::discover` and `hp-panel` never treat it as a coordinator
-    // or worker thread.
-    herdr.set_labels(
-        &created.pane_id,
-        &[
-            (L_WS_LABEL.to_string(), SHELLS_SPACE_NAME.to_string()),
-            (PROJECT_TOKEN.to_string(), project.slug.clone()),
-            (L_ROLE.to_string(), SHELL_ROLE.to_string()),
-            (L_TAB_LABEL.to_string(), tab_name.clone()),
-        ],
-    )?;
+    if !reused {
+        // Label the shell terminal without setting `hp_lane` or `hp_agent` so
+        // `coordinator::discover` and `hp-panel` never treat it as a coordinator
+        // or worker thread.
+        herdr.set_labels(
+            &pane_id,
+            &[
+                (L_WS_LABEL.to_string(), SHELLS_SPACE_NAME.to_string()),
+                (PROJECT_TOKEN.to_string(), project.slug.clone()),
+                (L_ROLE.to_string(), SHELL_ROLE.to_string()),
+                (L_TAB_LABEL.to_string(), tab_name.clone()),
+            ],
+        )?;
+    }
 
     if opts.focus {
-        let _ = herdr.focus_pane(&created.pane_id);
+        let _ = herdr.focus_pane(&pane_id);
     }
 
     if let Some(cmd) = opts.run.as_deref() {
-        if wait_prompt {
-            wait_for_shell_prompt(&herdr, &created.pane_id);
+        if wait_prompt && !reused {
+            wait_for_shell_prompt(&herdr, &pane_id);
         }
-        herdr.pane_send_text(&created.pane_id, cmd)?;
+        herdr.pane_send_text(&pane_id, cmd)?;
     } else if let Some(cmd) = opts.prefill.as_deref() {
-        if wait_prompt {
-            wait_for_shell_prompt(&herdr, &created.pane_id);
+        if wait_prompt && !reused {
+            wait_for_shell_prompt(&herdr, &pane_id);
         }
         let clean = cmd.trim_end_matches(['\r', '\n']);
-        herdr.pane_write_text(&created.pane_id, clean)?;
+        herdr.pane_write_text(&pane_id, clean)?;
     }
 
     Ok(ShellResult {
         slug: project.slug,
         tab_name,
-        space_id: created.workspace_id,
-        pane_id: created.pane_id,
-        cwd: cwd_text,
+        space_id,
+        tab_id,
+        pane_id,
+        cwd: result_cwd,
         mode: mode.to_string(),
+        reused,
     })
 }
 
@@ -161,6 +189,25 @@ fn resolve_socket(ctx: &Ctx, project: &Project, flags: &SessionFlags) -> Result<
         return Ok(record.socket);
     }
     Ok(paths::resolve_session(flags, ctx.env)?.socket)
+}
+
+/// Finds a live project shell pane inside `space_id` matching `slug` and `tab_name`.
+fn find_existing_shell_pane(
+    herdr: &Core,
+    space_id: &str,
+    slug: &str,
+    tab_name: &str,
+) -> Option<crate::core::Pane> {
+    let panes = herdr.pane_list().ok()?;
+    panes.into_iter().find(|p| {
+        let in_space = p.workspace_id == space_id
+            || (p.workspace_id.is_empty()
+                && p.tokens.get(L_APP_SPACE).map(String::as_str) == Some(space_id));
+        in_space
+            && is_shell_pane(p)
+            && p.tokens.get(PROJECT_TOKEN).map(String::as_str) == Some(slug)
+            && p.tokens.get(L_TAB_LABEL).map(String::as_str) == Some(tab_name)
+    })
 }
 
 /// Finds an already-open `"Shells"` Space: first in `herdr-app ls` when the
@@ -480,5 +527,157 @@ mod tests {
             None,
             "project_workspace must ignore hp_role=shell panes"
         );
+    }
+
+    #[test]
+    fn reuses_existing_same_name_shell_tab_without_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let proj = project::create(&root, "alpha", vec![]).unwrap();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        let env = Env::for_test(dir.path(), &[]);
+        let ctx = test_ctx(&root, &config, &env, &app);
+
+        // First call creates the Shells Space and the alpha:dev tab.
+        let first = open_with(
+            &ctx,
+            &proj.slug,
+            &ShellOptions { name: "dev".into(), ..Default::default() },
+            false,
+        )
+        .unwrap();
+        assert!(!first.reused);
+        assert_eq!(core.terminals.borrow().len(), 1);
+        assert_eq!(app.spaces.borrow().len(), 1);
+
+        // Second call with the same slug + --name reuses the existing tab instead
+        // of calling tab_create again, and still honors --run and --focus.
+        let second = open_with(
+            &ctx,
+            &proj.slug,
+            &ShellOptions {
+                name: "dev".into(),
+                run: Some("echo hi".into()),
+                focus: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(second.reused, "same slug + --name must reuse existing shell tab");
+        assert_eq!(second.space_id, first.space_id);
+        assert_eq!(second.tab_id, first.tab_id);
+        assert_eq!(second.pane_id, first.pane_id);
+        assert_eq!(second.mode, "run");
+        assert_eq!(core.terminals.borrow().len(), 1, "must not create a duplicate terminal");
+        assert!(
+            !app.calls.borrow().iter().any(|c| c.contains("tab.new")),
+            "must not call tab.new when reusing an existing shell tab: {:?}",
+            app.calls.borrow()
+        );
+        assert!(
+            core.calls
+                .borrow()
+                .iter()
+                .any(|c| c.contains("send") && c.contains(&first.pane_id) && c.contains("echo hi")),
+            "reused pane must receive --run command"
+        );
+        assert!(
+            app.calls.borrow().iter().any(|c| c.contains("agent.focus")),
+            "reused pane must honor --focus"
+        );
+
+        // Third call with --prefill also reuses the same pane and writes raw bytes.
+        let third = open_with(
+            &ctx,
+            &proj.slug,
+            &ShellOptions {
+                name: "dev".into(),
+                prefill: Some("ls -la\n".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(third.reused);
+        assert_eq!(third.pane_id, first.pane_id);
+        assert_eq!(core.terminals.borrow().len(), 1);
+        assert_eq!(
+            core.prefilled.borrow().as_slice(),
+            &[(first.pane_id.clone(), "ls -la".to_string())]
+        );
+
+        // Once the existing shell terminal finishes, a subsequent call creates a fresh tab.
+        core.finish(&first.pane_id, "exited");
+        let after_exit = open_with(
+            &ctx,
+            &proj.slug,
+            &ShellOptions { name: "dev".into(), ..Default::default() },
+            false,
+        )
+        .unwrap();
+        assert!(!after_exit.reused, "finished shell pane must not be reused");
+        assert_eq!(after_exit.space_id, first.space_id);
+        assert_ne!(after_exit.pane_id, first.pane_id);
+    }
+
+    #[test]
+    fn different_name_or_slug_creates_new_tab_in_shared_shells_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let p1 = project::create(&root, "alpha", vec![]).unwrap();
+        let p2 = project::create(&root, "beta", vec![]).unwrap();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        let env = Env::for_test(dir.path(), &[]);
+        let ctx = test_ctx(&root, &config, &env, &app);
+
+        let first = open_with(
+            &ctx,
+            &p1.slug,
+            &ShellOptions { name: "dev".into(), ..Default::default() },
+            false,
+        )
+        .unwrap();
+        assert!(!first.reused);
+
+        // Different --name under the same slug creates a new tab in the shared Shells Space.
+        let diff_name = open_with(
+            &ctx,
+            &p1.slug,
+            &ShellOptions { name: "logs".into(), ..Default::default() },
+            false,
+        )
+        .unwrap();
+        assert!(!diff_name.reused);
+        assert_eq!(diff_name.space_id, first.space_id);
+        assert_ne!(diff_name.tab_id, first.tab_id);
+        assert_ne!(diff_name.pane_id, first.pane_id);
+
+        // Same --name under a different slug also creates a new tab in the shared Shells Space.
+        let diff_slug = open_with(
+            &ctx,
+            &p2.slug,
+            &ShellOptions { name: "dev".into(), ..Default::default() },
+            false,
+        )
+        .unwrap();
+        assert!(!diff_slug.reused);
+        assert_eq!(diff_slug.space_id, first.space_id);
+        assert_ne!(diff_slug.tab_id, first.tab_id);
+        assert_ne!(diff_slug.pane_id, first.pane_id);
+        assert_ne!(diff_slug.pane_id, diff_name.pane_id);
+
+        assert_eq!(app.spaces.borrow().len(), 1);
+        assert_eq!(core.terminals.borrow().len(), 3);
     }
 }
