@@ -129,6 +129,10 @@ pub const NETWORK_RESUME_MAX_ATTEMPTS: u32 = 3;
 /// Exponential backoff in seconds before automatic network-error recovery
 /// attempts 1, 2, and 3 (once connectivity is confirmed online).
 pub const NETWORK_RESUME_BACKOFF_SECS: [i64; 3] = [15, 60, 180];
+/// Continuous healthy (`working` or non-error) duration required before an
+/// auto-resume episode's attempt counter resets, preventing brief `working`
+/// flickers during provider outages from resetting the retry cap.
+pub const NETWORK_RESUME_RESET_COOLDOWN_SECS: i64 = 300;
 /// Minimum interval between automatic `"0"` dismissals of `agy`'s CLI feedback
 /// survey banner on the same pane.
 pub const SURVEY_DISMISS_COOLDOWN_SECS: i64 = 60;
@@ -297,14 +301,21 @@ pub struct NetworkResume {
     /// `state_change_seq` last observed for this failure episode.
     pub seq: u64,
     /// UTC timestamp when the pane was first seen online in this error state
-    /// (for the initial 15s backoff), or when the last resume prompt was sent.
+    /// (for the initial 15s backoff), or when the last resume attempt ran.
     pub since: String,
-    /// Number of automatic resume prompts already sent in this episode (0..=3).
+    /// Number of automatic resume attempts already made in this episode (0..=3),
+    /// counting both `Ok` sends and `Err` send failures.
     pub attempts: u32,
     /// True while a resume prompt we just sent is in flight, so the agent
     /// briefly entering `working` and returning to `error` continues counting
     /// against the same 3-attempt cap instead of resetting.
     pub in_flight: bool,
+    /// UTC timestamp when the pane first entered a continuous healthy
+    /// (`working` or non-error) stretch after an auto-resume attempt. Cleared
+    /// whenever a transient error recurs; once this stretch lasts at least
+    /// [`NETWORK_RESUME_RESET_COOLDOWN_SECS`], the episode resets.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub healthy_since: String,
 }
 
 /// Retry tracking for one lane's current unseen-inbox batch: records the batch
@@ -1344,14 +1355,20 @@ impl Outage {
     }
 }
 
-/// In-memory tracking of a project's nudge-held log state so transient holds
-/// are debounced and `no longer held` is only logged when a hold was logged.
+/// In-memory tracking of one `(project, lane)`'s nudge-held log state so
+/// `nudge held` lines are rate-limited per `(project, lane)` to at most once
+/// every 10 minutes unless the reason changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldLog {
-    pub text: String,
+    /// Currently active held reason for this `(project, lane)`, or `None` when
+    /// not currently held (kept briefly while the 10-minute cooldown is active).
+    pub active_reason: Option<String>,
+    /// When the current continuous spell of `active_reason` started.
     pub since: jiff::Timestamp,
-    pub last_logged: Option<jiff::Timestamp>,
-    pub logged_text: Option<String>,
+    /// Most recent held reason written to `.ticker.log` for this `(project, lane)`.
+    pub last_logged_reason: Option<String>,
+    /// When `last_logged_reason` was last written to `.ticker.log`.
+    pub last_logged_at: Option<jiff::Timestamp>,
 }
 
 /// Per-round snapshot of each project's thread list, keyed by project slug.
@@ -1478,8 +1495,8 @@ pub struct Memory {
     pub gh_login: Option<String>,
     pub outage_secs: i64,
     pub tick: u64,
-    /// project slug -> nudge-held log debounce state.
-    pub nudge_held: std::collections::HashMap<String, HeldLog>,
+    /// `(project slug, lane)` -> nudge-held log rate-limit state.
+    pub nudge_held: std::collections::HashMap<(String, String), HeldLog>,
     /// `(host, repo)` -> `(fetched_at, open own PR numbers)` cached for
     /// [`PR_INTERVAL_SECS`] so `other_pr_open` does not bypass PR throttling.
     pub open_own_prs: std::collections::HashMap<(String, String), (jiff::Timestamp, BTreeSet<u32>)>,
@@ -2409,9 +2426,7 @@ pub fn auto_resume_network(
         let seq = agent.state_change_seq;
         let kind = if !agent.agent.is_empty() { agent.agent.as_str() } else { t.agent.as_str() };
         if status == "working" {
-            if state.network_resume.get(&key).is_some_and(|r| !r.in_flight) {
-                state.network_resume.remove(&key);
-            }
+            record_network_resume_healthy(state, &key, now);
             continue;
         }
         if !matches!(status, "error" | "idle" | "done") {
@@ -2427,15 +2442,14 @@ pub fn auto_resume_network(
         if state
             .network_resume
             .get(&key)
-            .is_some_and(|r| r.attempts >= NETWORK_RESUME_MAX_ATTEMPTS && !r.in_flight && r.seq == seq)
+            .is_some_and(|r| r.attempts >= NETWORK_RESUME_MAX_ATTEMPTS && !r.in_flight && r.seq == seq && r.healthy_since.is_empty())
         {
             continue;
         }
         let cache_key = format!("{}\0{}", project.slug, t.id);
         let survey_dismissed = state.survey_dismissed_at.get(&t.pane_id).cloned();
         if matches!(status, "idle" | "done")
-            && !state.network_resume.contains_key(&key)
-            && crate::stuck::classify_transient_error_for_status(kind, status, &agent.agent_status_msg, "").is_none()
+            && crate::stuck::classify_transient_error_match_for_status(kind, status, &agent.agent_status_msg, "").is_none()
             && memory
                 .network_screen
                 .get(&cache_key)
@@ -2446,6 +2460,7 @@ pub fn auto_resume_network(
                         && !c.is_network_error
                 })
         {
+            record_network_resume_healthy(state, &key, now);
             continue;
         }
         let screen = match herdr.agent_screen(&t.pane_id) {
@@ -2455,7 +2470,7 @@ pub fn auto_resume_network(
                 continue;
             }
         };
-        let err_kind = crate::stuck::classify_transient_error_for_status(kind, status, &agent.agent_status_msg, &screen);
+        let err_match = crate::stuck::classify_transient_error_match_for_status(kind, status, &agent.agent_status_msg, &screen);
         if matches!(status, "idle" | "done") {
             memory.network_screen.insert(
                 cache_key,
@@ -2463,7 +2478,7 @@ pub fn auto_resume_network(
                     seq,
                     state: status.to_string(),
                     survey_dismissed_at: survey_dismissed,
-                    is_network_error: err_kind.is_some(),
+                    is_network_error: err_match.is_some(),
                 },
             );
         }
@@ -2473,7 +2488,7 @@ pub fn auto_resume_network(
             &t.pane_id,
             kind,
             seq,
-            err_kind,
+            err_match,
             &screen,
             state,
             herdr,
@@ -2497,9 +2512,7 @@ pub fn auto_resume_network(
         let status = pane.agent_status.as_str();
         let seq = pane.state_change_seq;
         if status == "working" {
-            if state.network_resume.get(&key).is_some_and(|r| !r.in_flight) {
-                state.network_resume.remove(&key);
-            }
+            record_network_resume_healthy(state, &key, now);
             continue;
         }
         if !matches!(status, "error" | "idle" | "done") {
@@ -2519,15 +2532,14 @@ pub fn auto_resume_network(
         if state
             .network_resume
             .get(&key)
-            .is_some_and(|r| r.attempts >= NETWORK_RESUME_MAX_ATTEMPTS && !r.in_flight && r.seq == seq)
+            .is_some_and(|r| r.attempts >= NETWORK_RESUME_MAX_ATTEMPTS && !r.in_flight && r.seq == seq && r.healthy_since.is_empty())
         {
             continue;
         }
         let cache_key = format!("{}\0coord:{}", project.slug, pane.pane_id);
         let survey_dismissed = state.survey_dismissed_at.get(&pane.pane_id).cloned();
         if matches!(status, "idle" | "done")
-            && !state.network_resume.contains_key(&key)
-            && crate::stuck::classify_transient_error_for_status(&pane.agent, status, &pane.agent_status_msg, "").is_none()
+            && crate::stuck::classify_transient_error_match_for_status(&pane.agent, status, &pane.agent_status_msg, "").is_none()
             && memory
                 .network_screen
                 .get(&cache_key)
@@ -2538,6 +2550,7 @@ pub fn auto_resume_network(
                         && !c.is_network_error
                 })
         {
+            record_network_resume_healthy(state, &key, now);
             continue;
         }
         let screen = match herdr.agent_screen(&pane.pane_id) {
@@ -2547,7 +2560,7 @@ pub fn auto_resume_network(
                 continue;
             }
         };
-        let err_kind = crate::stuck::classify_transient_error_for_status(&pane.agent, status, &pane.agent_status_msg, &screen);
+        let err_match = crate::stuck::classify_transient_error_match_for_status(&pane.agent, status, &pane.agent_status_msg, &screen);
         if matches!(status, "idle" | "done") {
             memory.network_screen.insert(
                 cache_key,
@@ -2555,7 +2568,7 @@ pub fn auto_resume_network(
                     seq,
                     state: status.to_string(),
                     survey_dismissed_at: survey_dismissed,
-                    is_network_error: err_kind.is_some(),
+                    is_network_error: err_match.is_some(),
                 },
             );
         }
@@ -2566,7 +2579,7 @@ pub fn auto_resume_network(
             &pane.pane_id,
             &pane.agent,
             seq,
-            err_kind,
+            err_match,
             &screen,
             state,
             herdr,
@@ -2579,6 +2592,30 @@ pub fn auto_resume_network(
     out
 }
 
+/// Records that `key` is currently healthy (`working` or non-error).
+///
+/// - If no resume attempt has been made yet (`attempts == 0`), removes the
+///   pending backoff entry immediately.
+/// - If `attempts > 0`, starts (or continues) a continuous healthy stretch in
+///   `healthy_since` and only resets the episode once the pane has stayed
+///   healthy for at least [`NETWORK_RESUME_RESET_COOLDOWN_SECS`].
+fn record_network_resume_healthy(state: &mut State, key: &str, now: jiff::Timestamp) {
+    let Some(entry) = state.network_resume.get_mut(key) else {
+        return;
+    };
+    if entry.attempts == 0 {
+        state.network_resume.remove(key);
+        return;
+    }
+    if entry.healthy_since.is_empty() {
+        entry.healthy_since = now.to_string();
+        return;
+    }
+    if thread::seconds_since(&entry.healthy_since, now) >= NETWORK_RESUME_RESET_COOLDOWN_SECS {
+        state.network_resume.remove(key);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_auto_resume_pane(
     key: &str,
@@ -2586,7 +2623,7 @@ fn try_auto_resume_pane(
     pane_id: &str,
     kind: &str,
     seq: u64,
-    err_kind: Option<crate::stuck::TransientErrorKind>,
+    err_match: Option<crate::stuck::TransientErrorMatch>,
     screen: &str,
     state: &mut State,
     herdr: &Core,
@@ -2594,16 +2631,17 @@ fn try_auto_resume_pane(
     now: jiff::Timestamp,
     out: &mut AutoResumeOutcome,
 ) {
-    let Some(err_kind) = err_kind else {
-        state.network_resume.remove(key);
+    let Some(err_match) = err_match else {
+        record_network_resume_healthy(state, key, now);
         return;
     };
-    if let Some(entry) = state.network_resume.get_mut(key)
-        && entry.attempts >= NETWORK_RESUME_MAX_ATTEMPTS
-    {
-        entry.in_flight = false;
-        entry.seq = seq;
-        return;
+    if let Some(entry) = state.network_resume.get_mut(key) {
+        entry.healthy_since.clear();
+        if entry.attempts >= NETWORK_RESUME_MAX_ATTEMPTS {
+            entry.in_flight = false;
+            entry.seq = seq;
+            return;
+        }
     }
     match crate::prompt_box::check(kind, screen) {
         crate::prompt_box::Draft::Typed => return,
@@ -2637,6 +2675,7 @@ fn try_auto_resume_pane(
                 since: now.to_string(),
                 attempts: 0,
                 in_flight: false,
+                healthy_since: String::new(),
             },
         );
         return;
@@ -2649,23 +2688,33 @@ fn try_auto_resume_pane(
     if thread::seconds_since(&entry.since, now) < backoff {
         return;
     }
-    let (prompt, reason) = match err_kind {
+    let (prompt, reason) = match err_match.kind {
         crate::stuck::TransientErrorKind::Network => (NETWORK_RESUME_PROMPT, "transient network error"),
         crate::stuck::TransientErrorKind::AgyVerification => (TRANSIENT_RESUME_PROMPT, "transient verification error"),
     };
+    let via = err_match.source.as_str();
     match herdr.agent_prompt_started(pane_id, prompt) {
         Ok(started) => {
             entry.attempts += 1;
             entry.since = now.to_string();
             entry.seq = seq;
             entry.in_flight = started;
+            entry.healthy_since.clear();
             out.notes.push(format!(
-                "{label}: auto-resumed after {reason} on pane {pane_id} (attempt {}/{NETWORK_RESUME_MAX_ATTEMPTS}, started={started})",
+                "{label}: auto-resumed after {reason} on pane {pane_id} (attempt {}/{NETWORK_RESUME_MAX_ATTEMPTS}, via={via}, started={started})",
                 entry.attempts
             ));
         }
         Err(error) => {
-            out.errors.push(anyhow::anyhow!("{error}").context(format!("{label}: auto-resume {pane_id}")));
+            entry.attempts += 1;
+            entry.since = now.to_string();
+            entry.seq = seq;
+            entry.in_flight = false;
+            entry.healthy_since.clear();
+            out.errors.push(anyhow::anyhow!("{error}").context(format!(
+                "{label}: auto-resume {pane_id} (attempt {}/{NETWORK_RESUME_MAX_ATTEMPTS}, via={via})",
+                entry.attempts
+            )));
         }
     }
 }
@@ -6956,13 +7005,17 @@ Error ID: fda4d8bc-5638-4d31-8ab2-c9d8196b2598-96
         assert_eq!(probe_after_cap.load(Ordering::SeqCst), 0, "must not probe once cap is reached");
         assert_eq!(core.calls.borrow().iter().filter(|c| c.contains(NETWORK_RESUME_PROMPT)).count(), 3);
 
-        // User starts a new turn (working while in_flight=false) -> resets counter.
+        // Brief working flicker (< 300s) must NOT reset retry counter; continuous working >= 300s resets it.
         core.set_status(&pane_id, "working");
         core.set_turn(&pane_id, 17);
         let (agents, panes) = hc.lists().unwrap();
         let mut probe = NetProbe::new(&online_fn);
-        auto_resume_network(&project, &mut state, &settings, &hc, &[t.clone()], &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:21:00Z"));
-        assert!(!state.network_resume.contains_key("thread:t-0001"), "new turn must reset retry counter");
+        auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:21:00Z"));
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 3, "first working tick must not reset attempts immediately");
+        auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:25:59Z"));
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 3, "working < 300s must not reset attempts");
+        auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:26:00Z"));
+        assert!(!state.network_resume.contains_key("thread:t-0001"), "continuous working >= 300s must reset retry counter");
 
         // Closed thread pruning removes thread entries while keeping coordinator entries.
         state.network_resume.insert("thread:t-0001".into(), NetworkResume::default());
@@ -7348,16 +7401,27 @@ TL;DR: Checked my-net, all services are healthy.
         let mut probe = NetProbe::new(&online_fn);
         let out = auto_resume_network(&project, &mut state, &settings, &hc, &[], std::slice::from_ref(&coord), &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:01:00Z"));
         assert!(out.notes.is_empty() && out.errors.is_empty(), "{out:?}");
-        assert!(!state.network_resume.contains_key("coord:t238"));
+        assert_eq!(
+            state.network_resume["coord:t238"].healthy_since,
+            "2026-12-03T10:01:00Z",
+            "healthy stretch must start on non-error recovery"
+        );
         let reads_after_first = core.calls.borrow().iter().filter(|c| c.contains("read t238")).count();
         assert_eq!(reads_after_first, reads_before + 1);
 
-        // 5. Subsequent unchanged ticks incur ZERO `hc read` calls.
+        // 5. Subsequent unchanged ticks incur ZERO `hc read` calls, and clear `network_resume` after 300s.
         let mut probe = NetProbe::new(&online_fn);
         auto_resume_network(&project, &mut state, &settings, &hc, &[], std::slice::from_ref(&coord), &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:01:15Z"));
         auto_resume_network(&project, &mut state, &settings, &hc, &[], std::slice::from_ref(&coord), &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:01:30Z"));
         let reads_after_cached = core.calls.borrow().iter().filter(|c| c.contains("read t238")).count();
         assert_eq!(reads_after_cached, reads_after_first, "steady-state idle coordinator must not re-read screen");
+        auto_resume_network(&project, &mut state, &settings, &hc, &[], std::slice::from_ref(&coord), &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:06:00Z"));
+        assert!(!state.network_resume.contains_key("coord:t238"), "healthy >= 300s must clear network_resume");
+        assert_eq!(
+            core.calls.borrow().iter().filter(|c| c.contains("read t238")).count(),
+            reads_after_first,
+            "cooldown expiry on cached steady-state pane must not re-read screen"
+        );
 
         // 6. If `survey_dismissed_at` changes for the pane even at the same `(seq, state)`, cache invalidates once.
         state.survey_dismissed_at.insert(pane_id.clone(), "2026-12-03T10:02:00Z".into());
@@ -7773,6 +7837,227 @@ Error ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47
         assert_eq!(probe_calls.load(Ordering::SeqCst), 0, "interactive verification URL must never probe or resume");
         assert!(!state.network_resume.contains_key("thread:t-0001"));
         assert!(!core.calls.borrow().iter().any(|c| c.contains("send t-url")));
+    }
+
+    #[test]
+    fn auto_resume_network_logs_via_source_tags() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+
+        // 1. `via=status`: error reported in status.msg.
+        core.terminal("p-status", &dir, &[("hp_agent", "hpt-demo-1"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        core.set_status_msg("p-status", "error", "There was a network issue connecting to the server, please try again.");
+        core.set_screen("p-status", AGY_EMPTY_SCREEN);
+        core.set_turn("p-status", 1);
+
+        // 2. `via=screen-tail`: idle status with empty status.msg, matched from screen banner.
+        core.terminal("p-tail", &dir, &[("hp_agent", "hpt-demo-2"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        core.set_status_msg("p-tail", "idle", "");
+        core.set_screen("p-tail", T20C_NETWORK_ERROR_SCREEN);
+        core.set_turn("p-tail", 1);
+
+        // 3. `via=agy-banner`: bare agy Verification Required + Error ID banner.
+        let agy_ver_screen = "\
+⚠ Verification Required
+Error ID: afcb2467-99b5-4c96-a3f0-88b61c5659ea-47
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+? for shortcuts    auto · Gemini 4 Neon · medium
+";
+        core.terminal("p-agy", &dir, &[("hp_agent", "hpt-demo-3"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        core.set_status_msg("p-agy", "error", "Verification Required");
+        core.set_screen("p-agy", agy_ver_screen);
+        core.set_turn("p-agy", 1);
+
+        let mk_thread = |pane_id: &str, agent_name: &str| {
+            thread::allocate(&project, |t| {
+                t.title = pane_id.into();
+                t.status = Status::Open;
+                t.pane_id = pane_id.into();
+                t.cwd = dir.clone();
+                t.agent = "agy".into();
+                t.agent_name = agent_name.into();
+                t.prompt_pending = false;
+            })
+            .unwrap()
+        };
+        let threads = vec![
+            mk_thread("p-status", "hpt-demo-1"),
+            mk_thread("p-tail", "hpt-demo-2"),
+            mk_thread("p-agy", "hpt-demo-3"),
+        ];
+
+        let hc = Core::new("hc", "", &core);
+        let (agents, panes) = hc.lists().unwrap();
+        let settings = Settings::default();
+        let mut state = State::default();
+        let env = crate::paths::Env::for_test(root.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.path().to_path_buf(), config_dir: root.path().join("cfg"), runner: &core, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+        let online_fn = || true;
+
+        // T=0s: record initial backoff.
+        let mut probe = NetProbe::new(&online_fn);
+        auto_resume_network(&project, &mut state, &settings, &hc, &threads, &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:00Z"));
+
+        // T+15s: all three resume with distinct `via=` tags.
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, &threads, &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:15Z"));
+        assert!(out.notes.iter().any(|n| n.contains("p-status") && n.contains("via=status")), "{out:?}");
+        assert!(out.notes.iter().any(|n| n.contains("p-tail") && n.contains("via=screen-tail")), "{out:?}");
+        assert!(out.notes.iter().any(|n| n.contains("p-agy") && n.contains("via=agy-banner")), "{out:?}");
+    }
+
+    #[test]
+    fn auto_resume_network_counts_send_err_toward_attempts_and_backoff() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+
+        core.terminal("p-err", &dir, &[("hp_agent", "hpt-demo-1"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        core.set_status_msg("p-err", "error", "There was a network issue connecting to the server, please try again.");
+        core.set_screen("p-err", T20C_NETWORK_ERROR_SCREEN);
+        core.set_turn("p-err", 5);
+        // Every send fails with an error.
+        core.finished_on_send("p-err", 10);
+
+        let t = thread::allocate(&project, |t| {
+            t.title = "Send err".into();
+            t.status = Status::Open;
+            t.pane_id = "p-err".into();
+            t.cwd = dir.clone();
+            t.agent = "agy".into();
+            t.agent_name = "hpt-demo-1".into();
+            t.prompt_pending = false;
+        })
+        .unwrap();
+
+        let hc = Core::new("hc", "", &core);
+        let (agents, panes) = hc.lists().unwrap();
+        let settings = Settings::default();
+        let mut state = State::default();
+        let env = crate::paths::Env::for_test(root.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.path().to_path_buf(), config_dir: root.path().join("cfg"), runner: &core, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+        let online_fn = || true;
+
+        // T=0s: starts 15s initial backoff.
+        let mut probe = NetProbe::new(&online_fn);
+        auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:00Z"));
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 0);
+
+        // T+15s: attempt 1 fails -> increments attempts=1 and updates since.
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:15Z"));
+        assert_eq!(out.errors.len(), 1, "{out:?}");
+        assert!(format!("{:#}", out.errors[0]).contains("attempt 1/3") && format!("{:#}", out.errors[0]).contains("via=status"));
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 1);
+        assert_eq!(state.network_resume["thread:t-0001"].since, "2026-12-03T10:00:15Z");
+
+        // T+45s (< 60s backoff): must NOT retry yet.
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:00:45Z"));
+        assert!(out.errors.is_empty() && out.notes.is_empty(), "{out:?}");
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 1);
+
+        // T+75s (60s backoff): attempt 2 fails -> attempts=2.
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:01:15Z"));
+        assert_eq!(out.errors.len(), 1, "{out:?}");
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 2);
+
+        // T+255s (180s backoff): attempt 3 fails -> attempts=3.
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:04:15Z"));
+        assert_eq!(out.errors.len(), 1, "{out:?}");
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 3);
+
+        // T+20m: cap reached -> stops retrying, zero further send errors.
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:20:00Z"));
+        assert!(out.errors.is_empty() && out.notes.is_empty(), "must stop after 3 failed sends: {out:?}");
+        assert_eq!(core.calls.borrow().iter().filter(|c| c.contains("send p-err")).count(), 3);
+    }
+
+    #[test]
+    fn auto_resume_network_does_not_reset_attempts_on_brief_working_flicker() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        let dir = project.canonical_dir().to_string_lossy().into_owned();
+        let core = crate::fake_hc::FakeCore::new();
+
+        core.terminal("p-flk", &dir, &[("hp_agent", "hpt-demo-1"), ("hp_kind", "agy"), ("hp_project", "demo")]);
+        core.set_status_msg("p-flk", "error", "There was a network issue connecting to the server, please try again.");
+        core.set_screen("p-flk", T20C_NETWORK_ERROR_SCREEN);
+        core.set_turn("p-flk", 1);
+
+        let t = thread::allocate(&project, |t| {
+            t.title = "Flicker".into();
+            t.status = Status::Open;
+            t.pane_id = "p-flk".into();
+            t.cwd = dir.clone();
+            t.agent = "agy".into();
+            t.agent_name = "hpt-demo-1".into();
+            t.prompt_pending = false;
+        })
+        .unwrap();
+
+        let hc = Core::new("hc", "", &core);
+        let settings = Settings::default();
+        let mut state = State::default();
+        let env = crate::paths::Env::for_test(root.path(), &[]);
+        let ctx = Ctx { env: &env, root: root.path().to_path_buf(), config_dir: root.path().join("cfg"), runner: &core, detached_ticker: false };
+        let mut memory = Memory::new(&ctx);
+        let online_fn = || true;
+
+        // Pre-seed an exhausted episode (attempts=3, in_flight=false).
+        state.network_resume.insert(
+            "thread:t-0001".into(),
+            NetworkResume {
+                seq: 1,
+                since: "2026-12-03T10:00:00Z".into(),
+                attempts: NETWORK_RESUME_MAX_ATTEMPTS,
+                in_flight: false,
+                healthy_since: String::new(),
+            },
+        );
+
+        // Agent flickers to `working` for 120s (< 300s) then errors again.
+        core.set_status("p-flk", "working");
+        core.set_turn("p-flk", 2);
+        let (agents, panes) = hc.lists().unwrap();
+        let mut probe = NetProbe::new(&online_fn);
+        auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:05:00Z"));
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 3);
+        assert_eq!(state.network_resume["thread:t-0001"].healthy_since, "2026-12-03T10:05:00Z");
+
+        auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:07:00Z"));
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 3);
+
+        // Error returns at 10:07:30Z -> healthy_since must clear and attempts must remain capped at 3 (no 4th send).
+        core.set_status_msg("p-flk", "error", "There was a network issue connecting to the server, please try again.");
+        core.set_turn("p-flk", 3);
+        let (agents, panes) = hc.lists().unwrap();
+        let mut probe = NetProbe::new(&online_fn);
+        let out = auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:07:30Z"));
+        assert!(out.notes.is_empty(), "brief working flicker must not allow a 4th resume: {out:?}");
+        assert_eq!(state.network_resume["thread:t-0001"].attempts, 3);
+        assert!(state.network_resume["thread:t-0001"].healthy_since.is_empty());
+
+        // Later, continuous `working` for >= 300s resets the episode.
+        core.set_status("p-flk", "working");
+        core.set_turn("p-flk", 4);
+        let (agents, panes) = hc.lists().unwrap();
+        let mut probe = NetProbe::new(&online_fn);
+        auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:10:00Z"));
+        assert_eq!(state.network_resume["thread:t-0001"].healthy_since, "2026-12-03T10:10:00Z");
+        auto_resume_network(&project, &mut state, &settings, &hc, std::slice::from_ref(&t), &[], &agents, &panes, &mut memory, &mut probe, at("2026-12-03T10:15:00Z"));
+        assert!(!state.network_resume.contains_key("thread:t-0001"));
     }
 
     #[test]

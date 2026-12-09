@@ -35,7 +35,7 @@ const STOP_WAIT: Duration = Duration::from_secs(60);
 const IDLE_EXIT: Duration = Duration::from_secs(300);
 /// How long `ticker start` waits for the loop it just started to take the lock.
 const START_WAIT: Duration = Duration::from_secs(10);
-const LOG_CAP: u64 = 1_000_000;
+const LOG_CAP: u64 = 8_000_000;
 
 /// `HP_TICK_TIMINGS=1` in the ticker's environment: every tick writes one line
 /// per stage of every project and one line for the round, all in milliseconds
@@ -1677,79 +1677,68 @@ const HELD_LOG_DELAY_SECS: i64 = 60;
 /// Repeat interval for a continuing transient held reason once logged.
 const HELD_LOG_REPEAT_SECS: i64 = 10 * 60;
 
-/// Updates in-memory held-log tracking for `slug` and returns the `.ticker.log`
-/// line to emit, if any.
+/// Updates in-memory held-log tracking for `slug` per `(project, lane)` and
+/// returns the `.ticker.log` line to emit, if any.
+///
+/// - Rate-limits `nudge held` lines per `(project, lane)` to at most once every
+///   [`HELD_LOG_REPEAT_SECS`] (10 minutes) unless the reason changes.
+/// - Transient held reasons still require [`HELD_LOG_DELAY_SECS`] (60s) of
+///   continuous holding before logging; persistent reasons log immediately when
+///   not rate-limited.
+/// - Routine `no longer held` lines are not logged (state transitions in
+///   `ticker.json` remain unchanged).
 fn update_held_log(
     memory: &mut Memory,
     slug: &str,
     held: &std::collections::BTreeMap<String, String>,
     now: jiff::Timestamp,
 ) -> Option<String> {
-    if held.is_empty() {
-        let previous = memory.nudge_held.remove(slug)?;
-        return previous
-            .logged_text
-            .map(|was| format!("{slug}: nudge no longer held (was: {was})"));
-    }
-    let text = held_text(held);
-    let persistent = held.values().any(|why| !steps::is_transient_held(why));
-    if persistent {
-        let entry = memory.nudge_held.entry(slug.to_string()).or_insert_with(|| steps::HeldLog {
-            text: text.clone(),
+    memory.nudge_held.retain(|(project_slug, lane), entry| {
+        if project_slug != slug || held.contains_key(lane) {
+            return true;
+        }
+        entry.active_reason = None;
+        entry
+            .last_logged_at
+            .is_some_and(|last| now.as_second() - last.as_second() < HELD_LOG_REPEAT_SECS)
+    });
+
+    let mut to_log = std::collections::BTreeMap::new();
+    for (lane, why) in held {
+        let key = (slug.to_string(), lane.clone());
+        let entry = memory.nudge_held.entry(key).or_insert_with(|| steps::HeldLog {
+            active_reason: Some(why.clone()),
             since: now,
-            last_logged: None,
-            logged_text: None,
+            last_logged_reason: None,
+            last_logged_at: None,
         });
-        if entry.text != text {
-            entry.text = text.clone();
+        if entry.active_reason.as_deref() != Some(why.as_str()) {
+            entry.active_reason = Some(why.clone());
             entry.since = now;
         }
-        if entry.logged_text.as_deref() != Some(text.as_str()) {
-            entry.last_logged = Some(now);
-            entry.logged_text = Some(text.clone());
-            return Some(format!("{slug}: nudge held: {text}"));
+
+        let persistent = !steps::is_transient_held(why);
+        let ready = persistent || now.as_second() - entry.since.as_second() >= HELD_LOG_DELAY_SECS;
+        if !ready {
+            continue;
         }
-        return None;
+
+        let same_as_last_logged = entry.last_logged_reason.as_deref() == Some(why.as_str());
+        let within_cooldown = same_as_last_logged
+            && entry
+                .last_logged_at
+                .is_some_and(|last| now.as_second() - last.as_second() < HELD_LOG_REPEAT_SECS);
+        if !within_cooldown {
+            entry.last_logged_reason = Some(why.clone());
+            entry.last_logged_at = Some(now);
+            to_log.insert(lane.clone(), why.clone());
+        }
     }
-    match memory.nudge_held.get_mut(slug) {
-        Some(entry) if entry.text == text => match entry.last_logged {
-            None => {
-                if now.as_second() - entry.since.as_second() >= HELD_LOG_DELAY_SECS {
-                    entry.last_logged = Some(now);
-                    entry.logged_text = Some(text.clone());
-                    Some(format!("{slug}: nudge held: {text}"))
-                } else {
-                    None
-                }
-            }
-            Some(last) => {
-                if now.as_second() - last.as_second() >= HELD_LOG_REPEAT_SECS {
-                    entry.last_logged = Some(now);
-                    entry.logged_text = Some(text.clone());
-                    Some(format!("{slug}: nudge held: {text}"))
-                } else {
-                    None
-                }
-            }
-        },
-        Some(entry) => {
-            entry.text = text;
-            entry.since = now;
-            entry.last_logged = None;
-            None
-        }
-        None => {
-            memory.nudge_held.insert(
-                slug.to_string(),
-                steps::HeldLog {
-                    text,
-                    since: now,
-                    last_logged: None,
-                    logged_text: None,
-                },
-            );
-            None
-        }
+
+    if to_log.is_empty() {
+        None
+    } else {
+        Some(format!("{slug}: nudge held: {}", held_text(&to_log)))
     }
 }
 
@@ -3844,8 +3833,8 @@ mod tests {
     fn log_is_capped() {
         let dir = tempfile::tempdir().unwrap();
         let log = Log { path: dir.path().join("log") };
-        let long = "x".repeat(10_000);
-        for _ in 0..150 {
+        let long = "x".repeat(100_000);
+        for _ in 0..100 {
             log.line(&long);
         }
         let size = std::fs::metadata(&log.path).unwrap().len();
@@ -3977,7 +3966,7 @@ mod tests {
     }
 
     #[test]
-    fn held_log_debounces_transient_reasons_and_logs_persistent_immediately() {
+    fn held_log_rate_limits_per_lane_and_omits_routine_no_longer_held() {
         let home = tempfile::tempdir().unwrap();
         let env = Env::for_test(home.path(), &[]);
         let runner = FakeRunner::new();
@@ -3993,28 +3982,50 @@ mod tests {
         let empty = std::collections::BTreeMap::new();
         let transient = std::collections::BTreeMap::from([("c-1".to_string(), steps::BOX_NOT_QUIET.to_string())]);
         let persistent = std::collections::BTreeMap::from([("c-1".to_string(), steps::NO_COORDINATOR_GONE.to_string())]);
+        let other_persistent = std::collections::BTreeMap::from([("c-1".to_string(), steps::NUDGE_NOT_STARTED.to_string())]);
 
-        // Transient hold that clears before 60s writes neither held nor no-longer-held.
+        // Transient hold that clears before 60s writes nothing.
         assert_eq!(update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:00:00Z")), None);
         assert_eq!(update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:00:45Z")), None);
         assert_eq!(update_held_log(&mut memory, "demo", &empty, at("2026-10-08T14:00:50Z")), None);
 
-        // Transient hold lasting >= 60s logs once, repeats at +10m, and logs release.
+        // Transient hold lasting >= 60s logs once, stays quiet across rapid flip-flops within 10m,
+        // repeats at +10m, and emits no routine `no longer held` line when cleared.
         assert_eq!(update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:01:00Z")), None);
         let logged = update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:02:00Z"));
-        assert!(logged.as_deref().is_some_and(|l| l.contains("nudge held:")), "{logged:?}");
+        assert!(logged.as_deref().is_some_and(|l| l.contains("nudge held: c-1:")), "{logged:?}");
+        // Brief clear + return (18s flip) must NOT log `no longer held` or re-log `nudge held`.
+        assert_eq!(update_held_log(&mut memory, "demo", &empty, at("2026-10-08T14:02:18Z")), None);
+        assert_eq!(update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:02:36Z")), None);
+        assert_eq!(update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:04:00Z")), None);
         assert_eq!(update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:11:59Z")), None);
         let repeated = update_held_log(&mut memory, "demo", &transient, at("2026-10-08T14:12:00Z"));
-        assert!(repeated.as_deref().is_some_and(|l| l.contains("nudge held:")), "{repeated:?}");
-        let cleared = update_held_log(&mut memory, "demo", &empty, at("2026-10-08T14:12:15Z"));
-        assert!(cleared.as_deref().is_some_and(|l| l.contains("nudge no longer held")), "{cleared:?}");
+        assert!(repeated.as_deref().is_some_and(|l| l.contains("nudge held: c-1:")), "{repeated:?}");
+        assert_eq!(update_held_log(&mut memory, "demo", &empty, at("2026-10-08T14:12:15Z")), None);
 
-        // Persistent hold logs immediately on first sight, not duplicated, and logs release.
+        // Persistent hold logs immediately on first sight, does NOT re-log on 18s clear/return
+        // within 10m, and DOES log immediately when the reason changes or on another lane.
         let imm = update_held_log(&mut memory, "demo", &persistent, at("2026-10-08T14:20:00Z"));
         assert!(imm.as_deref().is_some_and(|l| l.contains(steps::NO_COORDINATOR_GONE)), "{imm:?}");
         assert_eq!(update_held_log(&mut memory, "demo", &persistent, at("2026-10-08T14:20:15Z")), None);
-        let rel = update_held_log(&mut memory, "demo", &empty, at("2026-10-08T14:20:30Z"));
-        assert!(rel.as_deref().is_some_and(|l| l.contains("nudge no longer held")), "{rel:?}");
+        assert_eq!(update_held_log(&mut memory, "demo", &empty, at("2026-10-08T14:20:30Z")), None);
+        assert_eq!(update_held_log(&mut memory, "demo", &persistent, at("2026-10-08T14:20:48Z")), None);
+
+        // A second lane in the same project logs independently while c-1 is rate-limited.
+        let both = std::collections::BTreeMap::from([
+            ("c-1".to_string(), steps::NO_COORDINATOR_GONE.to_string()),
+            ("c-2".to_string(), steps::NO_COORDINATOR_GONE.to_string()),
+        ]);
+        let lane2 = update_held_log(&mut memory, "demo", &both, at("2026-10-08T14:21:00Z"));
+        assert_eq!(
+            lane2.as_deref(),
+            Some(format!("demo: nudge held: c-2: {}", steps::NO_COORDINATOR_GONE).as_str()),
+            "only c-2 should log while c-1 is within its 10m cooldown"
+        );
+
+        // Reason change on c-1 bypasses the 10m cooldown immediately.
+        let changed = update_held_log(&mut memory, "demo", &other_persistent, at("2026-10-08T14:22:00Z"));
+        assert!(changed.as_deref().is_some_and(|l| l.contains(steps::NUDGE_NOT_STARTED)), "{changed:?}");
     }
 
     #[test]

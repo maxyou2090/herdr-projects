@@ -114,6 +114,35 @@ pub enum TransientErrorKind {
     AgyVerification,
 }
 
+/// Which detection path identified a transient error (logged as `via=...` in
+/// `.ticker.log` so audits can measure which path actually rescues panes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransientErrorSource {
+    /// Matched directly from OSC 7501 `status.msg`.
+    Status,
+    /// Matched from the screen / screen-tail fallback.
+    ScreenTail,
+    /// Matched from `agy`'s standalone `Verification Required` + `Error ID:` banner.
+    AgyBanner,
+}
+
+impl TransientErrorSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::ScreenTail => "screen-tail",
+            Self::AgyBanner => "agy-banner",
+        }
+    }
+}
+
+/// Classified transient error together with the detection path that matched it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransientErrorMatch {
+    pub kind: TransientErrorKind,
+    pub source: TransientErrorSource,
+}
+
 /// Lowercase substrings indicating an interactive human verification flow
 /// (browser URL, CAPTCHA, etc.) that must never be auto-resumed.
 const INTERACTIVE_VERIFICATION_PHRASES: &[&str] = &[
@@ -134,14 +163,10 @@ fn has_interactive_verification(lower: &str) -> bool {
     INTERACTIVE_VERIFICATION_PHRASES.iter().any(|p| lower.contains(p))
 }
 
-/// True when `msg` (e.g. OSC 7501 `status.msg`) or `screen` (plain or ANSI)
-/// reports an unambiguous transient network error, and neither contains any
-/// strictly excluded non-network error (429, quota, rate limit, auth, billing,
-/// context/token limit).
-pub fn is_transient_network_error(msg: &str, screen: &str) -> bool {
+fn transient_network_error_source(msg: &str, screen: &str) -> Option<TransientErrorSource> {
     let msg_lower = msg.to_ascii_lowercase();
     if has_excluded_error(&msg_lower) {
-        return false;
+        return None;
     }
     let screen_plain = if screen.is_empty() {
         String::new()
@@ -149,9 +174,24 @@ pub fn is_transient_network_error(msg: &str, screen: &str) -> bool {
         crate::trust_screen::plain_text(screen).to_ascii_lowercase()
     };
     if has_excluded_error(&screen_plain) {
-        return false;
+        return None;
     }
-    has_transient_network_phrase(&msg_lower) || has_transient_network_phrase(&screen_plain)
+    if has_transient_network_phrase(&msg_lower) {
+        Some(TransientErrorSource::Status)
+    } else if has_transient_network_phrase(&screen_plain) {
+        Some(TransientErrorSource::ScreenTail)
+    } else {
+        None
+    }
+}
+
+/// True when `msg` (e.g. OSC 7501 `status.msg`) or `screen` (plain or ANSI)
+/// reports an unambiguous transient network error, and neither contains any
+/// strictly excluded non-network error (429, quota, rate limit, auth, billing,
+/// context/token limit).
+#[cfg(test)]
+pub fn is_transient_network_error(msg: &str, screen: &str) -> bool {
+    transient_network_error_source(msg, screen).is_some()
 }
 
 fn is_agy_verification_banner_line(line: &str) -> bool {
@@ -276,37 +316,70 @@ fn has_standalone_transient_network_banner(tail: &str) -> bool {
     false
 }
 
-/// True when an `idle`/`done` pane reports a transient network error either in
-/// `msg` itself or as a standalone CLI error banner at the very end of the
-/// current turn's tail above the input box (never matching bare error codes
-/// inside normal Markdown bullets or prose).
-fn is_idle_transient_network_error(kind: &str, msg: &str, screen: &str) -> bool {
+/// Detection source when an `idle`/`done` pane reports a transient network
+/// error either in `msg` itself or as a standalone CLI error banner at the very
+/// end of the current turn's tail above the input box (never matching bare
+/// error codes inside normal Markdown bullets or prose).
+fn idle_transient_network_error_source(kind: &str, msg: &str, screen: &str) -> Option<TransientErrorSource> {
     let msg_lower = msg.to_ascii_lowercase();
     if has_excluded_error(&msg_lower) {
-        return false;
+        return None;
     }
     if screen.is_empty() {
-        return has_transient_network_phrase(&msg_lower);
+        return has_transient_network_phrase(&msg_lower).then_some(TransientErrorSource::Status);
     }
     let tail = crate::prompt_box::tail_above_input_box(kind, screen, IDLE_SCREEN_TAIL_LINES);
     let tail_lower = tail.to_ascii_lowercase();
     if has_excluded_error(&tail_lower) {
-        return false;
+        return None;
     }
     if has_transient_network_phrase(&msg_lower) {
-        return true;
+        return Some(TransientErrorSource::Status);
     }
-    has_standalone_transient_network_banner(&tail)
+    has_standalone_transient_network_banner(&tail).then_some(TransientErrorSource::ScreenTail)
 }
 
 /// Classifies whether `(msg, screen)` for harness `kind` represents a transient
 /// error that `steps::auto_resume_network` may automatically resume.
+#[cfg(test)]
 pub fn classify_transient_error(kind: &str, msg: &str, screen: &str) -> Option<TransientErrorKind> {
     if is_transient_network_error(msg, screen) {
         return Some(TransientErrorKind::Network);
     }
     if crate::harness::canonical_kind(kind) == "agy" && is_transient_agy_verification_error(msg, screen) {
         return Some(TransientErrorKind::AgyVerification);
+    }
+    None
+}
+
+/// Status-aware transient error classifier returning both kind and detection
+/// source (`status`, `screen-tail`, or `agy-banner`).
+pub fn classify_transient_error_match_for_status(
+    kind: &str,
+    status: &str,
+    msg: &str,
+    screen: &str,
+) -> Option<TransientErrorMatch> {
+    if status == "error" {
+        if let Some(source) = transient_network_error_source(msg, screen) {
+            return Some(TransientErrorMatch { kind: TransientErrorKind::Network, source });
+        }
+        if crate::harness::canonical_kind(kind) == "agy" && is_transient_agy_verification_error(msg, screen) {
+            return Some(TransientErrorMatch {
+                kind: TransientErrorKind::AgyVerification,
+                source: TransientErrorSource::AgyBanner,
+            });
+        }
+        return None;
+    }
+    if let Some(source) = idle_transient_network_error_source(kind, msg, screen) {
+        return Some(TransientErrorMatch { kind: TransientErrorKind::Network, source });
+    }
+    if crate::harness::canonical_kind(kind) == "agy" && is_transient_agy_verification_error(msg, screen) {
+        return Some(TransientErrorMatch {
+            kind: TransientErrorKind::AgyVerification,
+            source: TransientErrorSource::AgyBanner,
+        });
     }
     None
 }
@@ -318,17 +391,9 @@ pub fn classify_transient_error(kind: &str, msg: &str, screen: &str) -> Option<T
 ///   falling back to the screen tail only matches a standalone CLI error banner
 ///   at the very end of `tail_above_input_box` (never bare error codes buried
 ///   in Markdown bullets or prose).
+#[cfg(test)]
 pub fn classify_transient_error_for_status(kind: &str, status: &str, msg: &str, screen: &str) -> Option<TransientErrorKind> {
-    if status == "error" {
-        return classify_transient_error(kind, msg, screen);
-    }
-    if is_idle_transient_network_error(kind, msg, screen) {
-        return Some(TransientErrorKind::Network);
-    }
-    if crate::harness::canonical_kind(kind) == "agy" && is_transient_agy_verification_error(msg, screen) {
-        return Some(TransientErrorKind::AgyVerification);
-    }
-    None
+    classify_transient_error_match_for_status(kind, status, msg, screen).map(|m| m.kind)
 }
 
 #[cfg(test)]
