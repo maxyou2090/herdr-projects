@@ -52,6 +52,32 @@ pub struct ShellResult {
     pub reused: bool,
 }
 
+/// Options for `hp shell close`.
+#[derive(Debug, Clone, Default)]
+pub struct ShellCloseOptions {
+    pub name: Option<String>,
+    pub all: bool,
+    pub json: bool,
+    pub session: SessionFlags,
+}
+
+/// One shell tab closed by `hp shell close`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ClosedShell {
+    pub tab_name: String,
+    pub tab_id: String,
+    pub pane_id: String,
+}
+
+/// Structured output emitted by `hp shell close --json`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ShellCloseResult {
+    pub slug: String,
+    pub space_id: Option<String>,
+    pub closed: Vec<ClosedShell>,
+    pub space_closed: bool,
+}
+
 /// Entry point for `hp shell <SLUG> ...`.
 pub fn run(ctx: &Ctx, slug: &str, opts: &ShellOptions) -> Result<()> {
     let result = open_with(ctx, slug, opts, true)?;
@@ -65,6 +91,137 @@ pub fn run(ctx: &Ctx, slug: &str, opts: &ShellOptions) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Entry point for `hp shell close <SLUG> (--name <TAB> | --all) ...`.
+pub fn close(ctx: &Ctx, slug: &str, opts: &ShellCloseOptions) -> Result<()> {
+    let result = close_with(ctx, slug, opts)?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else if result.closed.is_empty() {
+        if let Some(name) = opts.name.as_deref() {
+            println!("no live shell tab {}:{} found", result.slug, name.trim());
+        } else {
+            println!("no live shell tabs found for {}", result.slug);
+        }
+    } else {
+        for item in &result.closed {
+            println!("closed shell {} ({})", item.tab_name, item.pane_id);
+        }
+        if result.space_closed {
+            println!(
+                "closed empty \"{SHELLS_SPACE_NAME}\" Space ({})",
+                result.space_id.as_deref().unwrap_or_default()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Closes matching live `hp_role=shell` tabs in the shared `"Shells"` Space and
+/// closes the `"Shells"` Space itself when no live panes remain in it.
+pub fn close_with(ctx: &Ctx, slug: &str, opts: &ShellCloseOptions) -> Result<ShellCloseResult> {
+    let project = Project::load(&ctx.root, slug)?;
+    if opts.all && opts.name.is_some() {
+        bail!("--name and --all cannot be used together");
+    }
+    let target_tab_name = match (opts.all, opts.name.as_deref()) {
+        (true, None) => None,
+        (false, Some(name)) => {
+            let short_name = name.trim();
+            if short_name.is_empty() {
+                bail!("--name cannot be empty");
+            }
+            Some(format!("{}:{short_name}", project.slug))
+        }
+        _ => bail!("pass --name <tab> or --all"),
+    };
+
+    let socket = resolve_socket(ctx, &project, &opts.session)?;
+    let herdr = Core::new(ctx.env.hc_bin(), &socket, ctx.runner);
+    if !herdr.reachable() {
+        bail!("herdr-core is not reachable");
+    }
+
+    let Some(space_id) = find_shells_space(&herdr, ctx.runner) else {
+        return Ok(ShellCloseResult {
+            slug: project.slug,
+            space_id: None,
+            closed: Vec::new(),
+            space_closed: false,
+        });
+    };
+
+    let panes = herdr.pane_list()?;
+    let matching: Vec<crate::core::Pane> = panes
+        .into_iter()
+        .filter(|p| {
+            pane_in_space(p, &space_id)
+                && is_shell_pane(p)
+                && p.tokens.get(PROJECT_TOKEN).map(String::as_str) == Some(project.slug.as_str())
+                && match target_tab_name.as_deref() {
+                    Some(tab_name) => p.tokens.get(L_TAB_LABEL).map(String::as_str) == Some(tab_name),
+                    None => true,
+                }
+        })
+        .collect();
+
+    if matching.is_empty() {
+        return Ok(ShellCloseResult {
+            slug: project.slug,
+            space_id: Some(space_id),
+            closed: Vec::new(),
+            space_closed: false,
+        });
+    }
+
+    let mut closed = Vec::with_capacity(matching.len());
+    for pane in matching {
+        let tab_id = if !pane.tab_id.is_empty() {
+            pane.tab_id.clone()
+        } else {
+            pane.tokens.get(L_APP_TAB).cloned().unwrap_or_default()
+        };
+        let tab_name = pane.tokens.get(L_TAB_LABEL).cloned().unwrap_or_default();
+        if !pane.tab_id.is_empty() {
+            herdr.tab_close(&pane.tab_id)?;
+        } else {
+            herdr.pane_close(&pane.pane_id)?;
+        }
+        closed.push(ClosedShell {
+            tab_name,
+            tab_id,
+            pane_id: pane.pane_id,
+        });
+    }
+
+    let remaining = herdr.pane_list().unwrap_or_default();
+    let space_empty = !remaining.iter().any(|p| pane_in_space(p, &space_id));
+    let space_closed = if space_empty {
+        herdr.workspace_close(&space_id)?;
+        true
+    } else {
+        false
+    };
+
+    Ok(ShellCloseResult {
+        slug: project.slug,
+        space_id: Some(space_id),
+        closed,
+        space_closed,
+    })
+}
+
+/// Wraps a `--run` command so the interactive shell exits cleanly (closing the
+/// tab) when `<cmd>` exits with 0 (normal), 130 (`SIGINT` / `Ctrl+C`), or 143
+/// (`SIGTERM`), while staying open at the prompt on any other non-zero crash
+/// code so the user can inspect the traceback or error output.
+pub fn wrap_run_command(cmd: &str) -> String {
+    let clean = cmd.trim_end_matches(['\r', '\n']);
+    if clean.trim().is_empty() {
+        return clean.to_string();
+    }
+    format!("( {clean} ); __hp_rc=$?; case $__hp_rc in 0|130|143) exit 0;; esac")
 }
 
 /// Opens a shell tab in the shared `"Shells"` Space and returns its metadata.
@@ -146,7 +303,8 @@ pub fn open_with(ctx: &Ctx, slug: &str, opts: &ShellOptions, wait_prompt: bool) 
         if wait_prompt && !reused {
             wait_for_shell_prompt(&herdr, &pane_id);
         }
-        herdr.pane_send_text(&pane_id, cmd)?;
+        let wrapped = wrap_run_command(cmd);
+        herdr.pane_send_text(&pane_id, &wrapped)?;
     } else if let Some(cmd) = opts.prefill.as_deref() {
         if wait_prompt && !reused {
             wait_for_shell_prompt(&herdr, &pane_id);
@@ -191,6 +349,12 @@ fn resolve_socket(ctx: &Ctx, project: &Project, flags: &SessionFlags) -> Result<
     Ok(paths::resolve_session(flags, ctx.env)?.socket)
 }
 
+fn pane_in_space(pane: &crate::core::Pane, space_id: &str) -> bool {
+    pane.workspace_id == space_id
+        || (pane.workspace_id.is_empty()
+            && pane.tokens.get(L_APP_SPACE).map(String::as_str) == Some(space_id))
+}
+
 /// Finds a live project shell pane inside `space_id` matching `slug` and `tab_name`.
 fn find_existing_shell_pane(
     herdr: &Core,
@@ -200,10 +364,7 @@ fn find_existing_shell_pane(
 ) -> Option<crate::core::Pane> {
     let panes = herdr.pane_list().ok()?;
     panes.into_iter().find(|p| {
-        let in_space = p.workspace_id == space_id
-            || (p.workspace_id.is_empty()
-                && p.tokens.get(L_APP_SPACE).map(String::as_str) == Some(space_id));
-        in_space
+        pane_in_space(p, space_id)
             && is_shell_pane(p)
             && p.tokens.get(PROJECT_TOKEN).map(String::as_str) == Some(slug)
             && p.tokens.get(L_TAB_LABEL).map(String::as_str) == Some(tab_name)
@@ -679,5 +840,225 @@ mod tests {
 
         assert_eq!(app.spaces.borrow().len(), 1);
         assert_eq!(core.terminals.borrow().len(), 3);
+    }
+
+    #[test]
+    fn cli_parses_shell_close_subcommand_and_flags() {
+        // `hp shell close <slug> --name <tab>`
+        let m = crate::cli::command()
+            .try_get_matches_from(["hp", "shell", "close", "demo", "--name", "dev", "--json", "--session", "s1"])
+            .expect("hp shell close --name parses");
+        let shell = m.subcommand_matches("shell").expect("shell subcommand");
+        let close = shell.subcommand_matches("close").expect("close subcommand");
+        assert_eq!(close.get_one::<String>("slug").map(String::as_str), Some("demo"));
+        assert_eq!(close.get_one::<String>("name").map(String::as_str), Some("dev"));
+        assert!(!close.get_flag("all"));
+        assert!(close.get_flag("json"));
+        assert_eq!(close.get_one::<String>("session").map(String::as_str), Some("s1"));
+
+        // `hp shell close <slug> --all`
+        let m = crate::cli::command()
+            .try_get_matches_from(["hp", "shell", "close", "demo", "--all"])
+            .expect("hp shell close --all parses");
+        let close = m.subcommand_matches("shell").unwrap().subcommand_matches("close").unwrap();
+        assert_eq!(close.get_one::<String>("slug").map(String::as_str), Some("demo"));
+        assert_eq!(close.get_one::<String>("name"), None);
+        assert!(close.get_flag("all"));
+
+        // Must require either --name or --all, and reject both together.
+        assert!(crate::cli::command().try_get_matches_from(["hp", "shell", "close", "demo"]).is_err());
+        assert!(
+            crate::cli::command()
+                .try_get_matches_from(["hp", "shell", "close", "demo", "--name", "dev", "--all"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn wrap_run_command_auto_exits_on_clean_sigint_sigterm_and_keeps_prefill_unwrapped() {
+        assert_eq!(
+            wrap_run_command("FOO=1 npm run dev | tee out.log && echo ok; true\n"),
+            "( FOO=1 npm run dev | tee out.log && echo ok; true ); __hp_rc=$?; case $__hp_rc in 0|130|143) exit 0;; esac"
+        );
+        assert_eq!(wrap_run_command(""), "");
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let proj = project::create(&root, "demo", vec![]).unwrap();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        let env = Env::for_test(dir.path(), &[]);
+        let ctx = test_ctx(&root, &config, &env, &app);
+
+        let run_res = open_with(
+            &ctx,
+            &proj.slug,
+            &ShellOptions {
+                name: "dev".into(),
+                run: Some("PORT=3000 npm run dev".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let expected_wrapped = "( PORT=3000 npm run dev ); __hp_rc=$?; case $__hp_rc in 0|130|143) exit 0;; esac";
+        assert!(
+            core.calls
+                .borrow()
+                .iter()
+                .any(|c| c.contains("send") && c.contains(&run_res.pane_id) && c.contains(expected_wrapped)),
+            "--run must wrap command with case auto-exit on 0|130|143, got: {:?}",
+            core.calls.borrow()
+        );
+
+        let prefill_res = open_with(
+            &ctx,
+            &proj.slug,
+            &ShellOptions {
+                name: "sudo".into(),
+                prefill: Some("sudo whoami".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            core.prefilled.borrow().as_slice(),
+            &[(prefill_res.pane_id, "sudo whoami".to_string())],
+            "--prefill must remain unwrapped"
+        );
+    }
+
+    #[test]
+    fn close_by_name_closes_only_target_tab_and_keeps_other_tabs_in_shells() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let p1 = project::create(&root, "alpha", vec![]).unwrap();
+        let p2 = project::create(&root, "beta", vec![]).unwrap();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        let env = Env::for_test(dir.path(), &[]);
+        let ctx = test_ctx(&root, &config, &env, &app);
+
+        let a_dev = open_with(&ctx, &p1.slug, &ShellOptions { name: "dev".into(), ..Default::default() }, false).unwrap();
+        let a_logs = open_with(&ctx, &p1.slug, &ShellOptions { name: "logs".into(), ..Default::default() }, false).unwrap();
+        let b_dev = open_with(&ctx, &p2.slug, &ShellOptions { name: "dev".into(), ..Default::default() }, false).unwrap();
+
+        let res = close_with(
+            &ctx,
+            &p1.slug,
+            &ShellCloseOptions { name: Some("dev".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(res.slug, "alpha");
+        assert_eq!(res.space_id.as_deref(), Some(a_dev.space_id.as_str()));
+        assert!(!res.space_closed, "Shells Space must stay open while other tabs remain");
+        assert_eq!(
+            res.closed,
+            vec![ClosedShell {
+                tab_name: "alpha:dev".into(),
+                tab_id: a_dev.tab_id,
+                pane_id: a_dev.pane_id.clone(),
+            }]
+        );
+        assert_eq!(app.spaces.borrow().len(), 1, "Shells Space still exists");
+        let remaining_ids: Vec<String> = core.terminals.borrow().iter().map(|t| t.address.clone()).collect();
+        assert_eq!(remaining_ids, vec![a_logs.pane_id, b_dev.pane_id]);
+    }
+
+    #[test]
+    fn close_last_tab_by_name_or_all_also_closes_shells_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let p1 = project::create(&root, "alpha", vec![]).unwrap();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        let env = Env::for_test(dir.path(), &[]);
+        let ctx = test_ctx(&root, &config, &env, &app);
+
+        // Case 1: closing the last tab via --name closes "Shells" Space too.
+        let solo = open_with(&ctx, &p1.slug, &ShellOptions { name: "dev".into(), ..Default::default() }, false).unwrap();
+        let res = close_with(
+            &ctx,
+            &p1.slug,
+            &ShellCloseOptions { name: Some("dev".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(res.closed.len(), 1);
+        assert_eq!(res.closed[0].pane_id, solo.pane_id);
+        assert!(res.space_closed, "closing last tab via --name must close Shells Space");
+        assert!(app.spaces.borrow().is_empty(), "Shells Space must be removed");
+        assert!(core.terminals.borrow().is_empty());
+
+        // Case 2: closing multiple tabs via --all when none remain also closes "Shells" Space.
+        let one = open_with(&ctx, &p1.slug, &ShellOptions { name: "api".into(), ..Default::default() }, false).unwrap();
+        let two = open_with(&ctx, &p1.slug, &ShellOptions { name: "web".into(), ..Default::default() }, false).unwrap();
+        assert_eq!(app.spaces.borrow().len(), 1);
+        let res_all = close_with(
+            &ctx,
+            &p1.slug,
+            &ShellCloseOptions { all: true, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(res_all.closed.len(), 2);
+        let closed_panes: Vec<&str> = res_all.closed.iter().map(|c| c.pane_id.as_str()).collect();
+        assert!(closed_panes.contains(&one.pane_id.as_str()));
+        assert!(closed_panes.contains(&two.pane_id.as_str()));
+        assert!(res_all.space_closed, "closing all remaining tabs via --all must close Shells Space");
+        assert!(app.spaces.borrow().is_empty(), "Shells Space must be removed");
+        assert!(core.terminals.borrow().is_empty());
+    }
+
+    #[test]
+    fn close_when_no_matching_tab_exists_succeeds_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let p1 = project::create(&root, "alpha", vec![]).unwrap();
+        let p2 = project::create(&root, "beta", vec![]).unwrap();
+
+        let core = FakeCore::new();
+        let app = FakeApp::new(&core);
+        let env = Env::for_test(dir.path(), &[]);
+        let ctx = test_ctx(&root, &config, &env, &app);
+
+        // No "Shells" Space exists yet.
+        let no_space = close_with(
+            &ctx,
+            &p1.slug,
+            &ShellCloseOptions { name: Some("dev".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert!(no_space.closed.is_empty());
+        assert_eq!(no_space.space_id, None);
+        assert!(!no_space.space_closed);
+
+        // "Shells" Space exists with another project's tab -> closing alpha succeeds cleanly and leaves beta untouched.
+        let beta = open_with(&ctx, &p2.slug, &ShellOptions { name: "dev".into(), ..Default::default() }, false).unwrap();
+        let no_match = close_with(
+            &ctx,
+            &p1.slug,
+            &ShellCloseOptions { all: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(no_match.closed.is_empty());
+        assert_eq!(no_match.space_id.as_deref(), Some(beta.space_id.as_str()));
+        assert!(!no_match.space_closed);
+        assert_eq!(core.terminals.borrow().len(), 1);
+        assert_eq!(app.spaces.borrow().len(), 1);
     }
 }

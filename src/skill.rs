@@ -52,6 +52,7 @@ const REQUIRED_COMMAND_FLAGS: &[(&str, &str)] = &[
     ("lane send", "--open"),
     ("shell", "--run"),
     ("shell", "--prefill"),
+    ("shell close", "--all"),
 ];
 
 /// Checks `cmd` (the `clap::Command` tree) against `skill_text` and returns
@@ -85,7 +86,9 @@ fn walk_command(cmd: &Command, path: &str, skill_text: &str, missing: &mut Vec<S
             let child_path = format!("{path} {}", child.get_name());
             walk_command(child, &child_path, skill_text, missing);
         }
-        return;
+        if !cmd.is_args_conflicts_with_subcommands_set() {
+            return;
+        }
     }
 
     // Leaf command: collect the text windows in `skill_text` that mention this
