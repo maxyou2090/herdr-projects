@@ -678,6 +678,17 @@ impl<'a> FakeApp<'a> {
                     None => fail("not_found", &format!("no space {id}")),
                 }
             }
+            ["do", "space.close", rest @ ..] => {
+                let id = flag(rest, "--id");
+                if !id.is_empty() {
+                    self.spaces.borrow_mut().retain(|(space, _)| space != &id);
+                    self.core
+                        .terminals
+                        .borrow_mut()
+                        .retain(|t| t.labels.get("herdr.space").map(String::as_str) != Some(id.as_str()));
+                }
+                ok("{}")
+            }
             ["do", "tab.close", rest @ ..] => {
                 let id = flag(rest, "--id");
                 if !id.is_empty() {

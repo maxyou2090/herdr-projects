@@ -250,13 +250,17 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
-    /// Open a project-tagged shell tab in the shared "Shells" Space
+    /// Open or close a project-tagged shell tab in the shared "Shells" Space
+    #[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
     Shell {
+        #[command(subcommand)]
+        command: Option<ShellCommand>,
         /// Registered project slug
-        slug: String,
+        #[arg(required = true)]
+        slug: Option<String>,
         /// Short tab name (displayed as `<slug>:<name>`)
-        #[arg(long, value_name = "TAB_NAME")]
-        name: String,
+        #[arg(long, value_name = "TAB_NAME", required = true)]
+        name: Option<String>,
         /// Working directory (default: project's canonical folder)
         #[arg(long, value_name = "DIR")]
         cwd: Option<PathBuf>,
@@ -279,6 +283,26 @@ enum Command {
     Ticker {
         #[command(subcommand)]
         command: TickerCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ShellCommand {
+    /// Close live project shell tab(s) in the shared "Shells" Space
+    Close {
+        /// Registered project slug
+        slug: String,
+        /// Close only the named shell tab (`<slug>:<name>`)
+        #[arg(long, value_name = "TAB_NAME", conflicts_with = "all", required_unless_present = "all")]
+        name: Option<String>,
+        /// Close all live shell tabs belonging to this project
+        #[arg(long, conflicts_with = "name", required_unless_present = "name")]
+        all: bool,
+        /// Emit machine-readable JSON metadata
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        session: SessionArgs,
     },
 }
 
@@ -1376,19 +1400,31 @@ pub fn run() -> Result<()> {
             }
         }
         Command::Set { slug, key, value } => crate::settings::set(&ctx, &slug, &key, &value),
-        Command::Shell { slug, name, cwd, run, prefill, focus, json, session } => crate::shell::run(
-            &ctx,
-            &slug,
-            &crate::shell::ShellOptions {
-                name,
-                cwd,
-                run,
-                prefill,
-                focus,
-                json,
-                session: session.into(),
-            },
-        ),
+        Command::Shell { command, slug, name, cwd, run, prefill, focus, json, session } => match command {
+            Some(ShellCommand::Close { slug, name, all, json, session }) => crate::shell::close(
+                &ctx,
+                &slug,
+                &crate::shell::ShellCloseOptions {
+                    name,
+                    all,
+                    json,
+                    session: session.into(),
+                },
+            ),
+            None => crate::shell::run(
+                &ctx,
+                slug.as_deref().unwrap_or_default(),
+                &crate::shell::ShellOptions {
+                    name: name.unwrap_or_default(),
+                    cwd,
+                    run,
+                    prefill,
+                    focus,
+                    json,
+                    session: session.into(),
+                },
+            ),
+        },
         Command::OpenFile { path } => crate::settings::open_file(&ctx, &path),
         Command::OpenUrl { url } => {
             if !url.starts_with("https://") {

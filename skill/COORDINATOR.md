@@ -167,6 +167,7 @@ Projects are either in use or deleted — no pause/archive states exist. Closing
 Use `hp shell <slug> --name <tab> [--run "<cmd>" | --prefill "<cmd>"]` to open a project-tagged shell tab (`<slug>:<tab>`) in the shared `Shells` Space:
 - **Long-running local services** (dev servers, watchers, tunnels): pass `--run "<cmd>"` (runs visibly without stealing focus).
 - **Human-executed, privileged or destructive commands** (`sudo`, interactive logins, destructive actions): pass `--prefill "<cmd>" --focus` (prefills without pressing Enter so the user inspects and submits).
+- **Stopping shell services:** run `hp shell close <slug> --name <tab>` (or `--all`) to close live shell tab(s) and auto-close the `Shells` Space if empty.
 
 ## Never without the user asking in chat
 
