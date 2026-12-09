@@ -3277,7 +3277,11 @@ fn resolve_after_copy(ctx: &Ctx, project: &Project, t: &Thread, reason: &str, me
         ),
         _ => format!("resolved ({reason})"),
     };
-    let archived = inbox::done_for_thread(project, &t.id, &started)?;
+    let archived = if reason == "auto-nopr" {
+        inbox::done_for_thread_preserving_new_report(project, &t.id, &started)?
+    } else {
+        inbox::done_for_thread(project, &t.id, &started)?
+    };
     let mut notes = cleaned.notes;
     if reason == "merged" && t.status == Status::Open && cleaned.stray.is_none() {
         for title in crate::tasks::done_by_thread(project, &t.id).unwrap_or_default() {
@@ -6047,6 +6051,80 @@ mod tests {
         assert!(branch_exists(&repo, "hp/demo/t-0001-test"), "the branch git would not delete stays");
         assert_eq!(pass.branches.len(), 1, "{:#?}", pass.branches);
         assert!(pass.branches[0].contains("warning: kept the empty branch hp/demo/t-0001-test"), "{}", pass.branches[0]);
+    }
+
+    /// `auto_resolve_nopr` resolves a report-only local thread while keeping
+    /// any unread `new report` inbox item for the coordinator, and still
+    /// archives transient thread-state items (waiting on you, idle without
+    /// report, agent error).
+    #[test]
+    fn auto_resolve_nopr_preserves_unread_new_report_item_and_archives_transient_items() {
+        let nopr = nopr_project(crate::project::NoprWindow::Minutes(15));
+        let project = &nopr.project;
+        let mut state = State::default();
+        let t = nopr.idle_thread("2026-11-23T10:00:00Z");
+
+        let write_raw = |id: &str, kind: &str, event: &str, summary: &str| {
+            let item = inbox::Item {
+                id: id.to_string(),
+                kind: kind.to_string(),
+                subject: t.id.clone(),
+                created: "2026-11-23T10:00:00Z".to_string(),
+                summary: summary.to_string(),
+                event: event.to_string(),
+                ..Default::default()
+            };
+            let text = format!("+++\n{}+++\n", toml::to_string(&item).unwrap());
+            std::fs::create_dir_all(project.dir().join("inbox")).unwrap();
+            std::fs::write(project.dir().join("inbox").join(format!("{id}.md")), text).unwrap();
+        };
+
+        let new_report_by_event = "20261123T100001Z-thread-state-t-0001-1";
+        let new_report_by_summary = "20261123T100002Z-thread-state-t-0001-2";
+        let waiting_item = "20261123T100003Z-thread-state-t-0001-3";
+        let idle_item = "20261123T100004Z-thread-state-t-0001-4";
+        let error_item = "20261123T100005Z-thread-state-t-0001-5";
+
+        write_raw(
+            new_report_by_event,
+            "thread-state",
+            "new report",
+            &format!("{} \"smoke\" has a new report: threads/{}.md", t.id, t.id),
+        );
+        write_raw(
+            new_report_by_summary,
+            "thread-state",
+            "",
+            &format!("{} \"smoke\" has a new report: threads/{}.md", t.id, t.id),
+        );
+        write_raw(waiting_item, "thread-state", "waiting on you", "waiting on you");
+        write_raw(idle_item, "thread-state", "idle without report", "idle without report");
+        write_raw(error_item, "thread-state", "agent error", "agent error");
+
+        let pass = nopr.tick(&mut state, "2026-11-23T10:30:00Z");
+        assert_eq!(pass.resolved, [t.id.clone()], "{:#?}", pass.errors);
+        assert!(pass.errors.is_empty(), "{:#?}", pass.errors);
+        assert_eq!(thread::load(project, &t.id).unwrap().status, Status::Resolved);
+
+        let remaining_ids: BTreeSet<String> = inbox::unhandled(project).into_iter().map(|i| i.id).collect();
+        assert!(remaining_ids.contains(new_report_by_event), "unread new report item (event) must stay: {remaining_ids:?}");
+        assert!(remaining_ids.contains(new_report_by_summary), "unread new report item (summary) must stay: {remaining_ids:?}");
+        assert!(!remaining_ids.contains(waiting_item), "waiting item must be archived");
+        assert!(!remaining_ids.contains(idle_item), "idle-without-report item must be archived");
+        assert!(!remaining_ids.contains(error_item), "agent-error item must be archived");
+
+        let archived_ids: BTreeSet<String> = inbox::done_items(project).into_iter().map(|i| i.id).collect();
+        assert!(archived_ids.contains(waiting_item));
+        assert!(archived_ids.contains(idle_item));
+        assert!(archived_ids.contains(error_item));
+        assert!(!archived_ids.contains(new_report_by_event));
+        assert!(!archived_ids.contains(new_report_by_summary));
+
+        let resolved_item = inbox::unhandled(project)
+            .into_iter()
+            .find(|i| i.subject == t.id && i.event == "resolved")
+            .expect("auto-nopr resolved item is still written");
+        assert!(resolved_item.summary.contains("archived 3 pending item(s)"), "{}", resolved_item.summary);
     }
 
     /// Off is the default and the whole promise of "nothing changes": no

@@ -278,12 +278,32 @@ pub fn lane_of_thread(project: &Project, id: &str) -> String {
 /// resolved describes a thread that no longer exists.
 pub const THREAD_SUBJECT_KINDS: [&str; 3] = ["thread-state", "pr", "thread-error"];
 
+/// Whether an inbox item is a `thread-state` alert announcing a new report.
+pub fn is_new_report_item(item: &Item) -> bool {
+    item.kind == "thread-state" && (item.event == "new report" || item.summary.contains("has a new report:"))
+}
+
 /// Moves the items about one thread to `inbox/done/`: the ones an event about
 /// it left behind, which nobody can act on once the thread is resolved.
 /// `created_before` is the instant the resolve started, so an item this same
 /// resolve writes afterwards (`resolved`, a PR found at resolve) stays in the
 /// inbox with its usual meaning. Returns how many moved.
 pub fn done_for_thread(project: &Project, subject: &str, created_before: &str) -> Result<usize> {
+    done_for_thread_with(project, subject, created_before, |_| true)
+}
+
+/// Moves transient items about one thread to `inbox/done/`, while preserving
+/// any unhandled `new report` `thread-state` item. Used by `auto_resolve_nopr`
+/// so auto-closing a report-only thread does not silently swallow an unread
+/// report alert before the coordinator reads it.
+pub fn done_for_thread_preserving_new_report(project: &Project, subject: &str, created_before: &str) -> Result<usize> {
+    done_for_thread_with(project, subject, created_before, |item| !is_new_report_item(item))
+}
+
+fn done_for_thread_with<F>(project: &Project, subject: &str, created_before: &str, should_archive: F) -> Result<usize>
+where
+    F: Fn(&Item) -> bool,
+{
     let before = created_before.parse::<jiff::Timestamp>().ok();
     let ids: Vec<String> = unhandled(project)
         .into_iter()
@@ -294,6 +314,7 @@ pub fn done_for_thread(project: &Project, subject: &str, created_before: &str) -
             // alone: archiving the wrong event is worse than a stale item.
             _ => false,
         })
+        .filter(|item| should_archive(item))
         .map(|item| item.id)
         .collect();
     if ids.is_empty() {
