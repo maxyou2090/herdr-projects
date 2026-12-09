@@ -303,3 +303,35 @@ pub fn is_model_name(value: &str) -> bool {
         && !value.starts_with('-')
         && value.chars().all(|c| c.is_ascii_alphanumeric() || "._-/:@+[]".contains(c))
 }
+
+/// Whether `value` is a canonical 36-character RFC 4122 / RFC 9562 UUID
+/// (`8-4-4-4-12` ASCII hex digits separated by `-`).
+pub fn is_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        let dash = matches!(i, 8 | 13 | 18 | 23);
+        if dash {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `value` is a canonical UUIDv4 (version nibble `'4'`, RFC 4122
+/// variant nibble `'8'|'9'|'a'|'b'`), which is the format `agy` generates for
+/// conversations. Rejects `hp-*` minted ids, paths, non-UUID strings, and
+/// `pi`'s UUIDv7 session ids (`xxxxxxxx-xxxx-7xxx-...`).
+pub fn is_agy_session_id(value: &str) -> bool {
+    if !is_uuid(value) {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    bytes[14] == b'4' && matches!(bytes[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
+}
