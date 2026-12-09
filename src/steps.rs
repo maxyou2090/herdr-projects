@@ -101,9 +101,6 @@ pub const PR_INTERVAL_SECS: i64 = 300;
 /// Maximum deterministic per-project jitter added to [`PR_INTERVAL_SECS`] so
 /// projects do not all poll `gh` in the same ticker round.
 pub const PR_JITTER_SECS: i64 = 120;
-/// Minimum interval between routine `spaces::close_empty` scans when the
-/// project's open thread count has not changed and nothing was closed last time.
-pub const SPACE_CHECK_INTERVAL_SECS: i64 = 300;
 /// Minimum interval between `inbox::prune_done` sweeps per project (1 hour).
 pub const INBOX_PRUNE_INTERVAL_SECS: i64 = 3600;
 /// A merged thread whose agent is not busy, reports no progress and wrote no
@@ -1454,26 +1451,6 @@ pub struct NetScreenCheck {
     pub is_network_error: bool,
 }
 
-/// Per-project throttle state for `spaces::close_empty`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpaceCheck {
-    pub open_count: usize,
-    pub last_closed: bool,
-    pub checked_at: jiff::Timestamp,
-}
-
-/// Whether `spaces::close_empty` should run a full scan for a project on this
-/// tick: on first sight, whenever the open thread count changed, whenever the
-/// previous check closed a Space, or after [`SPACE_CHECK_INTERVAL_SECS`].
-pub fn should_check_empty_spaces(prev: Option<SpaceCheck>, open_count: usize, now: jiff::Timestamp) -> bool {
-    let Some(prev) = prev else {
-        return true;
-    };
-    prev.open_count != open_count
-        || prev.last_closed
-        || now.as_second() - prev.checked_at.as_second() >= SPACE_CHECK_INTERVAL_SECS
-}
-
 /// Whether `inbox::prune_done` should run for a project on this tick.
 pub fn should_prune_inbox_done(last: Option<jiff::Timestamp>, now: jiff::Timestamp) -> bool {
     last.is_none_or(|then| now.as_second() - then.as_second() >= INBOX_PRUNE_INTERVAL_SECS)
@@ -1506,8 +1483,6 @@ pub struct Memory {
     /// `"{slug}\0{thread_id}"` or `"{slug}\0coord:{pane_id}"` -> last
     /// transient-network-error screen check for quiet `idle`/`done` panes.
     pub network_screen: std::collections::HashMap<String, NetScreenCheck>,
-    /// project slug -> last `spaces::close_empty` check state.
-    pub space_checks: std::collections::HashMap<String, SpaceCheck>,
     /// project slug -> last `inbox::prune_done` timestamp.
     pub last_inbox_prune: std::collections::HashMap<String, jiff::Timestamp>,
     /// `"{slug}\0{thread_id}"` -> backoff state for failed headless-thread attach attempts.
@@ -1527,7 +1502,6 @@ impl Memory {
             open_own_prs: Default::default(),
             stuck_screen: Default::default(),
             network_screen: Default::default(),
-            space_checks: Default::default(),
             last_inbox_prune: Default::default(),
             headless_attach: Default::default(),
         }
@@ -5798,15 +5772,8 @@ mod tests {
     }
 
     #[test]
-    fn space_check_and_inbox_prune_throttling() {
+    fn inbox_prune_throttling() {
         let t0 = at("2026-11-23T10:00:00Z");
-        assert!(should_check_empty_spaces(None, 2, t0));
-        let prev = SpaceCheck { open_count: 2, last_closed: false, checked_at: t0 };
-        assert!(!should_check_empty_spaces(Some(prev), 2, at("2026-11-23T10:02:00Z")));
-        assert!(should_check_empty_spaces(Some(prev), 1, at("2026-11-23T10:02:00Z")), "open count changed");
-        assert!(should_check_empty_spaces(Some(SpaceCheck { last_closed: true, ..prev }), 2, at("2026-11-23T10:00:15Z")), "closed last time");
-        assert!(should_check_empty_spaces(Some(prev), 2, at("2026-11-23T10:05:00Z")), "5 minutes elapsed");
-
         assert!(should_prune_inbox_done(None, t0));
         assert!(!should_prune_inbox_done(Some(t0), at("2026-11-23T10:59:59Z")));
         assert!(should_prune_inbox_done(Some(t0), at("2026-11-23T11:00:00Z")));

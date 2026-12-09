@@ -554,4 +554,70 @@ mod tests {
         remove(&ctx, &project, &matching, &mut sessions).unwrap();
         assert_eq!(runner.count("branch -D"), 1);
     }
+
+    #[test]
+    fn sweep_finds_and_closes_empty_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let project = crate::project::create(&root, "rexa", vec![]).unwrap();
+        let home_dir = project.canonical_dir().to_string_lossy().into_owned();
+
+        let core = crate::fake_hc::FakeCore::new();
+        let app = crate::fake_hc::FakeApp::new(&core);
+        let threads_label = crate::labels::threads_space_label(&project.display_name());
+        let home_space = app.shown_space(&project.display_name());
+        let empty_thread_space = app.shown_space(&threads_label);
+        let coord = core.terminal(
+            "hpc-rexa",
+            &home_dir,
+            &[
+                (crate::core::L_APP_SPACE, home_space.as_str()),
+                ("hp_ws", home_space.as_str()),
+                (crate::core::L_WS_LABEL, project.display_name().as_str()),
+            ],
+        );
+        let thread_dir = project.dir().join("threads/t-0001").to_string_lossy().into_owned();
+        core.terminal(
+            "t-idle",
+            &thread_dir,
+            &[
+                (crate::core::L_APP_SPACE, empty_thread_space.as_str()),
+                ("hp_ws", empty_thread_space.as_str()),
+                (crate::core::L_WS_LABEL, threads_label.as_str()),
+            ],
+        );
+
+        project
+            .update_coordinator(|c| {
+                c.socket = String::new();
+                c.workspace_id = home_space.clone();
+                c.pane_id = coord.name.clone();
+                c.cwd = home_dir.clone();
+            })
+            .unwrap();
+
+        thread::allocate(&project, |t| {
+            t.title = "Resolved".into();
+            t.kind = Kind::Local;
+            t.status = Status::Resolved;
+            t.workspace_id = empty_thread_space.clone();
+        })
+        .unwrap();
+
+        let env = crate::paths::Env::for_test(dir.path(), &[]);
+        let ctx = Ctx { env: &env, root, config_dir: dir.path().join("cfg"), runner: &app, detached_ticker: false };
+        let mut sessions = threads::SessionCache::new();
+        let orphans = find_with_cache(&ctx, &project, &mut sessions);
+        let space_orphan = orphans
+            .iter()
+            .find(|o| matches!(o, Orphan::Space(s) if s.id == empty_thread_space))
+            .expect("sweep must detect and list empty Spaces");
+
+        remove(&ctx, &project, space_orphan, &mut sessions).unwrap();
+        let herdr = crate::core::Core::new("hc", "", &app);
+        assert!(
+            !herdr.workspace_list().unwrap().iter().any(|w| w.workspace_id == empty_thread_space),
+            "confirmed sweep removal must close the empty Space via spaces::close_one"
+        );
+    }
 }

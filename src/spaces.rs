@@ -37,7 +37,7 @@ pub struct Space {
 /// which is what keeps the Space it was made
 /// in from being judged empty before `open` has written its record.
 ///
-/// Takes no lock: [`close_empty`] takes it around this call and the close, and
+/// Takes no lock: [`close_one`] takes it around this call and the close, and
 /// `hp sweep` reads without one.
 pub fn empty(ctx: &Ctx, project: &Project, herdr: &Core) -> Vec<Space> {
     let mut threads = ThreadCache::new();
@@ -196,68 +196,11 @@ fn forget(project: &Project, id: &str) {
     }
 }
 
-/// Outcome of [`close_empty_with`]: how many Spaces were closed and any errors.
-#[derive(Debug, Default)]
-pub struct CloseOutcome {
-    pub closed: usize,
-    pub errors: Vec<anyhow::Error>,
-}
-
-/// Closes `project`'s empty Spaces, one inbox item each. A Space kept because
-/// something is busy is retried on a later tick, silently.
-///
-/// The listings, the judgement and the closes are one step, under the project
-/// lock: a `thread start` holds the same lock from its Space lookup to the
-/// record that names its pane, so a tick cannot judge a Space on a snapshot
-/// older than a placement and then close it under the new tab (2026-11-20,
-/// `docs/thread-space.md` §5). The lock is the cost of that: three `hc` listings
-/// (about 0.6s here) are held while a placement waits.
-pub fn close_empty(ctx: &Ctx, project: &Project, herdr: &Core) -> Vec<anyhow::Error> {
-    let mut threads = ThreadCache::new();
-    close_empty_with(ctx, project, herdr, &mut threads).errors
-}
-
-pub fn close_empty_with(ctx: &Ctx, project: &Project, herdr: &Core, threads: &mut ThreadCache) -> CloseOutcome {
-    let mut errors = Vec::new();
-    let mut closed: Vec<Space> = Vec::new();
-    {
-        let _lock = match project.lock() {
-            Ok(lock) => lock,
-            Err(error) => {
-                errors.push(error);
-                return CloseOutcome { closed: 0, errors };
-            }
-        };
-        // Invalidate only the current project's cached threads under
-        // `project.lock()` so a `thread start` that landed before we acquired
-        // the lock is never missed, while reusing the caller's `ThreadCache`
-        // for all other projects.
-        threads.invalidate(&project.slug);
-        for space in empty_with(ctx, project, herdr, threads) {
-            match close(herdr, &space) {
-                Ok(()) => {
-                    forget(project, &space.id);
-                    threads.invalidate(&project.slug);
-                    closed.push(space);
-                }
-                Err(error) if error.code == "workspace_group_close_required" => {}
-                Err(error) => errors.push(anyhow::anyhow!("could not close empty Space {}: {error}", space.id)),
-            }
-        }
-    }
-    let closed_count = closed.len();
-    // The items go out after the lock is released: `inbox::write` takes it too.
-    for space in closed {
-        errors.extend(crate::inbox::write(project, "space", &space.id, "closed empty Space", &format!("closed empty Space {} ({})", space.label, space.id), "").err());
-    }
-    CloseOutcome { closed: closed_count, errors }
-}
-
 /// Closes the Space at `id` when it is still empty **now**, under the project
 /// lock. `hp sweep` lists its orphans once and removes them after a
 /// confirmation, so its listing can be minutes old by the time one is removed;
-/// this is the same judgement the tick makes, made again at the close. Says
-/// whether it closed it. No inbox item: `sweep` prints its own line.
+/// this re-checks emptiness under the lock before closing. Says whether it
+/// closed it. No inbox item: `sweep` prints its own line.
 pub fn close_one(ctx: &Ctx, project: &Project, herdr: &Core, id: &str) -> anyhow::Result<bool> {
     let _lock = project.lock()?;
     let Some(space) = empty(ctx, project, herdr).into_iter().find(|space| space.id == id) else {
@@ -758,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn close_empty_with_ignores_stale_thread_cache_and_keeps_new_thread_space() {
+    fn empty_with_ignores_stale_thread_cache_and_keeps_new_thread_space() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         let project = project::create(&root, "rexa", vec![]).unwrap();
@@ -810,8 +753,8 @@ mod tests {
             detached_ticker: false,
         };
         let herdr = Core::new("hc", "", &app);
-        let outcome = close_empty_with(&ctx, &project, &herdr, &mut stale_cache);
-        assert_eq!(outcome.closed, 0, "must not close Space used by newly started thread on disk");
+        let found = empty_with(&ctx, &project, &herdr, &mut stale_cache);
+        assert!(found.is_empty(), "must not report Space used by newly started thread on disk as empty: {found:?}");
         assert!(app.spaces.borrow().iter().any(|(id, _)| id == &thread_space));
     }
 
