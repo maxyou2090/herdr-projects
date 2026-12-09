@@ -32,6 +32,8 @@ mod agent_state;
 #[allow(dead_code)]
 #[path = "harness.rs"]
 mod harness;
+#[path = "osc7577.rs"]
+mod osc7577;
 #[allow(dead_code)]
 #[path = "prompt_box.rs"]
 mod prompt_box;
@@ -54,6 +56,10 @@ const READ_TIMEOUT_MS: u64 = 2_000;
 /// watching and only waits: half a minute of "cannot see this pane" is a pane
 /// that stays unseen for this turn.
 const MISSES_BEFORE_GIVING_UP: u32 = 15;
+
+/// Poll interval while waiting for a newly launched `agy` conversation to
+/// mirror its UUIDv4 into the terminal's `hp_session` label.
+const AGY_SESSION_POLL_SECS: u64 = 3;
 
 /// Writes one OSC 7501 record straight to the terminal, unbuffered and in a
 /// single write: the agent draws with the same stream, so a record split across
@@ -98,9 +104,9 @@ fn screen(terminal: &str) -> Option<String> {
     screen_with(&hc_bin(), terminal)
 }
 
-fn screen_with(hc: &str, terminal: &str) -> Option<String> {
+fn hc_command_stdout(hc: &str, args: &[&str]) -> Option<Vec<u8>> {
     let mut child = Command::new(hc)
-        .args(["--json", "read", terminal])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -139,7 +145,32 @@ fn screen_with(hc: &str, terminal: &str) -> Option<String> {
     if !status.success() {
         return None;
     }
+    Some(buf)
+}
+
+fn screen_with(hc: &str, terminal: &str) -> Option<String> {
+    let buf = hc_command_stdout(hc, &["--json", "read", terminal])?;
     screen_text(&buf)
+}
+
+fn parse_session_label(stdout: &[u8]) -> Result<Option<String>, ()> {
+    let value: serde_json::Value = serde_json::from_slice(stdout).map_err(|_| ())?;
+    if !value.is_object() {
+        return Err(());
+    }
+    let session = value
+        .get("labels")
+        .and_then(|labels| labels.get("hp_session"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(session)
+}
+
+fn session_label(terminal: &str) -> Result<Option<String>, ()> {
+    let buf = hc_command_stdout(&hc_bin(), &["--json", "get", terminal]).ok_or(())?;
+    parse_session_label(&buf)
 }
 
 /// Parsed reply from `hc --json read`, including optional completeness
@@ -210,6 +241,46 @@ fn watch(child: &mut Child, kind: &str, app: &str) -> std::io::Result<ExitStatus
     }
 }
 
+/// Waits for a freshly started `agy` child (launched without `--conversation`),
+/// polling `hc --json get` until `labels.hp_session` carries a valid `agy`
+/// UUIDv4 and emitting an updated OSC 7577 report with `--conversation <id>`.
+fn wait_with_agy_session(
+    child: &mut Child,
+    base_argv: &[String],
+    reporter: &mut osc7577::Reporter,
+) -> std::io::Result<ExitStatus> {
+    let Some(terminal) = std::env::var("HC_TERMINAL_ID").ok().filter(|id| !id.is_empty()) else {
+        return child.wait();
+    };
+    let mut misses = 0;
+    loop {
+        for _ in 0..(AGY_SESSION_POLL_SECS * 10) {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+        }
+        match session_label(&terminal) {
+            Ok(Some(id)) if harness::is_agy_session_id(&id) => {
+                let updated = osc7577::with_agy_conversation(base_argv, &id);
+                if updated != base_argv {
+                    reporter.emit_set(&updated);
+                }
+                return child.wait();
+            }
+            Ok(_) => {
+                misses = 0;
+            }
+            Err(()) => {
+                misses += 1;
+                if misses >= MISSES_BEFORE_GIVING_UP {
+                    return child.wait();
+                }
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // Before anything is printed: `hp-agent` writes OSC 7501 to the terminal
     // and must leave quietly when that pipe is gone.
@@ -239,10 +310,40 @@ fn main() -> ExitCode {
             return ExitCode::from(127);
         }
     };
+
+    let mut resume = osc7577::Reporter::from_env();
+    let mut resume_argv = osc7577::build_resume_argv(&osc7577::hp_agent_exe(), &args);
+    let is_agy = harness::canonical_kind(&app) == "agy";
+    if is_agy
+        && !osc7577::agy_has_session_flag(&args)
+        && let Ok(env_conv) = std::env::var("ANTIGRAVITY_CONVERSATION_ID")
+        && harness::is_agy_session_id(env_conv.trim())
+    {
+        resume_argv = osc7577::with_agy_conversation(&resume_argv, env_conv.trim());
+    }
+    if let Some(ref mut reporter) = resume {
+        reporter.emit_set(&resume_argv);
+    }
+
+    let watch_agy_session =
+        resume.is_some() && is_agy && !osc7577::agy_has_session_flag(&resume_argv[1..]);
     let status = match watch_kind(&command) {
         Some(kind) => watch(&mut child, &kind, &app),
+        None if watch_agy_session => {
+            wait_with_agy_session(&mut child, &resume_argv, resume.as_mut().unwrap())
+        }
         None => child.wait(),
     };
+
+    // Only clear the OSC 7577 record when the child exited on its own with an
+    // exit code. A child killed by a signal (such as SIGHUP/SIGTERM during
+    // herdr-core shutdown or holder loss) keeps its resume record intact.
+    if let Ok(ref exit) = status
+        && exit.code().is_some()
+        && let Some(ref mut reporter) = resume
+    {
+        reporter.emit_clear();
+    }
 
     match status {
         Ok(status) if status.success() => {
@@ -334,5 +435,21 @@ mod tests {
 
         let text = screen_with(fake_hc.to_str().unwrap(), "t1").expect("large screen should not deadlock");
         assert_eq!(text.len(), 150_000);
+    }
+
+    #[test]
+    fn parse_session_label_reads_hp_session_from_hc_get_json() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let with_label = format!(r#"{{"address":"t1","labels":{{"hp_session":"{id}"}}}}"#);
+        assert_eq!(parse_session_label(with_label.as_bytes()), Ok(Some(id.to_string())));
+
+        let empty_label = br#"{"address":"t1","labels":{"hp_session":"   "}}"#;
+        assert_eq!(parse_session_label(empty_label), Ok(None));
+
+        let no_labels = br#"{"address":"t1"}"#;
+        assert_eq!(parse_session_label(no_labels), Ok(None));
+
+        assert_eq!(parse_session_label(b"not json"), Err(()));
+        assert_eq!(parse_session_label(b"[]"), Err(()));
     }
 }
