@@ -575,20 +575,16 @@ pub struct Core<'a> {
 ///
 /// The view is only as good as its invalidations: a write that changes a pane's
 /// labels patches the entry, and anything that can add, end or re-state a
-/// terminal drops the whole thing ([`forget`]). A caller that must judge on a
-/// fresh listing (the empty-Space sweep, which closes Spaces) asks for one with
-/// [`refresh_if_older`].
+/// terminal drops the whole thing ([`forget`]).
 pub mod view {
     use super::Term;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
-    use std::time::{Duration, Instant};
 
     #[derive(Default)]
     struct Held {
         ids: BTreeMap<String, Vec<String>>,
         terms: BTreeMap<(String, String), Term>,
-        since: Option<Instant>,
     }
 
     thread_local! {
@@ -605,7 +601,7 @@ pub mod view {
 
     /// Starts a pass: an empty view, held until [`end`].
     pub fn begin() {
-        HELD.with(|held| *held.borrow_mut() = Some(Held { since: Some(Instant::now()), ..Held::default() }));
+        HELD.with(|held| *held.borrow_mut() = Some(Held::default()));
     }
 
     /// Ends it: the next read goes to core.
@@ -619,7 +615,6 @@ pub mod view {
         with(|view| {
             view.ids.clear();
             view.terms.clear();
-            view.since = Some(Instant::now());
         });
     }
 
@@ -633,19 +628,6 @@ pub mod view {
             view.terms.retain(|(s, _), term| {
                 s != session || (term.name.as_deref() != Some(pane) && term.address != pane)
             });
-        });
-    }
-
-    /// [`forget`] when the held view is older than `max`: for a caller that
-    /// judges on it (closing Spaces), a listing from the start of a slow pass is
-    /// not good enough.
-    pub fn refresh_if_older(max: Duration) {
-        with(|view| {
-            if view.since.is_some_and(|since| since.elapsed() > max) {
-                view.ids.clear();
-                view.terms.clear();
-                view.since = Some(Instant::now());
-            }
         });
     }
 

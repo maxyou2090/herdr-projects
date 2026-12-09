@@ -168,12 +168,6 @@ impl Timings {
 /// skip it: its time is the one the round line prints.
 const ROUND: &str = "round";
 
-/// How old the held session view may be when the empty-Space sweep judges on
-/// it. A normal round is well under this, so the sweep reads the snapshot the
-/// round started with; a round that ran long (a `gh` call, a copy) drops it and
-/// takes its own before closing anything.
-const VIEW_FRESH: Duration = Duration::from_secs(3);
-
 fn lock_path(root: &Path) -> PathBuf {
     root.join(".ticker.lock")
 }
@@ -2635,8 +2629,7 @@ fn tick_slow(
         Err(error) => errors.push(error.context("archiving items of resolved threads")),
     }
     // Self-healing: attach live headless-fallback (`hpw-*`) open threads into
-    // `herdr-app` once the app window is running again. Runs before
-    // `close_empty_with` so a newly created/reused thread Space is seen as in use.
+    // `herdr-app` once the app window is running again.
     timings.stage(slug, "attach_headless");
     let attached = crate::spaces::attach_headless_threads(
         project,
@@ -2651,25 +2644,12 @@ fn tick_slow(
         log.line(&format!("{}: attached headless thread {} to Space {}", project.slug, item.thread_id, item.space_id));
     }
     errors.extend(attached.errors);
-    // Orphan home Spaces and the thread Space once empty. Throttled to run when
-    // the open thread count changed, the previous check closed a Space, or 5
-    // minutes have elapsed. Refresh the held view at most once per round when
-    // a slow round exceeded `VIEW_FRESH`, so subsequent projects share it.
     let open_ids: std::collections::BTreeSet<String> = thread_cache
         .get(project)
         .iter()
         .filter(|t| matches!(t.status, thread::Status::Open | thread::Status::Starting))
         .map(|t| t.id.clone())
         .collect();
-    if steps::should_check_empty_spaces(memory.space_checks.get(slug).copied(), open_ids.len(), now) {
-        crate::core::view::refresh_if_older(VIEW_FRESH);
-        let outcome = crate::spaces::close_empty_with(ctx, project, &herdr, thread_cache);
-        errors.extend(outcome.errors);
-        memory.space_checks.insert(
-            slug.clone(),
-            steps::SpaceCheck { open_count: open_ids.len(), last_closed: outcome.closed > 0, checked_at: now },
-        );
-    }
     // The home Space's label and the thread Space's follow the project's name
     // without an `open`, sharing one `workspace_list()` call.
     crate::spaces::sync_labels(project, &herdr);
@@ -4431,5 +4411,88 @@ mod tests {
         let reloaded = thread::load(&f.project, &placed.id).unwrap();
         assert_eq!(reloaded.last_group, thread::Group::Working.token());
         assert_ne!(reloaded.state_line, "needs you · pane closed");
+    }
+
+    #[test]
+    fn tick_slow_does_not_auto_close_empty_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let project = project::create(&root, "rexa", vec![]).unwrap();
+        let home_dir = project.canonical_dir().to_string_lossy().into_owned();
+
+        let core = crate::fake_hc::FakeCore::new();
+        let app = crate::fake_hc::FakeApp::new(&core);
+        let threads_label = crate::labels::threads_space_label(&project.display_name());
+        let home_space = app.shown_space(&project.display_name());
+        let empty_thread_space = app.shown_space(&threads_label);
+        let coord = core.terminal(
+            "hpc-rexa",
+            &home_dir,
+            &[
+                (crate::core::L_APP_SPACE, home_space.as_str()),
+                ("hp_ws", home_space.as_str()),
+                (crate::core::L_WS_LABEL, project.display_name().as_str()),
+            ],
+        );
+        let thread_dir = project.dir().join("threads/t-0001").to_string_lossy().into_owned();
+        core.terminal(
+            "t-idle",
+            &thread_dir,
+            &[
+                (crate::core::L_APP_SPACE, empty_thread_space.as_str()),
+                ("hp_ws", empty_thread_space.as_str()),
+                (crate::core::L_WS_LABEL, threads_label.as_str()),
+            ],
+        );
+
+        project
+            .update_coordinator(|c| {
+                c.socket = String::new();
+                c.workspace_id = home_space.clone();
+                c.pane_id = coord.name.clone();
+                c.cwd = home_dir.clone();
+            })
+            .unwrap();
+
+        // A resolved thread pointing at `empty_thread_space` makes it a
+        // candidate empty Space for `spaces::empty`.
+        thread::allocate(&project, |t| {
+            t.title = "Resolved".into();
+            t.kind = thread::Kind::Local;
+            t.status = thread::Status::Resolved;
+            t.workspace_id = empty_thread_space.clone();
+        })
+        .unwrap();
+
+        let env = Env::for_test(dir.path(), &[]);
+        let ctx = Ctx {
+            env: &env,
+            root,
+            config_dir: dir.path().join("cfg"),
+            runner: &app,
+            detached_ticker: false,
+        };
+        let herdr = Core::new("hc", "", &app);
+        let candidates = crate::spaces::empty(&ctx, &project, &herdr);
+        assert!(
+            candidates.iter().any(|s| s.id == empty_thread_space),
+            "precondition: empty thread Space must be detected by spaces::empty: {candidates:?}"
+        );
+
+        let seen = Seen::default();
+        let mut memory = Memory::new(&ctx);
+        let mut thread_cache = steps::ThreadCache::new();
+        let log = Log::at(dir.path().join("tick.log"));
+        let errors = tick_slow(&ctx, &project, &seen, &mut memory, &mut thread_cache, &log, &mut Timings::off());
+        assert!(errors.is_empty(), "unexpected tick_slow errors: {errors:?}");
+
+        assert!(
+            app.spaces.borrow().iter().any(|(id, _)| id == &empty_thread_space),
+            "tick_slow must NOT automatically close candidate empty Spaces"
+        );
+        assert!(
+            !inbox::unhandled(&project).iter().any(|i| i.kind == "space"),
+            "tick_slow must not emit closed-empty-Space inbox items"
+        );
     }
 }

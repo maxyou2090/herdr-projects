@@ -574,9 +574,9 @@ fn place(project: &Project, view: &SessionView, record: &Thread, folder: &Path) 
 
 /// Places a thread's tab and writes where it landed, all under the project
 /// lock: finding the Space, `tab_create`, and the record that names the pane are
-/// one step. `spaces::close_empty` holds the same lock, so a tick can never
-/// judge a Space on a listing taken before this placement finished and then
-/// close it under the new tab (2026-11-20, `docs/thread-space.md` §5).
+/// one step. `close_place` and `spaces::close_one` hold the same lock, so a
+/// Space cannot be judged empty on a listing taken before this placement
+/// finished and closed under the new tab (2026-11-20, `docs/thread-space.md` §5).
 ///
 /// `before_finish` writes the fields a kind records ahead of the tab's ids — a
 /// worktree's branch and path — and is empty for the rest.
@@ -1324,12 +1324,6 @@ pub fn clean(ctx: &Ctx, project: &Project, t: &Thread, options: &Clean) -> Clean
     let mut stray = None;
     if let Some(view) = &view {
         clear_thread_tokens(&view.herdr, t);
-        // A thread's own Space from before the shared one, and an orphan home
-        // Space: closed once nothing uses them. Neither is ever the thread
-        // Space, which `spaces::empty` judges by its panes.
-        for error in crate::spaces::close_empty(ctx, project, &view.herdr) {
-            notes.push(format!("{error:#}"));
-        }
         stray = stray_agent(view, t);
     }
     Cleaned { notes, stray }
@@ -2236,6 +2230,38 @@ mod tests {
         assert!(!world.spaces().iter().any(|w| w.workspace_id == first.workspace_id), "nothing is left in it: {:?}", world.spaces());
     }
 
+    #[test]
+    fn resolve_clean_closes_last_thread_space_but_keeps_unrelated_empty_spaces() {
+        let world = FakeProject::new();
+        let first = start_home(&world, "Research");
+        let home_dir = world.project.canonical_dir().to_string_lossy().into_owned();
+        let home_label = crate::project::home_label(&world.project.read_project_md().unwrap().0.name, &world.project.slug);
+
+        // An orphan home Space with only an idle shell pane: `spaces::empty`
+        // lists it as an orphan, but resolving a thread must NOT close it
+        // automatically (only `close_place` closes the thread's own Space).
+        let orphan_home = "w-orphan-home";
+        world.core.terminal("t-orphan-shell", &home_dir, &[("hp_ws", orphan_home), (crate::core::L_WS_LABEL, home_label.as_str())]);
+
+        let env = crate::paths::Env::for_test(world._home.path(), &[]);
+        let ctx = world.ctx(&env);
+        let herdr = Core::new("hc", "", &world.core);
+        assert!(
+            crate::spaces::empty(&ctx, &world.project, &herdr).iter().any(|s| s.id == orphan_home),
+            "precondition: orphan home Space is detected by spaces::empty"
+        );
+        let record = thread::load(&world.project, &first.id).unwrap();
+        let cleaned = clean(&ctx, &world.project, &record, &Clean { keep_worktree: false, copy_complete: true, merged_head: String::new() });
+
+        assert!(cleaned.notes.iter().any(|n| n == "the Space it was the last thread in was closed"), "{:?}", cleaned.notes);
+        assert!(!world.spaces().iter().any(|w| w.workspace_id == first.workspace_id), "close_place still closes the thread Space");
+        assert!(
+            world.spaces().iter().any(|w| w.workspace_id == orphan_home),
+            "resolve must not auto-close unrelated empty Spaces: {:?}",
+            world.spaces()
+        );
+    }
+
     /// 2026-11-20, law: `thread start` made the Space and its tab at 23:31:42.8,
     /// and at 23:31:44.2 a tick's `spaces::empty` called that Space empty and
     /// closed it, killing the pane and the thread 1.3s after it was placed. The
@@ -2343,11 +2369,12 @@ mod tests {
         assert!(empty.iter().any(|s| s.id == "wnew"), "a closed lane protects nothing: {empty:?}");
     }
 
-    /// The tick's recycle holds the project lock across "list, judge, close",
+    /// `spaces::close_one` holds the project lock across "list, judge, close",
     /// and a placement holds that same lock from its Space lookup to the record
     /// naming its pane (`threads::place_thread`). That is what makes them one
-    /// step: a tick that listed before a placement cannot close after it. Here
-    /// the lock is held by the test, and the close has to wait for it.
+    /// step: an `hp sweep` close cannot judge on a listing taken before a
+    /// placement and close it after. Here the lock is held by the test, and the
+    /// close has to wait for it.
     #[test]
     fn closing_empty_spaces_waits_for_a_placement_that_holds_the_lock() {
         struct NoCommands;
@@ -2370,11 +2397,11 @@ mod tests {
             let ctx = Ctx { env: &env, root: worker_root.clone(), config_dir: worker_root.join("cfg"), runner: &NoCommands, detached_ticker: false };
             let project = Project::load(&worker_root, "demo").unwrap();
             let herdr = Core::new("hc", "", &NoCommands);
-            let _ = done.send(crate::spaces::close_empty(&ctx, &project, &herdr).len());
+            let _ = done.send(crate::spaces::close_one(&ctx, &project, &herdr, "ws-1").unwrap());
         });
         assert!(waiting.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the close waits while the lock is held");
         drop(held);
-        assert_eq!(waiting.recv_timeout(std::time::Duration::from_secs(10)).ok(), Some(0), "and finishes once it is free");
+        assert_eq!(waiting.recv_timeout(std::time::Duration::from_secs(10)).ok(), Some(false), "and finishes once it is free");
         worker.join().unwrap();
     }
 
