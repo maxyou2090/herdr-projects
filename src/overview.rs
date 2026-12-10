@@ -260,9 +260,14 @@ fn cut(summary: &str) -> String {
 
 /// `hp overview --needs-you`: one line per thread that waits on a person — with
 /// the project it belongs to, its title and how long it has waited — and each
-/// project's unhandled inbox items underneath. **Read only**: nothing is marked
-/// seen (that is `context`, which writes), no record is touched, and no project
-/// is opened. `nothing needs you` when every project is quiet.
+/// project's unhandled inbox items underneath. A project that is **not in use**
+/// ([`in_use`]: no live coordinator, no open or starting thread — a closed
+/// Space) contributes no inbox lines: its stale items never nag here, and stay
+/// reachable through `hp overview <slug>`, `hp inbox list`, `hp context <slug>
+/// --peek` and `hp overview --all` (t-0229). A waiting thread always implies a
+/// project in use, so thread lines are never filtered. **Read only**: nothing
+/// is marked seen (that is `context`, which writes), no record is touched, and
+/// no project is opened. `nothing needs you` when every project is quiet.
 ///
 /// One session view serves every project that lives in the same core session,
 /// so ten projects cost two `hc` calls, not twenty. The view is taken from the
@@ -294,7 +299,7 @@ pub fn needs_you_text(ctx: &Ctx, slugs: &[String]) -> Result<String> {
             lines.push((slug.clone(), format!("{}  [{} · {}]  {}  ({})", t.id, row.group.label(), age, t.title, row.note)));
         }
         let items = crate::inbox::unhandled(project);
-        if items.is_empty() {
+        if items.is_empty() || !in_use(ctx, project) {
             continue;
         }
         let oldest = crate::thread::seconds_since(&items[0].created, now);
@@ -334,7 +339,12 @@ pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_
         visible_rows.sort_by_key(|r| (r.group.rank(), r.thread.id.clone()));
 
         let inbox_items = crate::inbox::unhandled(&project);
-        if needs_you && visible_rows.is_empty() && inbox_items.is_empty() {
+        // The needs-you projection hides a project whose only entries are inbox
+        // items and that nothing runs in (no live coordinator, no open or
+        // starting thread): the same rule [`needs_you_text`] applies. A project
+        // with waiting rows is always in use — an open thread is what makes a
+        // project in use — so only the inbox-only case can be hidden.
+        if needs_you && visible_rows.is_empty() && (inbox_items.is_empty() || !in_use(ctx, &project)) {
             continue;
         }
 
@@ -663,14 +673,73 @@ mod tests {
         let world = World::new();
         let my_net = world.project("my-net");
         let ctx = world.ctx("");
+        // Somebody works here (an open thread, nothing waiting on a person), so
+        // the project is in use and its items still count. The not-in-use case
+        // is `needs_you_hides_the_inbox_of_a_project_not_in_use` below.
+        thread_record(&my_net, "后台搬砖", Group::Working, 60);
         crate::inbox::write(&my_net, "pr", "t-0019", "merged", "t-0019: the pull request merged", "").unwrap();
         crate::inbox::write(&my_net, "thread-error", "t-0020", "failed", "t-0020: the agent did not start", "").unwrap();
         let text = needs_you_text(&ctx, &["my-net".to_string()]).unwrap();
         assert!(text.contains("2 unhandled"), "{text}");
         assert!(text.contains("t-0019: the pull request merged"), "what the items are about: {text}");
         assert!(text.contains("t-0020: the agent did not start"), "{text}");
-        // The inbox line is the project's, not a thread's: there is no thread here.
+        // The inbox line is the project's, not a thread's: no thread waits on
+        // a person here.
         assert!(!text.contains("Waiting on you"), "{text}");
+    }
+
+    #[test]
+    fn needs_you_hides_the_inbox_of_a_project_not_in_use() {
+        let world = World::new();
+        let closed = world.project("web-tpl");
+        let law = world.project("law");
+        let ctx = world.ctx("");
+        thread_record(&law, "合同审查", Group::WaitingOnYou, 120);
+        // The shape of a deliberately closed project (t-0226): stale nudge
+        // failures and routine-due items keep arriving, nobody is home.
+        crate::inbox::write(&closed, "coordinator", "lane c-1", "nudge failed", "Lane c-1's coordinator has no terminal to be prompted in", "").unwrap();
+        crate::inbox::write(&closed, "routine", "sweep", "due", "sweep is due", "").unwrap();
+        let text = needs_you_text(&ctx, &["law".to_string(), "web-tpl".to_string()]).unwrap();
+        assert!(text.contains("law"), "{text}");
+        assert!(!text.contains("web-tpl"), "a closed project's stale items never nag here: {text}");
+        assert_eq!(needs_you_text(&ctx, &["web-tpl".to_string()]).unwrap(), "nothing needs you\n");
+        // Only the needs-you projection narrows: --all (needs_you = false)
+        // still lists the closed project with every item it holds.
+        let all = json_value(&ctx, &["law".to_string(), "web-tpl".to_string()], false).unwrap();
+        assert_eq!(all["projects"].as_array().unwrap().len(), 2);
+        let stale = all["projects"].as_array().unwrap().iter().find(|p| p["slug"] == "web-tpl").unwrap();
+        assert_eq!(stale["inbox"]["unhandled"], 2);
+        // And the needs-you json hides the same project the text hides.
+        let needs = json_value(&ctx, &["law".to_string(), "web-tpl".to_string()], true).unwrap();
+        let slugs: Vec<&str> = needs["projects"].as_array().unwrap().iter().map(|p| p["slug"].as_str().unwrap()).collect();
+        assert_eq!(slugs, vec!["law"]);
+    }
+
+    #[test]
+    fn needs_you_keeps_a_project_with_a_queued_thread_listed() {
+        let world = World::new();
+        let queued = world.project("queued");
+        let ctx = world.ctx("");
+        // What `hp thread start --after <upstream>` leaves while the upstream
+        // work runs: an open record, no pane, group `queued`. Still a project
+        // in use — the queued work must keep its inbox lines.
+        crate::thread::allocate(&queued, |t| {
+            t.title = "跟进上游".to_string();
+            t.status = crate::thread::Status::Open;
+            t.prompt_pending = true;
+            t.last_group = Group::Queued.token().to_string();
+            t.after = vec!["t-0001".to_string()];
+            t.created = (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60)).to_string();
+        })
+        .unwrap();
+        crate::inbox::write(&queued, "handoff", "上游 t-0001", "sent", "上游把活递过来了", "").unwrap();
+        let text = needs_you_text(&ctx, &["queued".to_string()]).unwrap();
+        assert!(text.contains("1 unhandled"), "{text}");
+        assert!(text.contains("上游把活递过来了"), "{text}");
+        let needs = json_value(&ctx, &["queued".to_string()], true).unwrap();
+        assert_eq!(needs["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(needs["projects"][0]["threads"].as_array().unwrap().len(), 0, "a queued thread waits on work, not on a person; the inbox is what keeps the project listed");
+        assert_eq!(needs["projects"][0]["inbox"]["unhandled"], 1);
     }
 
     #[test]
