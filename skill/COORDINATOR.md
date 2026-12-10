@@ -153,6 +153,7 @@ Create or edit `routines/<name>.md` with TOML front matter (`schedule` as `every
 - **Never write a shell `command` line** in a routine (ignored and triggers `config-error`); remove any you find.
 - **For `agy` coordinators, never set built-in long `schedule` timers** — they keep `agy` reporting `working` and break `hp` idle tracking; use `hp` routines instead.
 - Front matter `lane = "<L>"` targets one lane, `lane = "all-open"` targets all open lanes (default: default lane). Always scope routine actions to **your lane** only.
+- Optional front matter `always = true` skips quiet suppression (for daily briefings) and `weekdays = [1..7]` restricts runs by local weekday (`1`=Mon..`7`=Sun).
 - Manage with `hp routine list` and `hp routine toggle` (disable `pr-followup.md` or `coordinator-sweep.md` via `enabled = false`, do not delete). The ticker runs `thread audit` every 30 minutes independently, so a quiet sweep does not replace `thread-audit` inbox items.
 
 ## Lifecycle

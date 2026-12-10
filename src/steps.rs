@@ -3847,7 +3847,7 @@ pub fn routines_for_lanes_with(
                 entry.last_run = now.timestamp().to_string();
                 continue;
             };
-            if !routine::is_due(schedule, last_run, now) {
+            if !routine::is_due(schedule, &r.weekdays, last_run, now) {
                 continue;
             }
             entry.last_run = now.timestamp().to_string();
@@ -3878,7 +3878,7 @@ pub fn routines_for_lanes_with(
             let prompt_changed = hash != entry.output_hash;
             let unseen_thread = threads.iter().any(|t| !entry.seen_threads.contains(t));
             let unseen_item = items.iter().any(|i| !entry.seen_items.contains(&i.id));
-            if !prompt_changed && !unseen_thread && !unseen_item {
+            if !r.always && !prompt_changed && !unseen_thread && !unseen_item {
                 entry.seen_threads.retain(|t| threads.contains(t));
                 entry.quiet += 1;
                 continue;
@@ -4881,6 +4881,65 @@ mod tests {
         save_state(&project, &state).unwrap();
         let reloaded = load_state(&project);
         assert_eq!(reloaded.routines["sweep"].seen_threads, BTreeSet::from([format!("{} ready-for-review", t2.id)]));
+    }
+
+    #[test]
+    fn always_routine_fires_repeatedly_without_quiet_suppression() {
+        let root = tempfile::tempdir().unwrap();
+        let project = project::create(root.path(), "demo", vec![]).unwrap();
+        std::fs::create_dir_all(project.dir().join("routines")).unwrap();
+        std::fs::write(
+            project.dir().join("routines").join("briefing.md"),
+            "+++\nschedule = \"every 1m\"\nalways = true\n+++\nDaily briefing.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.dir().join("routines").join("sweep.md"),
+            "+++\nschedule = \"every 1m\"\n+++\nSweep.\n",
+        )
+        .unwrap();
+
+        let mut state = State::default();
+        let due = |state: &mut State, t: &str| routines(&project, state, true, None, &zoned(t));
+
+        // First sight records last_run without firing.
+        assert!(due(&mut state, "2026-10-08T14:00:00Z").is_empty());
+        assert!(inbox::unhandled(&project).is_empty());
+
+        // First due interval: both fire (initial prompt hash differs from empty).
+        assert!(due(&mut state, "2026-10-08T14:01:00Z").is_empty());
+        let first_items = inbox::unhandled(&project);
+        assert_eq!(first_items.len(), 2);
+        for item in &first_items {
+            inbox::done(&project, std::slice::from_ref(&item.id), false).unwrap();
+        }
+        assert_eq!(state.routines["briefing"].quiet, 0);
+        assert_eq!(state.routines["sweep"].quiet, 0);
+
+        // Second due interval with no new threads or inbox items:
+        // `briefing` (always = true) fires again with quiet == 0,
+        // while `sweep` (always = false) is suppressed as quiet.
+        assert!(due(&mut state, "2026-10-08T14:02:00Z").is_empty());
+        let second_items = inbox::unhandled(&project);
+        assert_eq!(second_items.len(), 1);
+        assert_eq!(second_items[0].subject, "briefing");
+        assert_eq!(state.routines["briefing"].quiet, 0);
+        assert_eq!(state.routines["sweep"].quiet, 1);
+
+        // While `briefing`'s item is still unhandled, the next due interval is skipped (no duplicate).
+        assert!(due(&mut state, "2026-10-08T14:03:00Z").is_empty());
+        assert_eq!(inbox::unhandled(&project).len(), 1);
+        assert_eq!(state.routines["briefing"].skipped, 1);
+        assert_eq!(state.routines["briefing"].quiet, 0);
+
+        // Once archived, `briefing` fires again on the next interval.
+        inbox::done(&project, std::slice::from_ref(&second_items[0].id), false).unwrap();
+        assert!(due(&mut state, "2026-10-08T14:04:00Z").is_empty());
+        let fourth_items = inbox::unhandled(&project);
+        assert_eq!(fourth_items.len(), 1);
+        assert_eq!(fourth_items[0].subject, "briefing");
+        assert_eq!(state.routines["briefing"].skipped, 0);
+        assert_eq!(state.routines["briefing"].quiet, 0);
     }
 
     /// A1 (t-0139): when `lanes.json` is present, non-default lane threads and
