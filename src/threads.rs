@@ -119,7 +119,7 @@ fn git(runner: &dyn Runner, repo: &str, args: &[&str], timeout: Duration) -> Res
 }
 
 pub fn report_thread_tokens(herdr: &Core, thread: &Thread, slug: &str) {
-    crate::labels::report_pane(herdr, &thread.pane_id, &crate::labels::thread_display(thread), slug, None);
+    crate::labels::report_pane(herdr, &thread.pane_id, &crate::labels::thread_display(thread), slug, None, None);
 }
 
 fn clear_thread_tokens(herdr: &Core, thread: &Thread) {
@@ -2302,8 +2302,9 @@ mod tests {
     /// 2026-11-21, my-net: `open` made a home Space and its `coordinator` tab at
     /// 07:21:56.7 and wrote their names, a tick judged the Space empty at
     /// 07:21:59.5 and killed the pane, and `coordinator.json` only came at
-    /// 07:22:00 — 2.8s too late. The pane's own `hp_tab_label` is the only
-    /// claim the Space has until the record exists.
+    /// 07:22:00 — 2.8s too late. The pane's own `hp_tab_label` (legacy names)
+    /// and its `hp_role` claim are the only things the Space has until the
+    /// record exists.
     #[test]
     fn a_home_space_holding_only_an_unrecorded_coordinator_tab_is_not_empty() {
         let world = FakeProject::new();
@@ -2321,16 +2322,23 @@ mod tests {
         let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(!empty.iter().any(|s| s.id == "wnew"), "the tab says what it is: {empty:?}");
 
-        // New lane-style coordinator tab labels protect the Space the same way.
+        // Legacy coordinator tab labels protect the Space the same way (panes
+        // opened before t-0225, until the ticker renames them).
         for label in ["c-1", "c-2", "c-3 · fixbug"] {
             herdr.set_labels(&pane.name, &[(crate::core::L_TAB_LABEL.to_string(), label.to_string())]).unwrap();
             let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
             assert!(!empty.iter().any(|s| s.id == "wnew"), "tab label `{label}` must protect the home Space: {empty:?}");
         }
 
+        // A t-0225 pane claims through `hp_role` instead: its clean title is a
+        // word no pattern can tell from a person's tab.
+        herdr.set_labels(&pane.name, &[(crate::core::L_TAB_LABEL.to_string(), "Demo".to_string()), (crate::core::L_ROLE.to_string(), crate::labels::COORDINATOR_ROLE.to_string())]).unwrap();
+        let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
+        assert!(!empty.iter().any(|s| s.id == "wnew"), "the role claim protects the home Space: {empty:?}");
+
         // Take that self-claim away and the Space is what it looked like before
         // the fix: a leftover home Space with a shell in it.
-        herdr.set_labels(&pane.name, &[(crate::core::L_TAB_LABEL.to_string(), String::new())]).unwrap();
+        herdr.set_labels(&pane.name, &[(crate::core::L_ROLE.to_string(), String::new())]).unwrap();
         let empty = crate::spaces::empty(&ctx, &world.project, &herdr);
         assert!(empty.iter().any(|s| s.id == "wnew"), "nothing names it any more: {empty:?}");
     }

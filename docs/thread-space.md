@@ -317,11 +317,16 @@ closes. Two things say it is somebody's, and both are needed:
   `spaces::close_empty` holds from its listings to its closes (2026-11-21;
   writes inside that section go through the `*_locked` forms of
   `project::update_coordinator` and `lanes::sync_instance`);
-- **the pane's own claim** — a pane whose `hp_tab_label` is `coordinator` and
-  whose project and lane (`hp_project`, `hp_lane`) are still open makes its
-  Space in use, which is what covers an `open` that dies between `tab_create`
-  and its record. A lane that has been closed protects nothing, and neither
-  does a `coordinator` tab of another project.
+- **the pane's own claim** — a pane marked `hp_role = coordinator` (written by
+  `open` at tab creation, t-0225), or — for panes opened before that role
+  existed — one whose `hp_tab_label` is a legacy coordinator tab name
+  (`coordinator`, `c-1`, `c-3 · fixbug`), and whose project and lane
+  (`hp_project`, `hp_lane`) are still open makes its Space in use, which is
+  what covers an `open` that dies between `tab_create` and its record. The
+  role carries the claim now because a tab title is a clean word the project
+  chose (`Law`, `fixbug`) — no pattern could tell it from a person's tab. A
+  lane that has been closed protects nothing, and neither does a `coordinator`
+  tab of another project.
 
 Without the first, a tick read the listings while the new Space was 2.8 seconds
 old and closed it under the coordinator being started (my-net, 2026-11-21).
@@ -382,7 +387,8 @@ things were wrong, and both are fixed:
   placement that fills the Space holds it too;
 - the judgement only knew about panes a **record** named, so a pane placed a
   moment ago and not yet recorded looked exactly like a leftover idle shell —
-  now the pane's own `hp_tab_label` is evidence as well, which is the only
+  now the pane's own `hp_role = coordinator` (or, for panes opened before
+  t-0225, its legacy `hp_tab_label`) is evidence as well, which is the only
   evidence left when `hp` dies mid-placement.
 
 The cost is held time: three core listings (`workspace_list`, `pane_list`,

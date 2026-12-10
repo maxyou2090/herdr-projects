@@ -32,9 +32,9 @@ pub struct Space {
 /// that two ways: a record names it (`pane_id`, `tab_id`), or the pane names
 /// itself (`hp_tab_label` is that thread's tab). Both are needed — the record is
 /// written after `tab_create`, and until it is, the pane is all there is
-/// (`docs/thread-space.md` §5). A coordinator's tab says its own name the same
-/// way (`hp_tab_label` is `c-1`, `c-3 · fixbug`, or legacy `coordinator`),
-/// which is what keeps the Space it was made
+/// (`docs/thread-space.md` §5). A coordinator's pane claims its place the same
+/// way (`hp_role` is `coordinator`, or its `hp_tab_label` carries a legacy
+/// coordinator tab name), which is what keeps the Space it was made
 /// in from being judged empty before `open` has written its record.
 ///
 /// Takes no lock: [`close_one`] takes it around this call and the close, and
@@ -166,13 +166,16 @@ fn is_shell_pane(p: &Pane) -> bool {
 /// writes `coordinator.json` and the lane instance (`keep_names`, then the
 /// records), and until then a home Space holding only that pane looked exactly
 /// like a leftover nobody uses: the tick closed it under the new coordinator
-/// 2.8s after it was made (my-net, 2026-11-21). The pane's own `hp_tab_label` is
-/// the same evidence the thread rule reads, for the same reason — it is written
-/// first, the record last. A lane that has been closed protects nothing
-/// (`docs/lanes.md` §6.4), and one the pane does not name yet is the window
-/// itself.
+/// 2.8s after it was made (my-net, 2026-11-21). Two claims cover that window:
+/// the pane's `hp_role = coordinator` (written by `open` at creation, the same
+/// mechanism a `hp shell` tab uses), and — for panes opened before the role
+/// existed — its `hp_tab_label` matching a legacy coordinator tab name
+/// ([`crate::labels::is_coordinator_tab_label`]). A lane that has been closed
+/// protects nothing (`docs/lanes.md` §6.4), and one the pane does not name yet
+/// is the window itself.
 fn coordinator_pane(project: &Project, lanes: Option<&crate::lanes::Registry>, pane: &Pane) -> bool {
-    pane.tokens.get(L_TAB_LABEL).is_some_and(|label| crate::labels::is_coordinator_tab_label(label))
+    (pane.tokens.get(crate::core::L_ROLE).map(String::as_str) == Some(crate::labels::COORDINATOR_ROLE)
+        || pane.tokens.get(L_TAB_LABEL).is_some_and(|label| crate::labels::is_coordinator_tab_label(label)))
         && pane.tokens.get(crate::labels::PROJECT_TOKEN).is_none_or(|slug| slug == &project.slug)
         && pane
             .tokens

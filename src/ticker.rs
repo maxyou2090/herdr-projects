@@ -1900,7 +1900,7 @@ fn thread_pass(
         }
         if live.pane_exists {
             let tokens = panes.iter().find(|p| p.pane_id == t.pane_id).map(|p| &p.tokens);
-            crate::labels::report_pane_unless(herdr, &t.pane_id, &crate::labels::thread_display(t), slug, None, tokens);
+            crate::labels::report_pane_unless(herdr, &t.pane_id, &crate::labels::thread_display(t), slug, None, None, tokens);
         }
         // A thread sitting idle with a failed retry on its pane has lost its
         // turn: no report is coming, so it is reported for the coordinator
@@ -2337,7 +2337,7 @@ fn tick_cheap_body(
         let lane = (!c.lane.is_empty()).then(|| c.lane.clone());
         timings.stage(slug, "coordinator_pane");
         let tokens = agents.iter().find(|a| a.pane_id == c.pane_id).map(|a| &a.tokens);
-        crate::labels::report_pane_unless(&herdr, &c.pane_id, &crate::labels::coordinator_display(project, lane.as_deref()), slug, lane.as_deref(), tokens);
+        crate::labels::report_pane_unless(&herdr, &c.pane_id, &crate::labels::coordinator_display(project, lane.as_deref()), slug, lane.as_deref(), Some(crate::labels::COORDINATOR_ROLE), tokens);
         // The names that pane's Space and tab must show, repaired here rather
         // than on demand: the ticker already visits every coordinator, so one
         // that was never named — or still carries a legacy `coordinator` tab
