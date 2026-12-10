@@ -323,8 +323,10 @@ closes. Two things say it is somebody's, and both are needed:
   (`coordinator`, `c-1`, `c-3 · fixbug`), and whose project and lane
   (`hp_project`, `hp_lane`) are still open makes its Space in use, which is
   what covers an `open` that dies between `tab_create` and its record. The
-  role carries the claim now because a tab title is a clean word the project
-  chose (`Law`, `fixbug`) — no pattern could tell it from a person's tab. A
+  role carries the claim now because a tab title is a lane handle word the
+  project chose (`c-1`, `fixbug`) — no pattern could tell it from a person's
+  tab (a default lane's `c-1` does match the legacy `c-N` shape, and that
+  overlap only strengthens the claim, never weakens it). A
   lane that has been closed protects nothing, and neither does a `coordinator`
   tab of another project.
 

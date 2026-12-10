@@ -927,9 +927,9 @@ fn coordinator_name_issue(
 }
 
 /// Checks (and with `fix`, refreshes) every live coordinator's Space name,
-/// `hp_tab_label`, and herdr app tab title against the clean lane title (the
-/// project's display name for the default line, the lane's label or name
-/// otherwise — no `c-N` marker, t-0225).
+/// `hp_tab_label`, and herdr app tab title against the lane handle alone (the
+/// default line's id `c-1`, a person-named lane's word, an automatic lane's
+/// `coordinator<N>` — never the project's display name, t-0235).
 fn sync_coordinator_names(
     herdr: &Core,
     project: &project::Project,
@@ -1079,13 +1079,13 @@ mod tests {
         // t2 needs no rename: its legacy `coordinator2` name is what an extra
         // automatic lane reads as now, so only t1 and t3 are flagged.
         assert_eq!(notes.len(), 2, "the legacy tabs that differ should be flagged: {notes:?}");
-        assert!(notes.iter().any(|n| n.contains("`Law`")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("`c-1`")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("`fixbug`")), "{notes:?}");
 
         let fixed = sync_coordinator_names(&herdr, &project, Some(&view), None, true, &app);
         assert_eq!(fixed.len(), 2, "{fixed:?}");
         assert!(fixed.iter().all(|(ok, msg)| *ok == Some(true) && msg.starts_with("fixed:")), "{fixed:?}");
-        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t1.address)], "Law");
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t1.address)], "c-1", "the default lane's tab is its id, not `Law` (t-0235)");
         assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t2.address)], "coordinator2", "an automatic lane's title is its handle, already right");
         assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t3.address)], "fixbug");
 
