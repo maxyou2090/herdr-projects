@@ -48,18 +48,57 @@ pub fn parse_schedule(text: &str) -> Result<Schedule> {
     bail!("bad schedule `{text}`: use `every <N>m|h|d` or `daily HH:MM`")
 }
 
+const WEEKDAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+fn weekday_matches(weekdays: &[u8], zoned: &jiff::Zoned) -> bool {
+    weekdays.is_empty() || weekdays.contains(&(zoned.weekday().to_monday_one_offset() as u8))
+}
+
+/// Concise human-readable label for sorted ISO weekdays (`1` = Mon .. `7` = Sun),
+/// e.g. `[1, 2, 3, 4, 5]` -> `"Mon-Fri"`, `[1, 3, 5]` -> `"Mon,Wed,Fri"`.
+pub fn format_weekdays(weekdays: &[u8]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < weekdays.len() {
+        let start = weekdays[i];
+        if !(1..=7).contains(&start) {
+            i += 1;
+            continue;
+        }
+        let mut end = start;
+        while i + 1 < weekdays.len() && weekdays[i + 1] == end + 1 && weekdays[i + 1] <= 7 {
+            i += 1;
+            end = weekdays[i];
+        }
+        let name = |d: u8| WEEKDAY_NAMES[(d - 1) as usize];
+        if end >= start + 2 {
+            parts.push(format!("{}-{}", name(start), name(end)));
+        } else if end == start + 1 {
+            parts.push(format!("{},{}", name(start), name(end)));
+        } else {
+            parts.push(name(start).to_string());
+        }
+        i += 1;
+    }
+    parts.join(",")
+}
+
 /// Whether a routine is due, comparing with its stored last run. The time zone
 /// is read on each use, so `daily HH:MM` stays right across a daylight-saving
-/// change in a long-running ticker.
-pub fn is_due(schedule: &Schedule, last_run: jiff::Timestamp, now: &jiff::Zoned) -> bool {
+/// change in a long-running ticker. When `weekdays` is non-empty, only matching
+/// local ISO weekdays (`1` = Monday .. `7` = Sunday) are eligible.
+pub fn is_due(schedule: &Schedule, weekdays: &[u8], last_run: jiff::Timestamp, now: &jiff::Zoned) -> bool {
+    if !weekday_matches(weekdays, now) {
+        return false;
+    }
     match schedule {
         Schedule::Every(seconds) => now.timestamp().as_second() - last_run.as_second() >= *seconds,
         Schedule::Daily(hour, minute) => {
             let Ok(today) = now.with().hour(*hour).minute(*minute).second(0).subsec_nanosecond(0).build() else {
                 return false;
             };
-            // The most recent occurrence of HH:MM at or before now.
-            let latest = if today.timestamp() <= now.timestamp() {
+            // The most recent eligible occurrence of HH:MM at or before now.
+            let mut latest = if today.timestamp() <= now.timestamp() {
                 today
             } else {
                 match today.yesterday() {
@@ -67,6 +106,20 @@ pub fn is_due(schedule: &Schedule, last_run: jiff::Timestamp, now: &jiff::Zoned)
                     Err(_) => return false,
                 }
             };
+            if !weekdays.is_empty() {
+                for _ in 0..7 {
+                    if weekday_matches(weekdays, &latest) {
+                        break;
+                    }
+                    latest = match latest.yesterday() {
+                        Ok(prev) => prev,
+                        Err(_) => return false,
+                    };
+                }
+                if !weekday_matches(weekdays, &latest) {
+                    return false;
+                }
+            }
             last_run < latest.timestamp()
         }
     }
@@ -74,14 +127,49 @@ pub fn is_due(schedule: &Schedule, last_run: jiff::Timestamp, now: &jiff::Zoned)
 
 /// When a routine is next due: the interval after its last run, or the first
 /// `HH:MM` after it. With no last run yet, the ticker's first look only
-/// records one, so the next run is a schedule from now.
-pub fn next_run(schedule: &Schedule, last_run: Option<jiff::Timestamp>, now: &jiff::Zoned) -> Option<jiff::Timestamp> {
+/// records one, so the next run is a schedule from now. When `weekdays` is
+/// non-empty, non-matching local weekdays are skipped.
+pub fn next_run(schedule: &Schedule, weekdays: &[u8], last_run: Option<jiff::Timestamp>, now: &jiff::Zoned) -> Option<jiff::Timestamp> {
     let last = last_run.unwrap_or(now.timestamp());
     match schedule {
-        Schedule::Every(seconds) => last.checked_add(jiff::SignedDuration::from_secs(*seconds)).ok(),
+        Schedule::Every(seconds) => {
+            let candidate = last.checked_add(jiff::SignedDuration::from_secs(*seconds)).ok()?;
+            if weekdays.is_empty() {
+                return Some(candidate);
+            }
+            let probe = if candidate <= now.timestamp() {
+                now.clone()
+            } else {
+                candidate.to_zoned(now.time_zone().clone())
+            };
+            if weekday_matches(weekdays, &probe) {
+                return Some(candidate);
+            }
+            let mut day = probe.with().hour(0).minute(0).second(0).subsec_nanosecond(0).build().ok()?;
+            for _ in 0..7 {
+                day = day.tomorrow().ok()?;
+                if weekday_matches(weekdays, &day) {
+                    return Some(day.timestamp());
+                }
+            }
+            None
+        }
         Schedule::Daily(hour, minute) => {
-            let at = last.to_zoned(now.time_zone().clone()).with().hour(*hour).minute(*minute).second(0).subsec_nanosecond(0).build().ok()?;
-            let at = if at.timestamp() > last { at } else { at.tomorrow().ok()? };
+            let mut at = last.to_zoned(now.time_zone().clone()).with().hour(*hour).minute(*minute).second(0).subsec_nanosecond(0).build().ok()?;
+            if at.timestamp() <= last {
+                at = at.tomorrow().ok()?;
+            }
+            if !weekdays.is_empty() {
+                for _ in 0..7 {
+                    if weekday_matches(weekdays, &at) {
+                        break;
+                    }
+                    at = at.tomorrow().ok()?;
+                }
+                if !weekday_matches(weekdays, &at) {
+                    return None;
+                }
+            }
             Some(at.timestamp())
         }
     }
@@ -94,7 +182,7 @@ pub fn when_text(routine: &Routine, state: Option<&State>, now: &jiff::Zoned) ->
     };
     let local = |t: jiff::Timestamp| t.to_zoned(now.time_zone().clone()).strftime("%Y-%m-%d %H:%M").to_string();
     let last = state.and_then(|s| s.last_run.parse::<jiff::Timestamp>().ok());
-    let next = match next_run(schedule, last, now) {
+    let next = match next_run(schedule, &routine.weekdays, last, now) {
         _ if !routine.enabled => "- (disabled)".to_string(),
         Some(t) if t <= now.timestamp() => "due now".to_string(),
         Some(t) => local(t),
@@ -122,11 +210,26 @@ struct Front {
     /// Optional lane routing: a lane id/name/label, or `"all-open"` to target
     /// every open lane independently. Unset keeps the default-lane behavior.
     lane: Option<String>,
+    /// When `true`, bypasses the quiet-run fingerprint suppression so the
+    /// routine fires on every due run even when nothing new needs a person.
+    always: bool,
+    /// Optional ISO weekday filter (`1` = Monday .. `7` = Sunday). Empty means
+    /// every day.
+    weekdays: Vec<u8>,
 }
 
 impl Default for Front {
     fn default() -> Self {
-        Front { schedule: String::new(), command: String::new(), enabled: true, on: String::new(), events: Vec::new(), lane: None }
+        Front {
+            schedule: String::new(),
+            command: String::new(),
+            enabled: true,
+            on: String::new(),
+            events: Vec::new(),
+            lane: None,
+            always: false,
+            weekdays: Vec::new(),
+        }
     }
 }
 
@@ -154,6 +257,11 @@ pub struct Routine {
     /// Optional lane target (`id`/`name`/`label` or `"all-open"`). `None` keeps
     /// the default-lane behavior.
     pub lane: Option<String>,
+    /// When `true`, bypasses quiet-run fingerprint suppression.
+    pub always: bool,
+    /// Optional sorted, deduplicated ISO weekdays (`1` = Mon .. `7` = Sun).
+    /// Empty means every day.
+    pub weekdays: Vec<u8>,
 }
 
 /// A routine file that could not be used, keyed by its content hash so an
@@ -184,6 +292,14 @@ pub fn parse(name: &str, text: &str) -> Result<Routine> {
         }
         other => bail!("`on = \"{other}\"` is not a trigger; use `on = \"pr\"` or a `schedule`"),
     };
+    for &day in &front.weekdays {
+        if !(1..=7).contains(&day) {
+            bail!("bad weekday `{day}`; use 1 (Mon) to 7 (Sun)");
+        }
+    }
+    let mut weekdays = front.weekdays;
+    weekdays.sort_unstable();
+    weekdays.dedup();
     let lane = front
         .lane
         .map(|s| s.trim().to_string())
@@ -196,6 +312,8 @@ pub fn parse(name: &str, text: &str) -> Result<Routine> {
         enabled: front.enabled,
         prompt: body.trim().to_string(),
         lane,
+        always: front.always,
+        weekdays,
     })
 }
 
@@ -309,21 +427,27 @@ pub fn format_list_lines(routines: &[Routine], broken: &[Broken], states: &State
     }
     for r in routines {
         // A leftover `command` line is reported, never run (t-0039).
+        let base_kind = if r.always { "prompt only, always" } else { "prompt only" };
         let kind = if r.command.is_empty() {
-            "prompt only".to_string()
+            base_kind.to_string()
         } else {
-            "prompt only (its `command` is ignored: command routines were removed)".to_string()
+            format!("{base_kind} (its `command` is ignored: command routines were removed)")
+        };
+        let schedule_col = if r.weekdays.is_empty() {
+            r.schedule_text.clone()
+        } else {
+            format!("{} ({})", r.schedule_text, format_weekdays(&r.weekdays))
         };
         let status = if r.enabled { "enabled" } else { "disabled" };
         let entries = matching_states(r, states);
         if entries.is_empty() {
             let lane_col = r.lane.as_deref().unwrap_or("default");
             let when = when_text(r, None, now);
-            lines.push(format!("{}\t{lane_col}\t{}\t{status}\t{kind}\t{when}", r.name, r.schedule_text));
+            lines.push(format!("{}\t{lane_col}\t{schedule_col}\t{status}\t{kind}\t{when}", r.name));
         } else {
             for (lane_col, state) in entries {
                 let when = when_text(r, Some(state), now);
-                lines.push(format!("{}\t{lane_col}\t{}\t{status}\t{kind}\t{when}", r.name, r.schedule_text));
+                lines.push(format!("{}\t{lane_col}\t{schedule_col}\t{status}\t{kind}\t{when}", r.name));
             }
         }
     }
@@ -395,10 +519,10 @@ mod tests {
     fn next_run_follows_the_schedule_and_says_when_it_is_due() {
         let now: jiff::Zoned = "2026-09-24T10:00:00+00:00[UTC]".parse().unwrap();
         let at = |t: &str| t.parse::<jiff::Timestamp>().unwrap();
-        assert_eq!(next_run(&Schedule::Every(300), Some(at("2026-09-24T09:58:00Z")), &now), Some(at("2026-09-24T10:03:00Z")));
-        assert_eq!(next_run(&Schedule::Every(300), None, &now), Some(at("2026-09-24T10:05:00Z")));
-        assert_eq!(next_run(&Schedule::Daily(9, 0), Some(at("2026-09-24T09:00:00Z")), &now), Some(at("2026-09-25T09:00:00Z")));
-        assert_eq!(next_run(&Schedule::Daily(9, 0), Some(at("2026-09-23T08:00:00Z")), &now), Some(at("2026-09-23T09:00:00Z")));
+        assert_eq!(next_run(&Schedule::Every(300), &[], Some(at("2026-09-24T09:58:00Z")), &now), Some(at("2026-09-24T10:03:00Z")));
+        assert_eq!(next_run(&Schedule::Every(300), &[], None, &now), Some(at("2026-09-24T10:05:00Z")));
+        assert_eq!(next_run(&Schedule::Daily(9, 0), &[], Some(at("2026-09-24T09:00:00Z")), &now), Some(at("2026-09-25T09:00:00Z")));
+        assert_eq!(next_run(&Schedule::Daily(9, 0), &[], Some(at("2026-09-23T08:00:00Z")), &now), Some(at("2026-09-23T09:00:00Z")));
         let r = parse("autopilot", "+++\nschedule = \"every 5m\"\n+++\nGo.\n").unwrap();
         let state = State { last_run: "2026-09-24T09:00:00Z".into(), skipped: 2, ..State::default() };
         assert_eq!(when_text(&r, Some(&state), &now), "last 2026-09-24 09:00 · next due now · 2 run(s) skipped while its item was unhandled");
@@ -443,8 +567,8 @@ mod tests {
     fn every_is_due_after_its_interval() {
         let now = zoned("2026-09-17T12:00:00+02:00[Europe/Stockholm]");
         let schedule = Schedule::Every(3600);
-        assert!(!is_due(&schedule, "2026-09-17T09:30:00Z".parse().unwrap(), &now));
-        assert!(is_due(&schedule, "2026-09-17T09:00:00Z".parse().unwrap(), &now));
+        assert!(!is_due(&schedule, &[], "2026-09-17T09:30:00Z".parse().unwrap(), &now));
+        assert!(is_due(&schedule, &[], "2026-09-17T09:00:00Z".parse().unwrap(), &now));
     }
 
     #[test]
@@ -453,13 +577,13 @@ mod tests {
         let before = zoned("2026-09-17T07:29:00+02:00[Europe/Stockholm]");
         let after = zoned("2026-09-17T07:31:00+02:00[Europe/Stockholm]");
         let ran_yesterday: jiff::Timestamp = "2026-09-16T05:30:10Z".parse().unwrap();
-        assert!(!is_due(&schedule, ran_yesterday, &before));
-        assert!(is_due(&schedule, ran_yesterday, &after));
+        assert!(!is_due(&schedule, &[], ran_yesterday, &before));
+        assert!(is_due(&schedule, &[], ran_yesterday, &after));
         let ran_today: jiff::Timestamp = "2026-09-17T05:30:10Z".parse().unwrap();
-        assert!(!is_due(&schedule, ran_today, &after));
+        assert!(!is_due(&schedule, &[], ran_today, &after));
         // A ticker that was down over 07:30 still runs it once when it is back.
         let late = zoned("2026-09-17T23:00:00+02:00[Europe/Stockholm]");
-        assert!(is_due(&schedule, ran_yesterday, &late));
+        assert!(is_due(&schedule, &[], ran_yesterday, &late));
     }
 
     #[test]
@@ -468,8 +592,8 @@ mod tests {
         // 05:30Z to 06:30Z.
         let schedule = Schedule::Daily(7, 30);
         let ran: jiff::Timestamp = "2026-10-24T05:30:05Z".parse().unwrap();
-        assert!(!is_due(&schedule, ran, &zoned("2026-10-25T06:45:00+01:00[Europe/Stockholm]")));
-        assert!(is_due(&schedule, ran, &zoned("2026-10-25T07:30:00+01:00[Europe/Stockholm]")));
+        assert!(!is_due(&schedule, &[], ran, &zoned("2026-10-25T06:45:00+01:00[Europe/Stockholm]")));
+        assert!(is_due(&schedule, &[], ran, &zoned("2026-10-25T07:30:00+01:00[Europe/Stockholm]")));
     }
 
     #[test]
@@ -555,5 +679,86 @@ mod tests {
         assert!(lines[1].contains("skipped: no coordinator (2 run(s))"), "{}", lines[1]);
         assert!(lines[2].starts_with("daily\tdefault\t"), "{}", lines[2]);
         assert!(lines[2].contains("last never"), "{}", lines[2]);
+    }
+
+    #[test]
+    fn routine_parses_always_and_weekdays_and_rejects_invalid_days() {
+        let default_r = parse("plain", "+++\nschedule = \"daily 09:00\"\n+++\nGo.").unwrap();
+        assert!(!default_r.always);
+        assert!(default_r.weekdays.is_empty());
+
+        let r = parse(
+            "briefing",
+            "+++\nschedule = \"daily 09:00\"\nalways = true\nweekdays = [5, 1, 2, 3, 4, 5]\n+++\nReport.",
+        )
+        .unwrap();
+        assert!(r.always);
+        assert_eq!(r.weekdays, vec![1, 2, 3, 4, 5]);
+
+        assert!(parse("zero", "+++\nschedule = \"daily 09:00\"\nweekdays = [0]\n+++\nGo.").is_err());
+        assert!(parse("eight", "+++\nschedule = \"daily 09:00\"\nweekdays = [1, 8]\n+++\nGo.").is_err());
+    }
+
+    #[test]
+    fn daily_with_weekdays_skips_weekend_and_lands_on_monday() {
+        // 2026-09-25 is Friday, 2026-09-26 is Saturday, 2026-09-27 is Sunday, 2026-09-28 is Monday.
+        let schedule = Schedule::Daily(9, 0);
+        let mon_fri = [1, 2, 3, 4, 5];
+        let fri_run: jiff::Timestamp = "2026-09-25T09:00:05Z".parse().unwrap();
+
+        let sat = zoned("2026-09-26T10:00:00+00:00[UTC]");
+        let sun = zoned("2026-09-27T10:00:00+00:00[UTC]");
+        let mon_before = zoned("2026-09-28T08:59:00+00:00[UTC]");
+        let mon_at = zoned("2026-09-28T09:00:00+00:00[UTC]");
+
+        assert!(!is_due(&schedule, &mon_fri, fri_run, &sat));
+        assert!(!is_due(&schedule, &mon_fri, fri_run, &sun));
+        assert!(!is_due(&schedule, &mon_fri, fri_run, &mon_before));
+        assert!(is_due(&schedule, &mon_fri, fri_run, &mon_at));
+
+        assert_eq!(
+            next_run(&schedule, &mon_fri, Some(fri_run), &sat),
+            Some("2026-09-28T09:00:00Z".parse().unwrap())
+        );
+        assert_eq!(
+            next_run(&schedule, &mon_fri, None, &sat),
+            Some("2026-09-28T09:00:00Z".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn every_with_weekdays_checks_local_weekday_and_skips_off_days() {
+        let schedule = Schedule::Every(3600);
+        let mon_fri = [1, 2, 3, 4, 5];
+        let fri_late: jiff::Timestamp = "2026-09-25T23:30:00Z".parse().unwrap();
+        let sat = zoned("2026-09-26T10:00:00+00:00[UTC]");
+        let mon = zoned("2026-09-28T00:00:00+00:00[UTC]");
+
+        assert!(!is_due(&schedule, &mon_fri, fri_late, &sat));
+        assert!(is_due(&schedule, &mon_fri, fri_late, &mon));
+        assert_eq!(
+            next_run(&schedule, &mon_fri, Some(fri_late), &sat),
+            Some("2026-09-28T00:00:00Z".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn list_displays_always_and_weekdays_without_changing_plain_routines() {
+        let now = zoned("2026-09-26T10:00:00+00:00[UTC]");
+        let briefing = parse(
+            "briefing",
+            "+++\nschedule = \"daily 09:00\"\nalways = true\nweekdays = [1, 2, 3, 4, 5]\n+++\nReport.",
+        )
+        .unwrap();
+        let plain = parse("sweep", "+++\nschedule = \"every 20m\"\n+++\nCheck.").unwrap();
+        let lines = format_list_lines(&[briefing, plain], &[], &States::new(), &now);
+        assert_eq!(
+            lines[0],
+            "briefing\tdefault\tdaily 09:00 (Mon-Fri)\tenabled\tprompt only, always\tlast never · next 2026-09-28 09:00"
+        );
+        assert_eq!(
+            lines[1],
+            "sweep\tdefault\tevery 20m\tenabled\tprompt only\tlast never · next 2026-09-26 10:20"
+        );
     }
 }
