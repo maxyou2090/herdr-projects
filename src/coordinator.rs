@@ -1441,7 +1441,7 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
             record.pane_id.clone(),
         )
     } else {
-        let tab_label = crate::labels::coordinator_tab_label_for_lane(Some(&target_lane));
+        let tab_label = crate::labels::coordinator_tab_label_for_lane(Some(&target_lane), &label);
         let created = match home_space(&herdr, previous.as_ref(), &panes) {
             Some(id) => {
                 sync_label(&herdr, &id, &label);
@@ -1452,6 +1452,13 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         keep_names_for_lane(&herdr, &project, &created.pane_id, Some(&target_lane.id));
         (created.workspace_id, created.tab_id, created.pane_id)
     };
+    // The pane claims what it is before the record exists: a clean tab title is
+    // no pattern a sweep can read, so the role label is what keeps this Space
+    // from being judged empty in the seconds before the record lands
+    // (the my-net close of 2026-11-21). The ticker rewrites it every tick
+    // (`report_tokens`), so a write lost here is healed, and panes opened
+    // before the role existed claim it too.
+    crate::labels::claim_coordinator_role(&herdr, &pane_id);
 
     // Ids are recorded before the agent is started, so a command killed midway
     // still leaves a record the ticker and a later `open` can act on.
@@ -1719,12 +1726,13 @@ fn start_when_shell_ready(herdr: &Core, name: &str, kind: &str, pane: &str, args
 }
 
 /// Reports a coordinator pane's row, claiming the lane the registry ties it to
-/// (`hp_lane`). A project with no lane registry claims nothing, so its rows
-/// read exactly as they did before lanes.
+/// (`hp_lane`) and the coordinator role (`hp_role`, the pre-record claim
+/// `spaces::coordinator_pane` reads). A project with no lane registry claims
+/// no lane, so its rows read exactly as they did before lanes.
 pub fn report_tokens(herdr: &Core, project: &Project, pane_id: &str) {
     let lane = crate::lanes::token_for_pane(project, pane_id);
     let display = crate::labels::coordinator_display(project, lane.as_deref());
-    crate::labels::report_pane(herdr, pane_id, &display, &project.slug, lane.as_deref());
+    crate::labels::report_pane(herdr, pane_id, &display, &project.slug, lane.as_deref(), Some(crate::labels::COORDINATOR_ROLE));
 }
 
 /// Renames a Space whose label is not the project's name — the recorded one, or
@@ -1756,8 +1764,9 @@ pub fn keep_names(herdr: &Core, project: &Project, pane: &str) -> (String, Strin
 }
 
 /// [`keep_names`] for a known lane id (or `None` for a pre-lane project).
-/// Refreshes `hp_tab_label` and the app's tab title to the unified lane tab
-/// name (`c-1`, `c-2`, `c-3 · fixbug`, etc.) only when they differ.
+/// Refreshes `hp_tab_label` and the app's tab title to the clean lane title
+/// (the project's display name for the default line, the lane's label or name
+/// otherwise — never a `c-N` id, t-0225) only when they differ.
 pub fn keep_names_for_lane(herdr: &Core, project: &Project, pane: &str, lane_id: Option<&str>) -> (String, String) {
     if pane.is_empty() {
         return (String::new(), String::new());
@@ -3010,7 +3019,7 @@ mod tests {
         assert_eq!(found_space, space, "the record gets the Space the pane is really in");
         assert_eq!(found_tab, tab, "and the tab, from the app since hp wrote none");
         assert_eq!(app.spaces.borrow()[0].1, "REXA", "the Space is the project's display name");
-        assert_eq!(app.tab_names.borrow()[&tab], "c-1", "the tab is the coordinator's lane id");
+        assert_eq!(app.tab_names.borrow()[&tab], "REXA", "the tab is the clean project title, no c-N marker");
         let labels = fake.terminals.borrow()[0].labels.clone();
         assert_eq!(labels.get(crate::core::L_WS).map(String::as_str), Some(space.as_str()), "hp's labels are the record now");
         assert_eq!(labels.get(crate::core::L_TAB).map(String::as_str), Some(tab.as_str()));
@@ -3038,8 +3047,9 @@ mod tests {
             assert!(!labels.get(key).unwrap_or(&String::new()).is_empty(), "{key} is missing: {labels:?}");
         }
         assert_eq!(labels["hp_project"], "rexa");
-        assert_eq!(labels[crate::core::L_TAB_LABEL], "c-1");
-        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", term.address)], "c-1");
+        assert_eq!(labels[crate::core::L_ROLE], crate::labels::COORDINATOR_ROLE, "the report claims the role too");
+        assert_eq!(labels[crate::core::L_TAB_LABEL], "REXA", "a clean title, no c-N marker");
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", term.address)], "REXA");
         assert_eq!(app.spaces.borrow()[0].1, "REXA");
     }
 
@@ -3059,17 +3069,18 @@ mod tests {
         app.tab_names.borrow_mut().insert(tab.clone(), "coordinator".into());
 
         keep_names(&herdr, &project, &term.address);
-        assert_eq!(app.tab_names.borrow()[&tab], "c-1", "legacy coordinator tab is refreshed to c-1");
-        assert_eq!(fake.terminals.borrow()[0].labels.get(crate::core::L_TAB_LABEL).map(String::as_str), Some("c-1"));
+        assert_eq!(app.tab_names.borrow()[&tab], "REXA", "legacy coordinator tab is refreshed to the clean title");
+        assert_eq!(fake.terminals.borrow()[0].labels.get(crate::core::L_TAB_LABEL).map(String::as_str), Some("REXA"));
         let renames = app.renamed.borrow().len();
         keep_names(&herdr, &project, &term.address);
         assert_eq!(app.renamed.borrow().len(), renames, "an already named tab is not renamed again");
         assert_eq!(app.spaces.borrow()[0].1, "REXA");
     }
 
-    /// Multi-lane projects name each coordinator tab after its lane (`c-1`,
-    /// `c-2`, `c-3 · fixbug`), refresh legacy `coordinator`/`coordinator2`
-    /// tabs on the first pass, and make no write calls on the next pass.
+    /// Multi-lane projects name each coordinator tab with a clean lane title
+    /// (`Law`, `coordinator2`, `fixbug` — no `c-N` marker, t-0225), refresh
+    /// legacy `coordinator`/`coordinator2` tabs on the first pass, and make no
+    /// write calls on the next pass.
     #[test]
     fn multi_lane_keep_names_refreshes_legacy_tabs_once() {
         let root = tempfile::tempdir().unwrap();
@@ -3099,9 +3110,9 @@ mod tests {
         keep_names_for_lane(&herdr, &project, &t1.address, Some("c-1"));
         keep_names_for_lane(&herdr, &project, &t2.address, Some("c-2"));
         keep_names_for_lane(&herdr, &project, &t3.address, Some("c-3"));
-        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t1.address)], "c-1");
-        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t2.address)], "c-2");
-        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t3.address)], "c-3 · fixbug");
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t1.address)], "Law");
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t2.address)], "coordinator2");
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t3.address)], "fixbug");
 
         let before = app.calls.borrow().len();
         crate::core::view::begin();
@@ -5622,8 +5633,8 @@ mod default_line_tests {
         let project = project::create(&root, "My Net", vec![]).unwrap();
         let env = crate::paths::Env::for_test(home.path(), &[]);
 
-        // 1. With mock `herdr-app`: first lane uses `space.new --tab c-1`,
-        //    second lane uses `tab.new --space sp... --name "c-2 · review"`.
+        // 1. With mock `herdr-app`: first lane uses `space.new --tab` with the
+        //    project's name, second lane uses `tab.new --space sp... --name "review"`.
         let core = crate::fake_hc::FakeCore::new();
         let app = crate::fake_hc::FakeApp::new(&core);
         let ctx = Ctx { env: &env, root: root.clone(), config_dir: cfg.clone(), runner: &app, detached_ticker: false };
@@ -5634,7 +5645,12 @@ mod default_line_tests {
         assert!(coord.tab_id.starts_with("tb"), "expected real tb... tab: {}", coord.tab_id);
         assert!(!coord.pane_id.starts_with("hp-"), "pane_id must be terminal address tN, not hp-...: {}", coord.pane_id);
         assert_eq!(app.spaces.borrow()[0], (coord.workspace_id.clone(), "My Net".to_string()));
-        assert_eq!(app.tab_names.borrow().get(&coord.tab_id).map(String::as_str), Some("c-1"));
+        assert_eq!(app.tab_names.borrow().get(&coord.tab_id).map(String::as_str), Some("My Net"));
+        {
+            let terms = core.terminals.borrow();
+            let t1 = terms.iter().find(|t| t.address == coord.pane_id).expect("terminal exists by address");
+            assert_eq!(t1.labels.get(crate::core::L_ROLE).map(String::as_str), Some(crate::labels::COORDINATOR_ROLE), "open claims the role before the record");
+        }
         {
             let terms = core.terminals.borrow();
             let t1 = terms.iter().find(|t| t.address == coord.pane_id).expect("terminal exists by address");
@@ -5643,7 +5659,7 @@ mod default_line_tests {
             assert_eq!(t1.labels.get(crate::core::L_APP_TAB).map(String::as_str), Some(coord.tab_id.as_str()));
             assert_eq!(t1.labels.get(crate::core::L_WS).map(String::as_str), Some(coord.workspace_id.as_str()));
             assert_eq!(t1.labels.get(crate::core::L_TAB).map(String::as_str), Some(coord.tab_id.as_str()));
-            assert_eq!(t1.labels.get(crate::core::L_TAB_LABEL).map(String::as_str), Some("c-1"));
+            assert_eq!(t1.labels.get(crate::core::L_TAB_LABEL).map(String::as_str), Some("My Net"));
             assert_eq!(t1.labels.get(crate::labels::PROJECT_TOKEN).map(String::as_str), Some(project.slug.as_str()));
             assert_eq!(t1.labels.get(crate::lanes::TOKEN).map(String::as_str), Some("c-1"));
             assert!(!t1.labels.get(crate::core::L_AGENT).unwrap_or(&String::new()).is_empty());
@@ -5669,7 +5685,7 @@ mod default_line_tests {
             assert_ne!(t2_tab, coord.tab_id);
             assert_eq!(t2.labels.get(crate::core::L_APP_SPACE).map(String::as_str), Some(coord.workspace_id.as_str()));
             assert_eq!(t2.labels.get(crate::lanes::TOKEN).map(String::as_str), Some("c-2"));
-            assert_eq!(app.tab_names.borrow().get(&t2_tab).map(String::as_str), Some("c-2 · review"));
+            assert_eq!(app.tab_names.borrow().get(&t2_tab).map(String::as_str), Some("review"));
         }
         assert!(
             app.calls.borrow().iter().any(|c| c.contains("do tab.new")),

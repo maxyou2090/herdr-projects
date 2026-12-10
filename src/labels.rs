@@ -15,6 +15,26 @@ pub const QUIET_SECS: i64 = 300;
 /// what tells one project's lanes from another's (`lanes::resolve`).
 pub const PROJECT_TOKEN: &str = "hp_project";
 
+/// The `hp_role` value a coordinator's own pane carries (t-0225). A fresh tab
+/// shows a clean title (an arbitrary word), which no pattern can tell from a
+/// person's tab — so `open` marks the pane itself, the same way a `hp shell`
+/// tab says `hp_role = shell`, and `spaces::coordinator_pane` reads it to keep
+/// a Space from being judged empty in the seconds before the record lands.
+/// The ticker rewrites it on every coordinator pane (`report_pane`), so panes
+/// opened before t-0225 claim it too within one tick.
+pub const COORDINATOR_ROLE: &str = "coordinator";
+
+/// Marks `pane` as a coordinator's (`hp_role = coordinator`). Called by `open`
+/// inside the project lock, between the tab's creation and the record write —
+/// the window [`crate::spaces::coordinator_pane`] covers. A failure is left to
+/// the ticker's next report to heal; it is never worth failing `open` for.
+pub fn claim_coordinator_role(herdr: &Core, pane: &str) {
+    if pane.is_empty() {
+        return;
+    }
+    let _ = herdr.set_labels(pane, &[(crate::core::L_ROLE.into(), COORDINATOR_ROLE.into())]);
+}
+
 /// The short word of a group, as the digest prints it.
 pub fn word(group: Group) -> &'static str {
     match group {
@@ -158,48 +178,80 @@ pub fn is_auto_lane_name(name: &str) -> bool {
     auto_lane_number(name).is_some()
 }
 
-/// A coordinator's tab name for one lane, matching the thread `t-xxxx` id style:
-/// - default (`name == "default"`), automatic (`coordinator<N>`), empty, or
-///   equal to `id`: `<lane.id>` (e.g. `c-1`, `c-2`);
-/// - user-named lane (e.g. `fixbug`): `<lane.id> · <lane.name>` (e.g. `c-3 · fixbug`);
-/// - pre-lane project (`None`): `c-1` (`lanes::FALLBACK_ID`).
-pub fn coordinator_tab_label_for_lane(lane: Option<&crate::lanes::Lane>) -> String {
+/// A coordinator's tab name for one lane: a **clean title with no `c-N` id**
+/// (t-0225) — the tab carries the agent icon next to it, so it reads like a
+/// thread tab (`<icon> fixbug`), and the lane id stays in `hp_lane`, `hp lane
+/// list` and the app's tab tooltip:
+/// - a lane whose label or name a person chose (`fixbug`): that word;
+/// - the default lane, an automatic lane (`coordinator<N>`), or an empty name:
+///   the project's display name, except a non-default automatic lane keeps its
+///   raw handle (`coordinator2`) so two lanes never read the same;
+/// - pre-lane project (`None`): the project's display name.
+///
+/// `display` is `project.display_name()` — the same string the lane's own
+/// label was seeded with (`lanes::Registry::from_coordinator`), so the default
+/// lane's tab reads as the project itself and follows every `hp rename`.
+pub fn coordinator_tab_label_for_lane(lane: Option<&crate::lanes::Lane>, display: &str) -> String {
     let Some(lane) = lane else {
-        return crate::lanes::FALLBACK_ID.to_string();
+        return display.to_string();
     };
     let id = lane.id.trim();
-    let id = if id.is_empty() { crate::lanes::FALLBACK_ID } else { id };
-    let name = lane.name.trim();
-    if name.is_empty() || name == crate::lanes::DEFAULT_NAME || name == id || is_auto_lane_name(name) {
-        id.to_string()
+    let display = display.trim();
+    let display = if display.is_empty() {
+        if id.is_empty() { crate::lanes::FALLBACK_ID } else { id }
     } else {
-        format!("{id} · {name}")
+        display
+    };
+    // A word a person chose: label first (`hp lane rename`), else the name.
+    let human = |word: &str| {
+        let word = word.trim();
+        !word.is_empty() && word != crate::lanes::DEFAULT_NAME && word != id && !is_auto_lane_name(word)
+    };
+    if human(&lane.label) {
+        return lane.label.trim().to_string();
+    }
+    if human(&lane.name) {
+        return lane.name.trim().to_string();
+    }
+    // Default lane reads as the project; an extra automatic lane keeps its
+    // handle (`coordinator2`) so two tabs never carry the same words.
+    if lane.name.trim() == crate::lanes::DEFAULT_NAME || id == crate::lanes::FALLBACK_ID {
+        display.to_string()
+    } else {
+        let name = lane.name.trim();
+        if name.is_empty() { display.to_string() } else { name.to_string() }
     }
 }
 
 /// A coordinator's tab name for `project` and an optional lane id:
-/// - pre-lane project (no `lanes.json`): `"c-1"`;
+/// - pre-lane project (no `lanes.json`): the project's display name;
 /// - `lane_id` present and found in `lanes.json`: [`coordinator_tab_label_for_lane`];
-/// - `lane_id` present but not in `lanes.json`: `lane_id` itself;
-/// - `lane_id` absent or empty: the project's default lane (or `"c-1"`).
+/// - `lane_id` present but not in `lanes.json`: `lane_id` itself (honest, and
+///   the registry trouble it names is `doctor`'s to report);
+/// - `lane_id` absent or empty: the project's default lane.
 pub fn coordinator_tab_label(project: &Project, lane_id: Option<&str>) -> String {
+    let display = project.display_name();
     let Some(registry) = crate::lanes::Registry::load(project) else {
-        return crate::lanes::FALLBACK_ID.to_string();
+        return display;
     };
     let lane_id = lane_id.map(str::trim).filter(|id| !id.is_empty());
     match lane_id {
         Some(id) => match registry.get(id) {
-            Some(lane) => coordinator_tab_label_for_lane(Some(lane)),
+            Some(lane) => coordinator_tab_label_for_lane(Some(lane), &display),
             None => id.to_string(),
         },
-        None => coordinator_tab_label_for_lane(registry.default_lane()),
+        None => coordinator_tab_label_for_lane(registry.default_lane(), &display),
     }
 }
 
-/// Whether `label` is a coordinator tab name — either the current `<c-N>` /
-/// `<c-N> · <name>` format or the legacy `coordinator` / `coordinator<N>`
-/// name. Used by `spaces::empty` to recognise a freshly created coordinator
-/// tab before `open` has written its record.
+/// Whether `label` is a **legacy** coordinator tab name — the `coordinator` /
+/// `coordinator<N>` names, or the retired t-0140 lane-id formats (`c-1`,
+/// `c-2`, `c-3 · fixbug`). Panes created before t-0225 carry these until the
+/// ticker renames them; the patterns keep the pre-record protection working
+/// for them ([`spaces::empty`]). A tab opened after t-0225 shows a clean title
+/// instead (an arbitrary word), so it claims its place through
+/// `hp_role = coordinator` ([`COORDINATOR_ROLE`]), written at creation — the
+/// same mechanism a `hp shell` tab uses (`hp_role = shell`).
 pub fn is_coordinator_tab_label(label: &str) -> bool {
     let label = label.trim();
     if label == "coordinator" || is_auto_lane_name(label) {
@@ -240,7 +292,10 @@ pub fn coordinator_display(project: &Project, lane: Option<&str>) -> String {
 /// whose lane the registry names — its lane claim (`docs/lanes.md` §5.1).
 /// `lane` is the id to write as `hp_lane`, or `None` for no claim: a thread
 /// pane never claims a lane, and a project with no lane registry reports none.
-pub fn report_pane(herdr: &Core, pane: &str, display: &str, slug: &str, lane: Option<&str>) {
+/// `role` is the coordinator's `hp_role` marker ([`COORDINATOR_ROLE`]), the
+/// pre-record claim on a fresh tab (`spaces::coordinator_pane`); a thread pane
+/// takes `None` and writes none.
+pub fn report_pane(herdr: &Core, pane: &str, display: &str, slug: &str, lane: Option<&str>, role: Option<&str>) {
     if pane.is_empty() {
         return;
     }
@@ -250,6 +305,9 @@ pub fn report_pane(herdr: &Core, pane: &str, display: &str, slug: &str, lane: Op
     ];
     if let Some(lane) = lane.filter(|lane| !lane.is_empty()) {
         pairs.push((crate::lanes::TOKEN.to_string(), lane.to_string()));
+    }
+    if let Some(role) = role.filter(|role| !role.is_empty()) {
+        pairs.push((crate::core::L_ROLE.into(), role.to_string()));
     }
     let _ = herdr.set_labels(pane, &pairs);
 }
@@ -261,28 +319,29 @@ pub fn report_pane(herdr: &Core, pane: &str, display: &str, slug: &str, lane: Op
 /// `tokens` is what core lists for that pane (`Agent::tokens`, `Pane::tokens`);
 /// a pane that is not in the list at all gets the write as before, since a
 /// missing pane is not evidence that its labels are right.
-pub fn report_pane_unless(herdr: &Core, pane: &str, display: &str, slug: &str, lane: Option<&str>, tokens: Option<&std::collections::BTreeMap<String, String>>) {
+pub fn report_pane_unless(herdr: &Core, pane: &str, display: &str, slug: &str, lane: Option<&str>, role: Option<&str>, tokens: Option<&std::collections::BTreeMap<String, String>>) {
     let Some(tokens) = tokens else {
-        return report_pane(herdr, pane, display, slug, lane);
+        return report_pane(herdr, pane, display, slug, lane, role);
     };
     let says = |key: &str, value: &str| tokens.get(key).is_some_and(|current| current == value);
     let same = says(PROJECT_TOKEN, slug)
         && says("hp_display", display)
         // A lane only matters when it is claimed: `report_pane` never clears one.
-        && lane.is_none_or(|lane| says(crate::lanes::TOKEN, lane));
+        && lane.is_none_or(|lane| says(crate::lanes::TOKEN, lane))
+        && role.is_none_or(|role| says(crate::core::L_ROLE, role));
     if same {
         return;
     }
-    report_pane(herdr, pane, display, slug, lane);
+    report_pane(herdr, pane, display, slug, lane, role);
 }
 
-/// Clears every label this binary set on a pane: its project, display name and
-/// lane claim.
+/// Clears every label this binary set on a pane: its project, display name,
+/// lane claim and coordinator role.
 pub fn clear_pane(herdr: &Core, pane: &str) {
     if pane.is_empty() {
         return;
     }
-    let _ = herdr.clear_labels(pane, &[PROJECT_TOKEN, "hp_display", crate::lanes::TOKEN]);
+    let _ = herdr.clear_labels(pane, &[PROJECT_TOKEN, "hp_display", crate::lanes::TOKEN, crate::core::L_ROLE]);
 }
 
 #[cfg(test)]
@@ -337,20 +396,24 @@ mod tests {
             name: name.into(),
             ..Default::default()
         };
-        assert_eq!(coordinator_tab_label_for_lane(None), "c-1");
-        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-1", "default"))), "c-1");
-        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-2", "coordinator2"))), "c-2");
-        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-4", "coordinator12"))), "c-4");
-        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-2", ""))), "c-2");
-        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-2", "c-2"))), "c-2");
-        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-3", "fixbug"))), "c-3 · fixbug");
-        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-5", "coordinator2x"))), "c-5 · coordinator2x");
+        // A clean title, no `c-N` marker (t-0225): the project's display name
+        // for the default lane, the lane's own word when a person chose one.
+        assert_eq!(coordinator_tab_label_for_lane(None, "Demo"), "Demo");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-1", "default")), "Demo"), "Demo");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-2", "coordinator2")), "Demo"), "coordinator2", "an extra automatic lane keeps its handle, so two tabs never read the same");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-4", "coordinator12")), "Demo"), "coordinator12");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-2", "")), "Demo"), "Demo");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-2", "c-2")), "Demo"), "c-2");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-3", "fixbug")), "Demo"), "fixbug");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-5", "coordinator2x")), "Demo"), "coordinator2x");
+        let labeled = crate::lanes::Lane { id: "c-6".into(), name: "fix".into(), label: "Fix Line".into(), ..Default::default() };
+        assert_eq!(coordinator_tab_label_for_lane(Some(&labeled), "Demo"), "Fix Line", "the label wins over the name");
 
-        // Pre-lane project (no lanes.json) always uses c-1.
+        // Pre-lane project (no lanes.json) reads as the project itself.
         let root = tempfile::tempdir().unwrap();
         let project = crate::project::create(&root.path().join("root"), "demo", vec![]).unwrap();
-        assert_eq!(coordinator_tab_label(&project, None), "c-1");
-        assert_eq!(coordinator_tab_label(&project, Some("c-1")), "c-1");
+        assert_eq!(coordinator_tab_label(&project, None), "Demo");
+        assert_eq!(coordinator_tab_label(&project, Some("c-1")), "Demo");
 
         // Project with lanes.json resolves default, auto-numbered, and custom lanes.
         crate::lanes::Registry {
@@ -364,12 +427,14 @@ mod tests {
         }
         .save(&project)
         .unwrap();
-        assert_eq!(coordinator_tab_label(&project, None), "c-1");
-        assert_eq!(coordinator_tab_label(&project, Some("c-1")), "c-1");
-        assert_eq!(coordinator_tab_label(&project, Some("c-2")), "c-2");
-        assert_eq!(coordinator_tab_label(&project, Some("c-3")), "c-3 · fixbug");
+        assert_eq!(coordinator_tab_label(&project, None), "Demo");
+        assert_eq!(coordinator_tab_label(&project, Some("c-1")), "Demo");
+        assert_eq!(coordinator_tab_label(&project, Some("c-2")), "coordinator2");
+        assert_eq!(coordinator_tab_label(&project, Some("c-3")), "fixbug");
+        assert_eq!(coordinator_tab_label(&project, Some("c-9")), "c-9", "an id no lane owns is shown as it is");
 
-        // Both new and legacy coordinator tab labels are recognized.
+        // Legacy tab labels (pre-t-0225 formats) stay recognized; a clean
+        // title claims its place through `hp_role` instead.
         for valid in ["c-1", "c-2", "c-3 · fixbug", "coordinator", "coordinator2"] {
             assert!(is_coordinator_tab_label(valid), "expected coordinator tab label: {valid}");
         }
