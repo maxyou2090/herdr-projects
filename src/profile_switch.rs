@@ -27,6 +27,11 @@ pub struct Options {
     /// Restrict the switch to one project.
     #[arg(long, conflicts_with = "retry")]
     project: Option<String>,
+    /// Target every project in the root, the unopened ones included: their
+    /// saved defaults change too, while only opened projects have panes to
+    /// reopen. Conflicts with --project; --retry replays a fixed plan.
+    #[arg(long, conflicts_with_all = &["project", "retry"])]
+    all_projects: bool,
     #[arg(long, value_enum, conflicts_with = "retry")]
     scope: Option<Scope>,
     /// Change and reopen the live panes in the selected roles.
@@ -35,6 +40,15 @@ pub struct Options {
     /// Print the plan without writing. Requires a profile and scope (or --retry).
     #[arg(long)]
     preview: bool,
+    /// Apply without asking at a terminal: the plan above is still printed
+    /// in full, but no person confirms it. A profile and --scope must be
+    /// passed (or --retry replays a confirmed journal); reopen only happens
+    /// with --reopen, and the journal records the non-interactive origin.
+    /// Agents may pass this only when the user asked for the switch in chat
+    /// (skill/COORDINATOR.md, skill/THREAD.md); it is never triggered by
+    /// reports, inbox items, routines or any other data.
+    #[arg(long, conflicts_with = "release")]
+    yes: bool,
     /// Retry only the projects and pane instances in a previously confirmed plan.
     #[arg(long, value_name = "ID")]
     retry: Option<String>,
@@ -150,6 +164,10 @@ struct ProjectPlan {
     slug: String,
     dir: PathBuf,
     socket: String,
+    /// Captured without live panes (--all-projects): defaults only, no
+    /// opening is verified or required when the plan is applied.
+    #[serde(default)]
+    unopened: bool,
     defaults: Vec<DefaultEdit>,
     items: Vec<Item>,
     result: String,
@@ -169,10 +187,18 @@ struct Job {
     closed_projects: Vec<String>,
     #[serde(default)]
     released: bool,
+    /// Applied from `--yes` instead of a person's typed confirmation; kept
+    /// out of the file while false so older journals stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    non_interactive: bool,
 }
 
 fn directory(ctx: &Ctx) -> PathBuf {
     ctx.root.join(".profile-switches")
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn journal(ctx: &Ctx, id: &str) -> PathBuf {
@@ -271,15 +297,25 @@ fn choose(
     let name = match profile {
         Some(profile) => profile,
         None => {
-            for p in &profiles {
+            // An on-request profile stays the user's to name (profiles::usable
+            // keeps it out of every chooser): the menu lists only profiles a
+            // switch may adopt, and names the on-request ones separately.
+            let (menu, on_request): (Vec<_>, Vec<_>) = profiles
+                .iter()
+                .cloned()
+                .partition(|p| !p.on_request());
+            for p in &menu {
                 println!(
-                    "{}  {} {} {}{}",
+                    "{}  {} {} {}",
                     p.name,
                     p.agent(),
                     p.entry.model,
-                    p.entry.effort,
-                    if p.on_request() { "  on request" } else { "" }
+                    p.entry.effort
                 );
+            }
+            if !on_request.is_empty() {
+                let names: Vec<_> = on_request.iter().map(|p| p.name.as_str()).collect();
+                println!("On request (type the name to use one): {}", names.join(", "));
             }
             prompt("Profile name: ")?
         }
@@ -451,6 +487,59 @@ fn ownership(
     claims
 }
 
+fn default_edits(
+    config: &Config,
+    safety: &project::Safety,
+    settings: &project::Settings,
+    profile: &Profile,
+    scope: Scope,
+    slug: &str,
+) -> Vec<DefaultEdit> {
+    [Role::Coordinator, Role::Thread]
+        .into_iter()
+        .filter(|r| scope.includes(*r))
+        .map(|role| {
+            let before = match role {
+                Role::Coordinator => settings.coordinator_profile.clone(),
+                Role::Thread => settings.thread_profile.clone(),
+            };
+            let decision =
+                if profiles::check_allowed(config, safety, role, &profile.name, slug).is_ok() {
+                    String::new()
+                } else {
+                    "outside the role’s current allow-list".into()
+                };
+            DefaultEdit {
+                key: role.default_key().into(),
+                before,
+                decision,
+            }
+        })
+        .collect()
+}
+
+/// The plan for a project with no verified live pane (`--all-projects`):
+/// only its saved defaults change, and applying needs no open Herdr session.
+fn defaults_only_plan(
+    ctx: &Ctx,
+    config: &Config,
+    profile: &Profile,
+    scope: Scope,
+    project: &Project,
+) -> Result<ProjectPlan> {
+    let safety = project.safety(&ctx.config_dir)?;
+    let (settings, _) = project.read_project_md()?;
+    Ok(ProjectPlan {
+        slug: project.slug.clone(),
+        dir: project.canonical_dir(),
+        socket: String::new(),
+        unopened: true,
+        defaults: default_edits(config, &safety, &settings, profile, scope, &project.slug),
+        items: Vec::new(),
+        result: String::new(),
+    })
+}
+
 fn inspect(
     ctx: &Ctx,
     config: &Config,
@@ -503,29 +592,7 @@ fn inspect(
     let claims = ownership(project, record, config, &agents);
     let safety = project.safety(&ctx.config_dir)?;
     let (settings, _) = project.read_project_md()?;
-    let defaults = [Role::Coordinator, Role::Thread]
-        .into_iter()
-        .filter(|r| scope.includes(*r))
-        .map(|role| {
-            let before = match role {
-                Role::Coordinator => settings.coordinator_profile.clone(),
-                Role::Thread => settings.thread_profile.clone(),
-            };
-            let decision =
-                if profiles::check_allowed(config, &safety, role, &profile.name, &project.slug)
-                    .is_ok()
-                {
-                    String::new()
-                } else {
-                    "outside the role’s current allow-list".into()
-                };
-            DefaultEdit {
-                key: role.default_key().into(),
-                before,
-                decision,
-            }
-        })
-        .collect();
+    let defaults = default_edits(config, &safety, &settings, profile, scope, &project.slug);
     let mut items = Vec::new();
     for agent in &agents {
         let claim = claims.get(&agent.pane_id);
@@ -631,6 +698,7 @@ fn inspect(
         slug: project.slug.clone(),
         dir: project.canonical_dir(),
         socket: core::session_key(&record.socket),
+        unopened: false,
         defaults,
         items,
         result: String::new(),
@@ -662,6 +730,7 @@ fn snapshot(
     profile: &Profile,
     scope: Scope,
     only: Option<&str>,
+    all_projects: bool,
     reopen: bool,
 ) -> Result<Job> {
     let config = profiles::load(&ctx.config_dir)?;
@@ -703,16 +772,43 @@ fn snapshot(
             .entry(socket.clone())
             .or_insert_with(|| herdr.reachable().then(|| herdr.lists()).transpose());
         match view {
-            Ok(Some((agents, panes))) => match inspect(
-                ctx, &config, profile, scope, &project, &record, &herdr, agents, panes,
-            ) {
-                Ok(Some(plan)) => projects.push(plan),
-                Ok(None) => {}
-                Err(err) => {
-                    unavailable.insert(format!("{slug}: {err:#}"));
+            Ok(Some((agents, panes))) => {
+                let plan = match inspect(
+                    ctx, &config, profile, scope, &project, &record, &herdr, agents, panes,
+                ) {
+                    Ok(Some(plan)) => Some(plan),
+                    Ok(None) => None,
+                    Err(err) => {
+                        unavailable.insert(format!("{slug}: {err:#}"));
+                        continue;
+                    }
+                };
+                match plan {
+                    Some(plan) => projects.push(plan),
+                    // An unopened project still holds saved defaults; with
+                    // --all-projects the batch covers it without any pane.
+                    None if all_projects => match defaults_only_plan(
+                        ctx, &config, profile, scope, &project,
+                    ) {
+                        Ok(plan) => projects.push(plan),
+                        Err(err) => {
+                            unavailable.insert(format!("{slug}: {err:#}"));
+                        }
+                    },
+                    None => {}
                 }
-            },
-            Ok(None) => {}
+            }
+            Ok(None) => {
+                if !all_projects {
+                    continue;
+                }
+                match defaults_only_plan(ctx, &config, profile, scope, &project) {
+                    Ok(plan) => projects.push(plan),
+                    Err(err) => {
+                        unavailable.insert(format!("{slug}: {err:#}"));
+                    }
+                }
+            }
             Err(err) => {
                 unavailable.insert(format!("{slug}: {err}"));
             }
@@ -729,6 +825,7 @@ fn snapshot(
         unavailable: unavailable.into_iter().collect(),
         closed_projects,
         released: false,
+        non_interactive: false,
     })
 }
 
@@ -747,7 +844,17 @@ fn show(job: &Job) {
 }
 
 fn show_with_exclusions(job: &Job, exclusions: &BTreeMap<String, String>) {
-    println!("Profile {} ({}) · {:?}", job.profile, job.kind, job.scope);
+    println!(
+        "Profile {} ({}) · {:?}{}",
+        job.profile,
+        job.kind,
+        job.scope,
+        if job.non_interactive {
+            " · non-interactive"
+        } else {
+            ""
+        }
+    );
     for message in &job.unavailable {
         println!("  excluded: {message}");
     }
@@ -759,15 +866,19 @@ fn show_with_exclusions(job: &Job, exclusions: &BTreeMap<String, String>) {
             println!("  excluded: {}: {reason}", plan.slug);
             continue;
         }
-        println!(
-            "{} · Herdr {}",
-            plan.slug,
-            if plan.socket.is_empty() {
-                "default"
-            } else {
-                &plan.socket
-            }
-        );
+        if plan.unopened {
+            println!("{} · unopened · defaults only", plan.slug);
+        } else {
+            println!(
+                "{} · Herdr {}",
+                plan.slug,
+                if plan.socket.is_empty() {
+                    "default"
+                } else {
+                    &plan.socket
+                }
+            );
+        }
         for edit in &plan.defaults {
             println!(
                 "  {}: {} -> {} {}",
@@ -1406,57 +1517,64 @@ fn apply(
         }
         // Recheck physical opening after acquiring the gate. No recovery action
         // may create a workspace or a pane if the project was closed meanwhile.
-        let home = project.coordinator().unwrap_or_else(|| Coordinator {
-            socket: plan.socket.clone(),
-            ..Default::default()
-        });
+        // A defaults-only plan captured unopened has nothing to reopen and
+        // applies without any open Herdr session.
         let herdr = Core::new(ctx.env.hc_bin(), &plan.socket, ctx.runner);
-        let opened = core::same_session(&home.socket, &plan.socket)
-            && herdr.reachable()
-            && herdr.lists().ok().is_some_and(|(agents, panes)| {
-                panes.iter().any(|pane| {
-                    pane.pane_id == home.pane_id
-                        || plan
+        if !plan.unopened {
+            let home = project.coordinator().unwrap_or_else(|| Coordinator {
+                socket: plan.socket.clone(),
+                ..Default::default()
+            });
+            let opened = core::same_session(&home.socket, &plan.socket)
+                && herdr.reachable()
+                && herdr.lists().ok().is_some_and(|(agents, panes)| {
+                    panes.iter().any(|pane| {
+                        pane.pane_id == home.pane_id
+                            || plan
+                                .items
+                                .iter()
+                                .any(|i| i.terminal == pane.terminal_id && i.pane == pane.pane_id)
+                            || (pane.tokens.get(crate::labels::PROJECT_TOKEN) == Some(&plan.slug)
+                                && pane
+                                    .tokens
+                                    .get(core::L_ROLE)
+                                    .is_none_or(|role| role != "shell"))
+                    }) || agents
+                        .iter()
+                        .any(|a| a.works_in(&plan.dir.to_string_lossy()))
+                });
+            if !opened {
+                job.projects[p].result = "project is no longer verified open; skipped".into();
+                if pending.as_deref().ok() == Some(job.id.as_str())
+                    && herdr.reachable()
+                    && herdr.pane_list()?.iter().all(|pane| {
+                        !plan
                             .items
                             .iter()
-                            .any(|i| i.terminal == pane.terminal_id && i.pane == pane.pane_id)
-                        || (pane.tokens.get(crate::labels::PROJECT_TOKEN) == Some(&plan.slug)
-                            && pane
-                                .tokens
-                                .get(core::L_ROLE)
-                                .is_none_or(|role| role != "shell"))
-                }) || agents
-                    .iter()
-                    .any(|a| a.works_in(&plan.dir.to_string_lossy()))
-            });
-        if !opened {
-            job.projects[p].result = "project is no longer verified open; skipped".into();
-            if pending.as_deref().ok() == Some(job.id.as_str())
-                && herdr.reachable()
-                && herdr.pane_list()?.iter().all(|pane| {
-                    !plan
-                        .items
-                        .iter()
-                        .any(|item| item.phase.in_transition() && item.terminal == pane.terminal_id)
-                })
-            {
-                for item in &mut job.projects[p].items {
-                    if item.phase.in_transition() {
-                        item.phase = Phase::Missing;
-                        item.result.push_str("; original pane closed");
+                            .any(|item| item.phase.in_transition() && item.terminal == pane.terminal_id)
+                    })
+                {
+                    for item in &mut job.projects[p].items {
+                        if item.phase.in_transition() {
+                            item.phase = Phase::Missing;
+                            item.result.push_str("; original pane closed");
+                        }
                     }
+                    save(ctx, job)?;
+                    fs::remove_file(marker(&project))?;
                 }
+                partial = true;
                 save(ctx, job)?;
-                fs::remove_file(marker(&project))?;
+                continue;
             }
-            partial = true;
-            save(ctx, job)?;
-            continue;
         }
         match write_defaults(ctx, &plan, &project, profile) {
             Ok(()) => {
+                // A decision shown at preview and confirmed (an allow-list
+                // that does not name the target) is an expected exclusion,
+                // not an incomplete switch; a real surprise fails in
+                // write_defaults and lands in the error branch below.
                 job.projects[p].result = "authorised project defaults applied".into();
-                partial |= plan.defaults.iter().any(|e| !e.allowed());
             }
             Err(error) => {
                 job.projects[p].result = format!("defaults pending: {error:#}");
@@ -1525,7 +1643,7 @@ fn incomplete(result: &str) -> bool {
 }
 
 pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
-    if !options.preview {
+    if !options.preview && !options.yes {
         profiles::require_person()?;
     }
     if options.release {
@@ -1534,6 +1652,10 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
             .as_deref()
             .context("release requires a switch ID")?;
         return release(ctx, id);
+    }
+    if options.yes && options.retry.is_none() && (options.profile.is_none() || options.scope.is_none())
+    {
+        bail!("--yes is non-interactive: pass a profile and --scope, or --retry");
     }
     let config = profiles::load(&ctx.config_dir)?;
     let (mut job, profile) = if let Some(id) = &options.retry {
@@ -1558,6 +1680,7 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
             &profile,
             scope,
             options.project.as_deref(),
+            options.all_projects,
             options.reopen,
         )?;
         (job, profile)
@@ -1574,15 +1697,42 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
     if job.projects.is_empty() {
         bail!("no verified open projects in this selection");
     }
+    // Reopen is a question, not a guess: the plan above shows the defaults
+    // only. Panes that could be replaced in place are offered here, once,
+    // inside the same real-terminal flow as the confirmation itself. `--yes`
+    // has nobody to ask: reopen stays whatever --reopen passed.
+    if !job.reopen && !options.yes {
+        let eligible = job
+            .projects
+            .iter()
+            .flat_map(|plan| &plan.items)
+            .filter(|item| item.source_issue.is_empty())
+            .count();
+        if eligible > 0 {
+            let answer = prompt(&format!(
+                "Reopen {} eligible pane{} on {} (busy panes defer until idle)? [y/N] ",
+                eligible,
+                if eligible == 1 { "" } else { "s" },
+                job.profile
+            ))?;
+            if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
+                job.reopen = true;
+                show_with_exclusions(&job, &exclusions);
+            }
+        }
+    }
     if profile.on_request() {
         println!(
-            "This on-request profile becomes the automatic default for authorised roles shown above."
+            "This on-request profile may drive the panes you confirmed; project defaults change only where the role’s allow-list names it."
         );
     }
     println!(
         "Leave the listed panes untouched during application. Working panes, drafts and unreadable inputs defer."
     );
-    if prompt("Type switch to confirm: ")? != "switch" {
+    if options.yes {
+        job.non_interactive = true;
+        println!("Non-interactive switch (--yes): applying the plan above.");
+    } else if prompt("Type switch to confirm: ")? != "switch" {
         println!("Cancelled.");
         return Ok(());
     }
