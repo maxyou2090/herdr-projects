@@ -560,6 +560,9 @@ fn friendly_issue(issue: &str) -> &str {
         "target launch arguments already select a session or a non-interactive mode" => {
             "启动参数包含会话或非交互标志"
         }
+        "target Codex launch has an option without its value" => "Codex 启动选项缺少值",
+        "target Codex launch overrides the managed interactive startup" => "Codex 启动选项覆盖了受管交互启动",
+        "target Codex launch has a subcommand or startup prompt" => "Codex 启动参数包含子命令或首条提示",
         other => other,
     }
 }
@@ -686,7 +689,7 @@ pub(crate) fn render_plan_to_string(
             ));
         }
 
-        if !plan.items.is_empty() {
+        if show_reopen_targets && !plan.items.is_empty() {
             let pane_width = plan
                 .items
                 .iter()
@@ -698,7 +701,7 @@ pub(crate) fn render_plan_to_string(
                 let prefix = if idx == 0 { "活跃窗格" } else { "        " };
                 let pane_label = format!("{} ({})", item.owner.name(), item.pane);
                 let detail =
-                    format_plan_item(item, job, show_reopen_targets, style);
+                    format_plan_item(item, job, style);
                 out.push_str(&format!(
                     "    {}  {:<width$}  {}\n",
                     style.dim(prefix),
@@ -750,7 +753,6 @@ fn format_default_edit(edit: &DefaultEdit, target: &str, style: Style) -> String
 fn format_plan_item(
     item: &Item,
     job: &Job,
-    show_reopen_targets: bool,
     style: Style,
 ) -> String {
     let current = if item.origin.profile.is_empty() {
@@ -758,9 +760,6 @@ fn format_plan_item(
     } else {
         item.origin.profile.as_str()
     };
-    if !show_reopen_targets {
-        return format!("{}  {}", style.dim(current), style.dim("[仅更新默认配置]"));
-    }
     if item.phase == Phase::Complete {
         return format!("{}  {}", style.accent(&job.profile), style.ok("[已完成]"));
     }
@@ -777,7 +776,7 @@ fn format_plan_item(
         return format!(
             "{}  {}",
             style.dim(current),
-            style.warn(&format!("[{}·将跳过]", friendly_issue(&item.source_issue)))
+            style.warn(&format!("[{}]", friendly_issue(&item.source_issue)))
         );
     }
     let same_running = item.origin.profile == job.profile
@@ -1114,13 +1113,22 @@ fn friendly_item_result(raw: &str) -> String {
     }
     if raw.contains("native session rejected or replaced") {
         notes.push("原会话不可复用，已开启新会话".to_string());
-    } else if raw.contains("exact native session selected") || raw.contains("native reopen requested") {
+    } else if raw.contains("native session observed") {
         notes.push("已复用原会话".to_string());
+    } else if raw.contains("native session unconfirmed") || raw.contains("native reopen requested") {
+        notes.push("已请求续接，尚未确认会话 ID".to_string());
     }
-    if raw.contains("AGY excerpt prepared") || raw.contains("excerpt prepared") {
-        notes.push("已附带对话摘录".to_string());
+    if raw.contains("excerpt prepared") {
+        let status = if raw.contains("handoff turn started") {
+            "交接包含对话摘录"
+        } else {
+            "已准备对话摘录"
+        };
+        notes.push(status.to_string());
     } else if raw.contains("AGY excerpt unavailable") || raw.contains("excerpt unavailable") {
         notes.push("对话摘录不可用".to_string());
+    } else if raw.contains("no eligible conversation excerpt") {
+        notes.push("仅交接项目上下文".to_string());
     }
     if raw.contains("handoff submission unconfirmed") {
         notes.push("交接发送未确认，请检查窗格".to_string());

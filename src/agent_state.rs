@@ -47,6 +47,67 @@ const QUIET_READS: u32 = 3;
 /// drawing its first screen, and that drawing is not a turn.
 const WARMUP_READS: u32 = 3;
 
+fn codex_sparkle(ch: char) -> bool {
+    ('\u{2800}'..='\u{28ff}').contains(&ch)
+}
+
+/// The fresh Codex composer can animate braille dots on and beside its
+/// placeholder. Ignore that redraw for status observation only.
+fn codex_activity_screen(plain: String) -> String {
+    let mut rows: Vec<_> = plain.lines().collect();
+    let Some(at) = rows.iter().rposition(|line| line.trim_start().starts_with('›')) else {
+        return plain;
+    };
+    let composer: String = rows[at].chars().filter(|&ch| !codex_sparkle(ch)).collect();
+    if composer.trim_start().strip_prefix('›').is_none_or(|text| text.trim() != "Ask Codex to do anything") {
+        return plain;
+    }
+    let end = (at + 2).min(rows.len());
+    for row in &mut rows[at.saturating_sub(1)..end] {
+        if row.chars().all(|ch| ch.is_whitespace() || codex_sparkle(ch)) {
+            *row = "";
+        }
+    }
+    rows[at] = "› Ask Codex to do anything";
+    rows.join("\n")
+}
+
+fn codex_welcome_only(plain: &str) -> bool {
+    let mut rows = plain.lines().rev();
+    if !rows.any(|line| line.trim_start().starts_with('›')) {
+        return false;
+    }
+    for line in rows {
+        let line = line.trim();
+        if line.starts_with('›') {
+            return false;
+        }
+        if line == "To get started, describe a task or try one of these commands:" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Codex draws this elapsed-time indicator in the live region immediately
+/// above the composer. A startup redraw alone has no such indicator.
+fn codex_turn_running(plain: &str) -> bool {
+    let mut lines = plain.lines().rev();
+    if !lines.any(|line| line.trim_start().starts_with('›')) {
+        return false;
+    }
+    lines.take(6).take_while(|line| !line.trim_start().starts_with('›')).any(|line| {
+        let Some((head, _)) = line.trim_start().split_once(" • esc to interrupt)") else {
+            return false;
+        };
+        head.rsplit_once('(').is_some_and(|(_, elapsed)| {
+            elapsed.ends_with('s')
+                && elapsed.bytes().any(|ch| ch.is_ascii_digit())
+                && elapsed.bytes().all(|ch| ch.is_ascii_digit() || matches!(ch, b's' | b'm' | b'h' | b' '))
+        })
+    })
+}
+
 /// A state the wrapper can report from a screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -99,6 +160,8 @@ impl Watcher {
     /// conclude anything.
     pub fn observe(&mut self, screen: &str) -> Option<State> {
         let plain = prompt_box::plain(screen);
+        let codex = self.kind == "codex";
+        let plain = if codex { codex_activity_screen(plain) } else { plain };
         let changed = !self.last.is_empty() && plain != self.last;
         self.last = plain;
         self.reads += 1;
@@ -115,15 +178,19 @@ impl Watcher {
         self.blocked = 0;
 
         // A layout this binary cannot read (a scrolled view, an unknown kind, a
-        // dialog it has no phrase for) says nothing about the turn, and a fresh
-        // pane says nothing either.
-        let draft = prompt_box::check(&self.kind, screen);
-        if self.reads <= WARMUP_READS || draft == Draft::Unknown {
+        // dialog it has no phrase for) says nothing about the turn. During
+        // startup, only Codex's explicit running indicator bypasses warmup.
+        let draft = prompt_box::check(&self.kind, if codex { &self.last } else { screen });
+        let running = codex && codex_turn_running(&self.last);
+        if !running && (self.reads <= WARMUP_READS || draft == Draft::Unknown) {
             self.quiet = 0;
             return None;
         }
 
-        if changed {
+        // Pasting a draft redraws the Codex composer before the submit key
+        // arrives. That redraw must not confirm the handoff.
+        let activity = changed && (!codex || draft == Draft::Empty && !codex_welcome_only(&self.last));
+        if running || activity {
             self.quiet = 0;
             if self.state == State::Working {
                 return None;

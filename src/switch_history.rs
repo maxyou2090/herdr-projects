@@ -629,12 +629,11 @@ fn codex_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<String> {
 }
 
 fn strip_agy_user_wrapper(content: &str) -> &str {
-    if let Some(after_open) = content.split_once("<USER_REQUEST>").map(|(_, rest)| rest)
-        && let Some((inner, _)) = after_open.split_once("</USER_REQUEST>")
-    {
-        return inner.trim();
+    let text = content.trim();
+    if let Some(wrapped) = text.strip_prefix("<USER_REQUEST>") {
+        return wrapped.split_once("</USER_REQUEST>").map_or("", |(inner, _)| inner.trim());
     }
-    content.trim()
+    text
 }
 
 fn agy_transcript_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<String> {
@@ -693,8 +692,10 @@ pub(crate) fn extract_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<S
     match origin.kind.as_str() {
         "pi" => pi_excerpt(ctx, origin, cwd),
         "codex" => codex_excerpt(ctx, origin, cwd),
-        "agy" => agy_transcript_excerpt(ctx, origin, cwd)
-            .or_else(|_| agy_excerpt(ctx, origin, cwd)),
+        "agy" => agy_transcript_excerpt(ctx, origin, cwd).or_else(|transcript| {
+            agy_excerpt(ctx, origin, cwd)
+                .with_context(|| format!("AGY transcript could not be read ({transcript:#}); index fallback failed"))
+        }),
         other => bail!("no local transcript reader for source harness `{other}`"),
     }
 }

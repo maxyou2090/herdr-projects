@@ -603,14 +603,12 @@ fn inspect(
                     "pane has no verified running managed process"
                 } else if permitted.is_err() {
                     "target profile is outside the role’s allow-list"
-                } else if original_args_conflict(&target_args) {
-                    "target launch arguments already select a session or a non-interactive mode"
                 } else if exit_command(&origin.kind).is_none() {
                     "source harness has no verified graceful exit command"
                 } else if !prompt_box::knows(profile.agent()) {
                     "target harness has no supported input-box check"
                 } else {
-                    ""
+                    launch_conflict(profile.agent(), &target_args).unwrap_or("")
                 };
                 (
                     hash(&target_args)?,
@@ -659,7 +657,52 @@ fn inspect(
     }))
 }
 
-fn original_args_conflict(args: &[String]) -> bool {
+fn launch_conflict(kind: &str, args: &[String]) -> Option<&'static str> {
+    if kind == "codex" {
+        // Codex uses -c for a config override and -p for a config profile.
+        // Bare operands select a command (including resume/fork/exec) or
+        // submit an initial prompt. Neither belongs in a managed reopen.
+        let mut iter = args.iter().peekable();
+        while let Some(arg) = iter.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (arg.as_str(), None),
+            };
+            match flag {
+                "--model" | "-m" | "--config" | "-c" | "--profile" | "-p"
+                | "--sandbox" | "-s" | "--ask-for-approval" | "-a" | "--add-dir"
+                | "--local-provider" | "--enable" | "--disable" => {
+                    let value = inline.or_else(|| {
+                        iter.next_if(|value| !value.starts_with('-')).map(String::as_str)
+                    });
+                    if value.is_none_or(str::is_empty) {
+                        return Some("target Codex launch has an option without its value");
+                    }
+                }
+                "--cd" | "-C" | "--worktree" | "--remote" | "--remote-auth-token-env"
+                | "--image" | "-i" | "--" | "-" | "--help" | "-h" | "--version" | "-V" => {
+                    return Some("target Codex launch overrides the managed interactive startup");
+                }
+                _ if flag.starts_with("-C") || flag.starts_with("-i") => {
+                    return Some("target Codex launch overrides the managed interactive startup");
+                }
+                _ if !flag.starts_with('-') => {
+                    return Some("target Codex launch has a subcommand or startup prompt");
+                }
+                _ => {
+                    if managed_mode_conflict(std::slice::from_ref(arg)) {
+                        return Some("target launch arguments already select a session or a non-interactive mode");
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    managed_mode_conflict(args)
+        .then_some("target launch arguments already select a session or a non-interactive mode")
+}
+
+fn managed_mode_conflict(args: &[String]) -> bool {
     coordinator::names_a_session(args)
         || args.iter().any(|arg| {
             matches!(
@@ -911,8 +954,11 @@ fn authorised_args(
         &ctx.env.home,
     );
     let launch = safety.launch_args(profile.agent(), &args, Some(Path::new(&item.cwd)));
-    if hash(&launch)? != item.launch_fingerprint || original_args_conflict(&launch) {
+    if hash(&launch)? != item.launch_fingerprint {
         bail!("target launch arguments changed since confirmation");
+    }
+    if let Some(reason) = launch_conflict(profile.agent(), &launch) {
+        bail!("{reason}");
     }
     Ok(launch)
 }
@@ -1115,6 +1161,26 @@ fn handmade_prompt(
     Ok(prompt)
 }
 
+fn prepare_handoff(ctx: &Ctx, project: &Project, plan: &ProjectPlan, item: &mut Item) -> Result<()> {
+    let excerpt = match history::extract_excerpt(ctx, &item.origin, &item.cwd) {
+        Ok(text) if text.is_empty() => {
+            item.result.push_str("; no eligible conversation excerpt");
+            text
+        }
+        Ok(text) => {
+            item.result.push_str("; conversation excerpt prepared");
+            text
+        }
+        Err(error) => {
+            item.result
+                .push_str(&format!("; conversation excerpt unavailable: {error:#}"));
+            String::new()
+        }
+    };
+    item.handoff = handmade_prompt(project, plan, item, &excerpt)?;
+    Ok(())
+}
+
 fn record_target(
     project: &Project,
     plan: &ProjectPlan,
@@ -1205,12 +1271,26 @@ fn ready_target(herdr: &Core, item: &Item, profile: &Profile) -> Result<Agent> {
             && live_source(&fate)
             && fate.status_app == profile.agent()
             && core::own_dir(&agent.cwd, &agent.foreground_cwd) == item.cwd
-            && agent.ready()
-            && draft_state(herdr, &agent) == Draft::Empty
         {
-            let ready_at = since.get_or_insert_with(Instant::now);
-            if ready_at.elapsed() >= Duration::from_secs(1) {
-                return Ok(agent);
+            if let Ok(screen) = herdr.agent_screen(&item.pane) {
+                if let Some(reason) = crate::trust_screen::detect(profile.agent(), &screen) {
+                    bail!("replacement is waiting at a startup dialog: {reason}");
+                }
+                if profile.agent() == "codex" && prompt_box::is_codex_update_prompt(&screen) {
+                    bail!("replacement is waiting at the Codex update prompt");
+                }
+                if agent.ready() && prompt_box::check(profile.agent(), &screen) == Draft::Empty {
+                    let (pid, settled) = since.get_or_insert_with(|| (fate.foreground_pid, Instant::now()));
+                    if *pid != fate.foreground_pid {
+                        since = Some((fate.foreground_pid, Instant::now()));
+                    } else if settled.elapsed() >= Duration::from_secs(1) {
+                        return Ok(agent);
+                    }
+                } else {
+                    since = None;
+                }
+            } else {
+                since = None;
             }
         } else {
             since = None;
@@ -1292,19 +1372,7 @@ fn replace(
         item.resume = resume;
         item.result = note;
         if item.resume.is_none() || item.origin.kind != profile.agent() {
-            let mut excerpt = String::new();
-            match history::extract_excerpt(ctx, &item.origin, &item.cwd) {
-                Ok(text) => {
-                    excerpt = text;
-                    if !excerpt.trim().is_empty() {
-                        item.result.push_str("; conversation excerpt prepared");
-                    }
-                }
-                Err(error) => item
-                    .result
-                    .push_str(&format!("; conversation excerpt unavailable: {error:#}")),
-            }
-            item.handoff = handmade_prompt(project, &plan, &item, &excerpt)?;
+            prepare_handoff(ctx, project, &plan, &mut item)?;
         }
         item.target_id = match &item.resume {
             Some(session) => session.id.clone(),
@@ -1315,6 +1383,9 @@ fn replace(
         save_item(ctx, job, p, i, &item)?;
     }
     if let Some(resume) = &item.resume {
+        if resume.kind != profile.agent() {
+            bail!("saved native session belongs to another harness");
+        }
         let store = history::store(ctx, profile.agent(), &item.cwd, &launch);
         // Validate before the original process exits. After a successful
         // launch the journal resumes bookkeeping without reopening the file.
@@ -1349,7 +1420,6 @@ fn replace(
         item.phase = Phase::Launching;
         save_item(ctx, job, p, i, &item)?;
     }
-    let mut just_settled = false;
     if item.phase == Phase::Launching {
         if shell(&herdr.terminal_fate(&item.pane)?, item.shell_pid) {
             if !Path::new(&item.cwd).is_dir() {
@@ -1365,7 +1435,6 @@ fn replace(
             )?;
         }
         let agent = ready_target(&herdr, &item, profile)?;
-        just_settled = true;
         let wrong_id = !item.target_id.is_empty()
             && !agent.session_id().is_empty()
             && agent.session_id() != item.target_id;
@@ -1390,11 +1459,8 @@ fn replace(
             item.result
                 .push_str("; native session rejected or replaced");
             if item.handoff.is_empty() {
-                let excerpt = history::extract_excerpt(ctx, &item.origin, &item.cwd).unwrap_or_default();
-                item.handoff = handmade_prompt(project, &plan, &item, &excerpt)?;
+                prepare_handoff(ctx, project, &plan, &mut item)?;
             }
-        } else if item.resume.is_some() {
-            item.result.push_str("; native reopen requested");
         }
         item.phase = Phase::Started;
         save_item(ctx, job, p, i, &item)?;
@@ -1407,12 +1473,10 @@ fn replace(
             .push_str("; handoff submission unconfirmed, inspect the pane and journal");
     } else if item.phase == Phase::Started {
         if !item.handoff.is_empty() {
-            if !just_settled {
-                ready_target(&herdr, &item, profile)?;
-            }
+            let agent = ready_target(&herdr, &item, profile)?;
             item.phase = Phase::Sending;
             save_item(ctx, job, p, i, &item)?;
-            match herdr.agent_prompt_confirmed(&item.pane, &item.handoff) {
+            match herdr.agent_prompt_confirmed_ready(&item.pane, &item.handoff, &agent.agent_status) {
                 Ok(()) => {
                     item.result.push_str("; handoff turn started");
                     if item.observed_target_id.is_empty()
@@ -1434,6 +1498,17 @@ fn replace(
             }
         }
         item.phase = Phase::Complete;
+    }
+    if item.phase == Phase::Complete
+        && item.resume.is_some()
+        && !item.result.contains("native session rejected")
+        && !item.result.contains("native reopen requested")
+    {
+        item.result.push_str(if item.observed_target_id == item.target_id {
+            "; native session observed"
+        } else {
+            "; native session unconfirmed"
+        });
     }
     save_item(ctx, job, p, i, &item)
 }

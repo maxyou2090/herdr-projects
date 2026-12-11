@@ -128,7 +128,7 @@ impl std::error::Error for CoreError {}
 
 /// core refused the prompt before typing anything.
 pub fn refused_before_typing(error: &CoreError) -> bool {
-    matches!(error.code.as_str(), "agent_blocked" | "pane_not_found" | "unreachable")
+    matches!(error.code.as_str(), "agent_blocked" | "pane_not_found" | "unreachable" | "status_mismatch")
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
@@ -849,12 +849,15 @@ impl<'a> Core<'a> {
     /// Runs one `hc` command and returns its JSON result.
     fn json(&self, args: &[&str], timeout: Duration) -> Result<serde_json::Value, CoreError> {
         let cmd = self.cmd(timeout).arg("--json").args(args.iter().copied());
+        // Omit the body of a send from diagnostics. A switch handoff can
+        // contain excerpts of a private conversation.
+        let command = || if args.first() == Some(&"send") { "send".into() } else { args.join(" ") };
         let out = self.runner.run(&cmd).map_err(|e| CoreError {
             code: "unreachable".into(),
             message: format!("{e:#}"),
         })?;
         if out.timed_out {
-            return Err(CoreError { code: "timeout".into(), message: format!("`hc {}` timed out", args.join(" ")) });
+            return Err(CoreError { code: "timeout".into(), message: format!("`hc {}` timed out", command()) });
         }
         if out.success() {
             let text = out.stdout.trim();
@@ -863,7 +866,7 @@ impl<'a> Core<'a> {
             }
             return serde_json::from_str(text).map_err(|e| CoreError {
                 code: "failed".into(),
-                message: format!("`hc {}` reply did not parse: {e}", args.join(" ")),
+                message: format!("`hc {}` reply did not parse: {e}", command()),
             });
         }
         // `hc` prints one JSON object with `error` on stderr when asked for JSON.
@@ -881,7 +884,7 @@ impl<'a> Core<'a> {
             let message = if hint.is_empty() { message } else { format!("{message} ({hint})") };
             return Err(CoreError { code, message });
         }
-        Err(CoreError { code: "failed".into(), message: format!("`hc {}`: {}", args.join(" "), out.error_text()) })
+        Err(CoreError { code: "failed".into(), message: format!("`hc {}`: {}", command(), out.error_text()) })
     }
 
     /// Every live local terminal of this session, with its labels.
@@ -1854,9 +1857,30 @@ impl<'a> Core<'a> {
 
     /// Submits a prompt and returns core's word on whether the turn started.
     pub fn agent_prompt_confirmed(&self, target: &str, text: &str) -> Result<(), CoreError> {
-        let result = self.json(&["send", target, "--", text], PROMPT_WAIT + Duration::from_secs(5));
+        self.confirm_prompt(target, &["send", target, "--", text], false)
+    }
+
+    /// Core can enforce `idle` during input arbitration but doesn't accept
+    /// `--if done`. In both cases check the status at paste time before taking
+    /// `started` as evidence of a new turn.
+    pub(crate) fn agent_prompt_confirmed_ready(&self, target: &str, text: &str, state: &str) -> Result<(), CoreError> {
+        if state == "idle" {
+            self.confirm_prompt(target, &["send", "--if", "idle", target, "--", text], true)
+        } else {
+            self.confirm_prompt(target, &["send", target, "--", text], true)
+        }
+    }
+
+    fn confirm_prompt(&self, target: &str, args: &[&str], require_ready: bool) -> Result<(), CoreError> {
+        let result = self.json(args, PROMPT_WAIT + Duration::from_secs(5));
         view::forget_pane(&self.session, target);
         let result = result?;
+        if require_ready && !result["status"].as_str().is_some_and(ready_state) {
+            return Err(CoreError {
+                code: "agent_prompt_stalled".into(),
+                message: format!("{target} was not confirmed ready when the handoff was submitted"),
+            });
+        }
         match result["started"].as_bool() {
             Some(true) => Ok(()),
             // The program does not report status, or it took the text without
