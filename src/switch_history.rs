@@ -109,6 +109,45 @@ pub(crate) fn store(ctx: &Ctx, kind: &str, cwd: &str, args: &[String]) -> Option
     })
 }
 
+pub(crate) fn running_store(ctx: &Ctx, kind: &str, cwd: &str, argv: &[String]) -> Option<Store> {
+    if kind == "agy" {
+        return store(ctx, kind, cwd, &[]);
+    }
+    let is_executable =
+        |arg: &str, name: &str| Path::new(arg).file_name().is_some_and(|part| part == name);
+    let (program, args) = argv.split_first()?;
+    let expected = crate::profiles::executable(kind);
+    let flags = if is_executable(program, "hp-agent") {
+        let (child, flags) = args.split_first()?;
+        if !is_executable(child, expected) {
+            return None;
+        }
+        flags
+    } else if is_executable(program, expected) {
+        args
+    } else {
+        return None;
+    };
+    if kind == "pi"
+        && let Some(session) =
+            setting(flags, "--session").filter(|p| p.is_absolute() && p.is_file())
+    {
+        let header = json_prefix(&session, 256 * 1024, true)?;
+        if header["type"] == "session"
+            && header["cwd"]
+                .as_str()
+                .is_some_and(|p| same_dir(Path::new(p), Path::new(cwd)))
+        {
+            return Some(Store {
+                path: session.canonicalize().ok()?.parent()?.into(),
+                account: None,
+            });
+        }
+        return None;
+    }
+    store(ctx, kind, cwd, flags)
+}
+
 pub(crate) fn native(
     ctx: &Ctx,
     origin: &Origin,

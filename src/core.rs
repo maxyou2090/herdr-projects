@@ -426,6 +426,7 @@ pub struct TerminalFate {
     pub pid: Option<u32>,
     pub foreground_pid: Option<u32>,
     pub foreground_name: String,
+    pub foreground_args: Vec<String>,
     pub exit_code: Option<i32>,
     /// True when a program in the terminal has reported a status over OSC 7501.
     /// A shell never does, so this is what tells an agent's terminal from the
@@ -471,6 +472,8 @@ struct TermForeground {
     pid: Option<u32>,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    argv: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1441,6 +1444,7 @@ impl<'a> Core<'a> {
             pid: term.pid,
             foreground_pid: term.foreground.as_ref().and_then(|f| f.pid),
             foreground_name: term.foreground.as_ref().map(|f| f.name.clone()).unwrap_or_default(),
+            foreground_args: term.foreground.as_ref().map(|f| f.argv.clone()).unwrap_or_default(),
             exit_code: term.exit_code,
             reported: term.reported,
             status_app: if term.reported {

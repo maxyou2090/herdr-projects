@@ -120,6 +120,8 @@ struct Item {
     draft: String,
     source_issue: String,
     launch_fingerprint: String,
+    #[serde(default)]
+    target_store: Option<history::Store>,
     phase: Phase,
     resume: Option<Origin>,
     target_id: String,
@@ -540,22 +542,13 @@ fn inspect(
         } else {
             agent.session_id().to_string()
         };
-        let old = config
-            .get(&original_profile)
-            .filter(|p| p.agent() == agent.agent);
-        let source_args = owner
-            .role()
-            .zip(old.as_ref())
-            .map(|(role, p)| args(ctx, project, config, p, role, &cwd))
-            .transpose()?
-            .unwrap_or_default();
         let origin = Origin {
-            store: history::store(ctx, &agent.agent, &cwd, &source_args),
+            store: history::running_store(ctx, &agent.agent, &cwd, &fate.foreground_args),
             id,
             kind: agent.agent.clone(),
             profile: original_profile,
         };
-        let (launch_fingerprint, source_issue) = match owner.role() {
+        let (launch_fingerprint, target_store, source_issue) = match owner.role() {
             Some(role) if scope.includes(role) && issue.is_empty() => {
                 let permitted = profiles::resolve(
                     config,
@@ -584,12 +577,16 @@ fn inspect(
                 } else {
                     ""
                 };
-                (hash(&target_args)?, issue.to_string())
+                (
+                    hash(&target_args)?,
+                    history::store(ctx, profile.agent(), &cwd, &target_args),
+                    issue.to_string(),
+                )
             }
             Some(role) if !scope.includes(role) => {
-                (String::new(), "role outside selected scope".into())
+                (String::new(), None, "role outside selected scope".into())
             }
-            _ => (String::new(), issue),
+            _ => (String::new(), None, issue),
         };
         let draft = format!("{:?}", draft_state(herdr, agent));
         items.push(Item {
@@ -605,6 +602,7 @@ fn inspect(
             draft,
             source_issue,
             launch_fingerprint,
+            target_store,
             phase: Phase::Pending,
             resume: None,
             target_id: String::new(),
@@ -746,8 +744,18 @@ fn show(job: &Job) {
             } else {
                 (job.profile.as_str(), "eligible for in-place reopen")
             };
+            let domain = if job.reopen
+                && item.origin.kind == job.kind
+                && item.origin.store.is_some()
+                && item.target_store.is_some()
+                && item.origin.store != item.target_store
+            {
+                " · storage domain changes"
+            } else {
+                ""
+            };
             println!(
-                "  {} {}: {} ({}) -> {} · {} · draft {} · {}",
+                "  {} {}: {} ({}) -> {} · {} · draft {} · {}{}",
                 item.owner.name(),
                 item.pane,
                 profile,
@@ -755,7 +763,8 @@ fn show(job: &Job) {
                 target,
                 item.state,
                 item.draft,
-                reason
+                reason,
+                domain
             );
             if !item.result.is_empty() {
                 println!("    {:?}: {}", item.phase, item.result);
@@ -1133,10 +1142,21 @@ fn replace(
     owner_current(project, &plan, &item, profile)?;
     let mut launch = authorised_args(ctx, project, &plan, &item, profile)?;
     if item.phase == Phase::Pending {
+        let target_store = history::store(ctx, profile.agent(), &item.cwd, &launch);
+        if target_store != item.target_store {
+            bail!("target storage domain changed since the preview");
+        }
         if item.origin.profile == profile.name && item.origin.kind == profile.agent() {
-            item.phase = Phase::Complete;
-            item.result = "already runs the target profile".into();
-            return save_item(ctx, job, p, i, &item);
+            if item.origin.store.is_none() {
+                bail!(
+                    "same profile, but the running storage domain could not be verified; pane kept"
+                );
+            }
+            if item.origin.store == target_store {
+                item.phase = Phase::Complete;
+                item.result = "already runs the target profile and storage domain".into();
+                return save_item(ctx, job, p, i, &item);
+            }
         }
         let source = matching_source(&herdr, &item, &fate)?;
         if !source.session_id().is_empty() {
