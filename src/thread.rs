@@ -126,6 +126,9 @@ pub struct Thread {
     /// project's allow-list again at every launch. Empty on a thread started
     /// before profiles: it launches as the built-in `agent` plus `agent_args`.
     pub profile: String,
+    /// Native resume identity from this worker's own harness and launch profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session: Option<NativeSession>,
     /// Before profiles: a model flag for the agent CLI (checked again by the
     /// ticker). New threads leave it empty.
     pub agent_args: Vec<String>,
@@ -180,6 +183,19 @@ pub struct Thread {
     /// Empty on ordinary threads; skipped when empty for backwards compatibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NativeSession {
+    pub id: String,
+    pub kind: String,
+    pub profile: String,
+}
+
+impl NativeSession {
+    pub fn matches(&self, kind: &str, profile: &str) -> bool {
+        !self.id.is_empty() && self.kind == kind && self.profile == profile
+    }
 }
 
 fn is_cancelled_or_abandoned_reason(reason: &str) -> bool {

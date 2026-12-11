@@ -236,6 +236,8 @@ pub fn start(ctx: &Ctx, slug: &str, args: StartArgs) -> Result<Thread> {
     let (settings, _) = project.read_project_md()?;
     // Without a running ticker nothing launches.
     ticker::start(ctx)?;
+    let _transition = project.terminal_transition()?;
+    crate::lifecycle::require_launch_enabled(&project)?;
     let view = require_session(ctx, &project)?;
 
     let repo = match &args.repo {
@@ -584,7 +586,9 @@ fn place_thread(project: &Project, view: &SessionView, record: &Thread, folder: 
     let _lock = project.lock()?;
     let created = place(project, view, record, folder)?;
     thread::update_locked(project, &record.id, before_finish)?;
-    finish_place(project, view, &record.id, &created, folder)
+    let placed = finish_place(project, view, &record.id, &created, folder)?;
+    report_thread_tokens(&view.herdr, &placed, &project.slug);
+    Ok(placed)
 }
 
 /// Records where a placement ended, so the ticker, a restart and a resolve all
@@ -719,14 +723,12 @@ pub fn restart_plan(thread: &Thread, live: &Live, branch_exists: bool, now: jiff
 /// worktree or a new tab, with the same or another profile.
 pub fn restart(ctx: &Ctx, slug: &str, id: &str, profile: Option<&str>) -> Result<Thread> {
     let project = Project::load(&ctx.root, slug)?;
-    let _terminal_gate = project.try_terminal_transition(false)?;
-    if crate::profile_switch::paused(&project) {
-        bail!("a profile switch is pending for `{slug}`; review its journal and retry the switch");
-    }
-    let record = thread::load(&project, id)?;
     let profile = profile.map(|name| thread_profile(ctx, &project, Some(name))).transpose()?;
     // Settle any older ticker before examining the pane state; no restart pane changes happen yet.
     ticker::start(ctx)?;
+    let _transition = project.terminal_transition()?;
+    crate::lifecycle::require_launch_enabled(&project)?;
+    let record = thread::load(&project, id)?;
     let view = require_session(ctx, &project)?;
     let (agents, panes) = (&view.agents, &view.panes);
     let now = jiff::Timestamp::now();
@@ -761,11 +763,10 @@ pub fn restart(ctx: &Ctx, slug: &str, id: &str, profile: Option<&str>) -> Result
                     if !folder.is_dir() {
                         bail!("{}: its worktree {} is not there any more", record.id, folder.display());
                     }
-                    let created = place(&project, &view, &record, &folder)?;
-                    if let Err(error) = view.herdr.worktree_mark(&created.pane_id, &record.worktree_path) {
-                        eprintln!("warning: could not mark pane {} as worktree {} ({error})", created.pane_id, record.worktree_path);
+                    let placed = place_thread(&project, &view, &record, &folder, |_| {})?;
+                    if let Err(error) = view.herdr.worktree_mark(&placed.pane_id, &record.worktree_path) {
+                        eprintln!("warning: could not mark pane {} as worktree {} ({error})", placed.pane_id, record.worktree_path);
                     }
-                    finish_place(&project, &view, id, &created, &folder)?;
                 }
                 _ => {
                     place_tab(&project, &view, &record)?;
@@ -1628,6 +1629,8 @@ pub fn unqueue(ctx: &Ctx, slug: &str, id: &str, cancel: bool) -> Result<UnqueueR
         return Ok(UnqueueResult { thread: cancelled, conflict_id: None, conflict_title: None });
     }
 
+    let _transition = project.terminal_transition()?;
+    crate::lifecycle::require_launch_enabled(&project)?;
     let unqueued = {
         let _lock = project.lock()?;
         let current = thread::load(&project, id)?;

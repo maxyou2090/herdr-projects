@@ -577,37 +577,48 @@ impl Project {
     /// parent directories, and the project is re-checked afterwards, so a
     /// `delete` that lands mid-operation cannot be resurrected by a writer.
     pub fn lock(&self) -> Result<ProjectLock> {
-        let path = self.state_dir().join("lock");
+        let file = self.lock_file("lock")?;
+        file.lock()?;
+        self.check_exists()?;
+        Ok(ProjectLock { _file: file })
+    }
+
+    /// Lifecycle operations take the transition lock before the record lock.
+    /// The ticker uses a shared guard across its observations and actions.
+    pub(crate) fn terminal_transition(&self) -> Result<File> {
+        let file = self.lock_file("terminal-transition.lock")?;
+        file.lock()?;
+        self.check_exists()?;
+        Ok(file)
+    }
+
+    pub(crate) fn try_terminal_transition(&self, exclusive: bool) -> Result<File> {
+        let file = self.lock_file("terminal-transition.lock")?;
+        if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        }.with_context(|| format!("{}: another terminal transition is in progress", self.slug))?;
+        self.check_exists()?;
+        Ok(file)
+    }
+
+    fn lock_file(&self, name: &str) -> Result<File> {
+        let path = self.state_dir().join(name);
         let file = File::options()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&path)
             .with_context(|| format!("project `{}` is gone ({})", self.slug, path.display()))?;
-        file.lock()?;
+        Ok(file)
+    }
+
+    fn check_exists(&self) -> Result<()> {
         if !self.project_md().is_file() {
             bail!("project `{}` is gone", self.slug);
         }
-        Ok(ProjectLock { _file: file })
-    }
-
-    /// Serializes operations that replace or close live terminals against
-    /// background paths that may type or launch in the same project. Acquire
-    /// this before the record lock, and keep it from observation through the
-    /// last terminal action.
-    pub(crate) fn try_terminal_transition(&self, exclusive: bool) -> Result<File> {
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.state_dir().join("terminal-transition.lock"))?;
-        if exclusive {
-            file.try_lock()
-        } else {
-            file.try_lock_shared()
-        }.with_context(|| format!("{}: another terminal transition is in progress", self.slug))?;
-        Ok(file)
+        Ok(())
     }
 
     pub fn read_project_md(&self) -> Result<(Settings, String)> {
