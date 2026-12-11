@@ -1729,7 +1729,7 @@ fn row(t: &Thread, all_threads: &[Thread], root: &Path, view: Option<&SessionVie
         // Records are still printed; panes are not treated as gone.
         return Row { thread: t.clone(), group: recorded, note: "session unreachable".into() };
     };
-    let live = thread::live_with_report(t, &view.agents, &view.panes, now, root, &view.socket, &view.herdr);
+    let live = thread::live_with_report(t, &view.agents, &view.panes, now, root, &view.socket);
     // A report the ticker has not hashed yet still counts, as it does for the ticker.
     let fresh = Thread { report_hash: thread::local_report_hash(t).unwrap_or_else(|| t.report_hash.clone()), ..t.clone() };
     let group = thread::group(&fresh, &live, now);

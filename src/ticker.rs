@@ -1908,7 +1908,7 @@ fn thread_pass(
             }
             continue;
         }
-        let mut live = thread::live_with_report(t, agents, panes, now, &project.root, socket, herdr);
+        let mut live = thread::live_with_report(t, agents, panes, now, &project.root, socket);
         let matched_agent = agents.iter().find(|a| thread::agent_matches(t, a));
         // Herdr's native resume starts our agent again without its name.
         if let Some(agent) = agents.iter().find(|a| thread::needs_rename(t, a))
@@ -1925,7 +1925,7 @@ fn thread_pass(
         let brief_due = !paused && t.prompt_pending && live.agent_state.as_deref().is_some_and(crate::core::ready_state);
         // An unreadable screen holds the brief too, without calling it blocked.
         let screen = brief_due.then(|| herdr.trust_screen(&t.pane_id, &t.agent));
-        let hold_brief = live.quota_block.is_some() || !matches!(screen, None | Some(Ok(None)));
+        let hold_brief = !matches!(screen, None | Some(Ok(None)));
         if matches!(screen, Some(Ok(Some(_)))) {
             live.agent_state = Some("blocked".into());
             live.state_secs = if t.last_state == "blocked" { thread::seconds_since(&t.last_state_change, now) } else { 0 };
@@ -1974,8 +1974,13 @@ fn thread_pass(
         // has just been given work, so it is Working, not Idle.
         let group = if delivered { thread::Group::Working } else { thread::group(&after, &live, now) };
         if !t.last_group.is_empty() && group.token() != t.last_group {
-            let note = if !live.pane_exists { "pane closed".to_string() } else if state.is_empty() { "no agent".to_string() } else { state.clone() };
-            let detail = if state == "error" { live.agent_status_msg.clone() } else { String::new() };
+            let (note, detail) = if let Some(reason) = &live.quota_block {
+                ("error".to_string(), reason.clone())
+            } else {
+                let note = if !live.pane_exists { "pane closed".to_string() } else if state.is_empty() { "no agent".to_string() } else { state.clone() };
+                let detail = if state == "error" { live.agent_status_msg.clone() } else { String::new() };
+                (note, detail)
+            };
             pass.transitions.push(Transition { id: t.id.clone(), to: group, note, detail });
         }
         let line = crate::labels::state_line(group, &after, &live, now);

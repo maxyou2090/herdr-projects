@@ -1242,7 +1242,7 @@ pub struct Live {
     pub agent_state: Option<String>,
     /// Optional status summary from OSC 7501 `status.msg` (e.g. `agy` API error).
     pub agent_status_msg: String,
-    /// Antigravity's current quota error, from its status or prompt screen.
+    /// Antigravity's current quota error from its native OSC 7501 status.
     pub quota_block: Option<String>,
     /// How long the agent has been in that state.
     pub state_secs: i64,
@@ -1432,9 +1432,9 @@ pub fn live_state(thread: &Thread, agents: &[Agent], panes: &[Pane], now: jiff::
     }
 }
 
-/// Effective live state plus the agent's own report from `<root>/.progress/`,
-/// matched by pane id and terminal id.
-pub fn live_with_report(thread: &Thread, agents: &[Agent], panes: &[Pane], now: jiff::Timestamp, root: &Path, socket: &str, herdr: &crate::core::Core<'_>) -> Live {
+/// Live state plus the agent's own report from `<root>/.progress/`, matched
+/// by pane id and terminal id.
+pub fn live_with_report(thread: &Thread, agents: &[Agent], panes: &[Pane], now: jiff::Timestamp, root: &Path, socket: &str) -> Live {
     let mut live = live_state(thread, agents, panes, now);
     if !live.pane_exists {
         return live;
@@ -1443,12 +1443,9 @@ pub fn live_with_report(thread: &Thread, agents: &[Agent], panes: &[Pane], now: 
     if thread.status == Status::Open
         && let Some(agent) = agent
         && crate::harness::canonical_kind(if agent.agent.is_empty() { &thread.agent } else { &agent.agent }) == "agy"
-        && let Some(reason) = crate::stuck::agy_quota_block(agent, herdr)
+        && let Some(reason) = crate::stuck::agy_quota_message(&agent.agent_status, &agent.agent_status_msg)
     {
-        live.agent_state = Some("error".into());
-        live.agent_status_msg = reason.clone();
-        live.quota_block = Some(reason);
-        live.state_secs = if thread.last_state == "error" { seconds_since(&thread.last_state_change, now) } else { 0 };
+        live.quota_block = Some(reason.to_string());
         // Keep the self-report on disk; it describes the work before the block.
         return live;
     }

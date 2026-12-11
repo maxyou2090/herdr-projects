@@ -251,7 +251,7 @@ fn long_turn_finding(project: &Project, pane: &str, lane: String, agents: &[Agen
 /// agent of it reports a state.
 fn thread_findings(t: &Thread, agents: &[Agent], panes: &[Pane], now: jiff::Timestamp, root: &std::path::Path, socket: &str, hc: &Core) -> Vec<Finding> {
     let mut found = Vec::new();
-    let live = thread::live_with_report(t, agents, panes, now, root, socket, hc);
+    let live = thread::live_with_report(t, agents, panes, now, root, socket);
     match t.status {
         Status::Resolved => {
             // "Still running" means a program that *reports* a state, never the
