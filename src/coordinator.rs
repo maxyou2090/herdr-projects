@@ -5816,10 +5816,12 @@ mod default_line_tests {
         .to_string();
         assert!(err.contains("not allowed for the coordinator"), "{err}");
 
-        // 4. `on_request` profile set as default `coordinator_profile` (no `--profile`) is still refused.
+        // 4. `on_request` profile persisted as default `coordinator_profile` (no `--profile`) is honoured.
         std::fs::write(project.project_md(), "+++\nname = \"demo\"\ncoordinator_profile = \"sol\"\n+++\n").unwrap();
-        let err = open(&ctx, "demo", &OpenOptions::default()).unwrap_err().to_string();
-        assert!(err.contains("not allowed for the coordinator"), "{err}");
+        open(&ctx, "demo", &OpenOptions { new: true, ..OpenOptions::default() }).unwrap();
+        let coord = project.coordinator().unwrap();
+        assert_eq!(coord.profile, "sol");
+        assert_eq!(coord.agent, "codex");
     }
 
     #[test]

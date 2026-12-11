@@ -453,8 +453,12 @@ fn default_edits(
                 Role::Coordinator => settings.coordinator_profile.clone(),
                 Role::Thread => settings.thread_profile.clone(),
             };
+            // An on-request profile is the user's explicit choice: persisting it
+            // as this project's default needs no allow-list entry.
             let decision =
-                if profiles::check_allowed(config, safety, role, &profile.name, slug).is_ok() {
+                if profile.on_request()
+                    || profiles::check_allowed(config, safety, role, &profile.name, slug).is_ok()
+                {
                     String::new()
                 } else {
                     "outside the role’s current allow-list".into()
@@ -930,7 +934,9 @@ fn write_defaults(
     let mut changed = false;
     for edit in plan.defaults.iter().filter(|e| e.allowed()) {
         let role = Role::parse(edit.key.trim_end_matches("_profile"))?;
-        profiles::check_allowed(&config, &safety, role, &profile.name, &plan.slug)?;
+        if !profile.on_request() {
+            profiles::check_allowed(&config, &safety, role, &profile.name, &plan.slug)?;
+        }
         let current = match role {
             Role::Coordinator => &settings.coordinator_profile,
             Role::Thread => &settings.thread_profile,
@@ -1553,9 +1559,29 @@ fn apply(
             Ok(()) => {
                 // A decision shown at preview and confirmed (an allow-list
                 // that does not name the target) is an expected exclusion,
-                // not an incomplete switch; a real surprise fails in
-                // write_defaults and lands in the error branch below.
-                job.projects[p].result = "authorised project defaults applied".into();
+                // not an incomplete switch, but it must never be reported as
+                // applied: the result names what was and was not written.
+                let skipped: Vec<&str> = plan
+                    .defaults
+                    .iter()
+                    .filter(|e| !e.allowed())
+                    .map(|e| e.key.trim_end_matches("_profile"))
+                    .collect();
+                job.projects[p].result = if skipped.is_empty() {
+                    "authorised project defaults applied".into()
+                } else {
+                    let reason = plan
+                        .defaults
+                        .iter()
+                        .find(|e| !e.allowed())
+                        .map(|e| e.decision.as_str())
+                        .unwrap_or_default();
+                    if skipped.len() == plan.defaults.len() {
+                        format!("project defaults skipped: {} ({reason})", skipped.join(", "))
+                    } else {
+                        format!("project defaults partly applied; skipped: {} ({reason})", skipped.join(", "))
+                    }
+                };
             }
             Err(error) => {
                 job.projects[p].result = format!("defaults pending: {error:#}");

@@ -820,7 +820,7 @@ pub(crate) fn render_plan_to_string(
         out.push_str(&format!(
             "{}\n",
             style.dim(
-                "提示：这是按需配置 (on-request)，仅当角色允许列表包含该配置时才会更新项目默认配置。"
+                "提示：这是按需配置 (on-request)，将直接写入所选项目的默认配置，无需加入允许列表；其他项目不会自动选用。"
             )
         ));
     }
@@ -1019,21 +1019,26 @@ fn format_project_outcome(
     match plan.result.as_str() {
         "authorised project defaults applied" => {
             *updated_projects += 1;
-            let all_blocked = !plan.defaults.is_empty()
-                && plan.defaults.iter().all(|e| !e.allowed());
-            if all_blocked {
-                format!(
-                    "  {} {}  默认配置未变更（不在角色允许列表中）\n",
-                    style.warn("⊘"),
-                    plan.slug
-                )
-            } else {
-                format!(
-                    "  {} {}  默认配置已更新\n",
-                    style.ok("✓"),
-                    plan.slug
-                )
-            }
+            format!("  {} {}  默认配置已更新\n", style.ok("✓"), plan.slug)
+        }
+        other if other.starts_with("project defaults skipped:") => {
+            let detail = friendly_decision(other.trim_start_matches("project defaults skipped:"));
+            format!(
+                "  {} {}  默认配置未写入 PROJECT.md：{detail}\n",
+                style.warn("⊘"),
+                plan.slug
+            )
+        }
+        other if other.starts_with("project defaults partly applied; skipped:") => {
+            *updated_projects += 1;
+            let detail = friendly_decision(
+                other.trim_start_matches("project defaults partly applied; skipped:"),
+            );
+            format!(
+                "  {} {}  默认配置部分更新，跳过：{detail}\n",
+                style.warn("⊘"),
+                plan.slug
+            )
         }
         "plan released for manual recovery" => {
             format!(
@@ -1079,6 +1084,11 @@ fn format_project_outcome(
             format!("  {} {}  {other}\n", style.warn("⊘"), plan.slug)
         }
     }
+}
+
+fn friendly_decision(text: &str) -> String {
+    text.trim()
+        .replace("outside the role’s current allow-list", "不在角色允许列表中")
 }
 
 fn format_item_outcome(
