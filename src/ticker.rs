@@ -2295,6 +2295,10 @@ fn launch_pass(
                     }
                 }
             }
+            // A reused shell can still carry the previous process's label.
+            // Resume uses the captured ID above, and the new process reports
+            // its own ID back to core.
+            herdr.clear_labels(&t.pane_id, &[crate::core::L_SESSION])?;
             herdr.agent_start(&t.agent_name, &kind, &t.pane_id, &args)?;
             Ok(())
         })();
