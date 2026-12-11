@@ -2472,13 +2472,13 @@ fn tick_cheap_body(
         // The names that pane's Space and tab must show, repaired here rather
         // than on demand: the ticker already visits every coordinator, so one
         // that was never named — or still carries a legacy `coordinator` tab
-        // name — is put right on the next tick. `keep_names_for_lane` skips
-        // any write when the Space and tab already match, and an `Ambiguous`
+        // name — is put right on the next tick. `keep_running_names` leaves
+        // foreign Spaces alone, and an `Ambiguous`
         // pane in a lane-registered project is left alone rather than guessed
         // as the default lane.
         if lane.is_some() || !crate::lanes::exists(project) {
             timings.stage(slug, "keep_names");
-            crate::coordinator::keep_names_for_lane(&herdr, project, &c.pane_id, lane.as_deref());
+            crate::coordinator::keep_running_names(&herdr, project, Some(&record), &c.pane_id, lane.as_deref(), &panes);
         }
     }
 

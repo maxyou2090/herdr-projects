@@ -63,7 +63,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Open a project: start a coordinator agent in its folder — in this terminal when no agent runs there, else in a new terminal of the project's Space
+    /// Focus the project's coordinator or start it in the project's home Space
+    ///
+    /// The current terminal can be reused when it is idle and belongs to the
+    /// project's home Space. Otherwise, open uses a tab in that Space.
     Open {
         slug: String,
         /// The coordinator's profile, one the project allows or an on-request profile (default: coordinator_profile in PROJECT.md); `profile list` shows them
@@ -72,8 +75,8 @@ enum Command {
         /// Start another coordinator even though one is running
         #[arg(long)]
         new: bool,
-        /// Start the coordinator in a new tab even when run from a free core
-        /// terminal (by default it starts in that terminal)
+        /// Skip launching in the current terminal. An existing coordinator is
+        /// still focused, and an eligible previously recorded tab can be reused.
         #[arg(long)]
         tab: bool,
         /// Move the project to this session when the session it was opened in no longer runs
