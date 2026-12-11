@@ -1327,10 +1327,10 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
             log.line(&format!("{}: {error:#}", project.slug));
         }
     }
-    // No coordinator: due routines are recorded as skipped, nothing fires.
+    // No coordinator: due routines are recorded as skipped, unless `auto_open = true`.
     timings.stage(ROUND, "headless");
     for project in &unreachable {
-        for error in headless_routines(project, &mut thread_cache) {
+        for error in headless_routines(ctx, project, &mut thread_cache, log) {
             log.line(&format!("{}: {error:#}", project.slug));
         }
     }
@@ -1554,11 +1554,13 @@ fn discover_record(ctx: &Ctx, project: &Project, sessions: &mut Sessions) -> Res
 }
 
 /// Due routines of a project whose session cannot be reached or that has no
-/// coordinator: each is recorded as skipped, with no item.
-fn headless_routines(project: &Project, thread_cache: &mut steps::ThreadCache) -> Vec<anyhow::Error> {
+/// coordinator: each is recorded as skipped, unless `auto_open = true` wakes
+/// its target lane in the background.
+fn headless_routines(ctx: &Ctx, project: &Project, thread_cache: &mut steps::ThreadCache, log: &Log) -> Vec<anyhow::Error> {
     let mut state = steps::load_state(project);
     let before = state.clone();
-    let mut errors = routine_pass(project, &mut state, false, Some(thread_cache.get(project)));
+    let online = std::collections::BTreeSet::new();
+    let mut errors = routine_pass_for_lanes_with_open(ctx, project, &mut state, &online, None, Some(thread_cache.get(project)), log);
     if state != before {
         errors.extend(steps::save_state(project, &state).err());
     }
@@ -1594,7 +1596,50 @@ fn routine_coordinator_lanes(project: &Project, coordinators: &[coordinator::Liv
     online
 }
 
+/// Opens an offline lane's coordinator in the background (without stealing UI
+/// focus or blocking for startup readiness) when a due routine has
+/// `auto_open = true`.
+fn auto_open_lane_in_background(
+    ctx: &Ctx,
+    project: &Project,
+    session_socket: Option<&str>,
+    lane_id: &str,
+) -> Result<()> {
+    let lane_opt = if crate::lanes::split_in_use(project) {
+        let reg = crate::lanes::Registry::for_project(project);
+        let lane = reg
+            .get(lane_id)
+            .with_context(|| format!("lane `{lane_id}` not found"))?;
+        if !lane.is_open() {
+            anyhow::bail!("lane `{lane_id}` is closed");
+        }
+        (!reg.is_default(lane_id)).then(|| lane_id.to_string())
+    } else {
+        None
+    };
+    let session = session_socket
+        .map(crate::core::session_key)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            project
+                .coordinator()
+                .map(|c| crate::core::session_key(&c.socket))
+                .filter(|s| !s.is_empty())
+        });
+    coordinator::open(
+        ctx,
+        &project.slug,
+        &coordinator::OpenOptions {
+            session: crate::paths::SessionFlags { session },
+            lane: lane_opt,
+            background: true,
+            ..Default::default()
+        },
+    )
+}
+
 /// `coordinator`: the default lane has a live coordinator this tick.
+#[cfg(test)]
 fn routine_pass(project: &Project, state: &mut steps::State, coordinator: bool, cached_threads: Option<&[thread::Thread]>) -> Vec<anyhow::Error> {
     let mut online = std::collections::BTreeSet::new();
     if coordinator {
@@ -1603,6 +1648,7 @@ fn routine_pass(project: &Project, state: &mut steps::State, coordinator: bool, 
     routine_pass_for_lanes(project, state, &online, cached_threads)
 }
 
+#[cfg(test)]
 fn routine_pass_for_lanes(
     project: &Project,
     state: &mut steps::State,
@@ -1618,6 +1664,38 @@ fn routine_pass_for_lanes(
             steps::routines_for_lanes_with(project, state, online_lanes, problem, &zoned, cached_threads)
         }
     }
+}
+
+fn routine_pass_for_lanes_with_open(
+    ctx: &Ctx,
+    project: &Project,
+    state: &mut steps::State,
+    online_lanes: &std::collections::BTreeSet<String>,
+    session_socket: Option<&str>,
+    cached_threads: Option<&[thread::Thread]>,
+    log: &Log,
+) -> Vec<anyhow::Error> {
+    let zoned = jiff::Zoned::now();
+    let problem = match project.read_project_md() {
+        Ok(_) => None,
+        Err(error) => {
+            let text = std::fs::read(project.project_md()).unwrap_or_default();
+            Some((thread::sha256_hex(&text), format!("{error:#}")))
+        }
+    };
+    let (errors, notes) = steps::routines_for_lanes_with_auto_open(
+        project,
+        state,
+        online_lanes,
+        problem,
+        &zoned,
+        cached_threads,
+        |lane_id, _routine_name| auto_open_lane_in_background(ctx, project, session_socket, lane_id),
+    );
+    for note in notes {
+        log.line(&format!("{}: {note}", project.slug));
+    }
+    errors
 }
 
 /// What the cheap pass saw, handed to the slow pass so herdr is asked once.
@@ -1756,7 +1834,7 @@ pub fn tick_project_with(ctx: &Ctx, project: &Project, memory: &mut Memory) -> R
                 None => Ok(true),
             }
         }
-        None => match headless_routines(project, &mut thread_cache).into_iter().next() {
+        None => match headless_routines(ctx, project, &mut thread_cache, &Log::at(std::env::temp_dir().join("hp-test-tick.log"))).into_iter().next() {
             Some(error) => Err(error),
             None => Ok(false),
         },
@@ -2582,7 +2660,15 @@ fn tick_slow(
     timings.stage(slug, "resolve");
     errors.extend(steps::resolve_merged_with(ctx, project, &mut state, Some(memory), now, thread_cache));
     timings.stage(slug, "routines");
-    errors.extend(routine_pass_for_lanes(project, &mut state, &seen.coordinator_lanes, Some(thread_cache.get(project))));
+    errors.extend(routine_pass_for_lanes_with_open(
+        ctx,
+        project,
+        &mut state,
+        &seen.coordinator_lanes,
+        Some(&seen.socket),
+        Some(thread_cache.get(project)),
+        log,
+    ));
     if let Ok((settings, _)) = project.read_project_md() {
         // First the close a reader is likelier to be surprised by (a thread
         // that produced nothing, resolved after `auto_resolve_nopr`), then the

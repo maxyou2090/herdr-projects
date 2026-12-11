@@ -216,6 +216,9 @@ struct Front {
     /// Optional ISO weekday filter (`1` = Monday .. `7` = Sunday). Empty means
     /// every day.
     weekdays: Vec<u8>,
+    /// When `true`, the ticker opens an offline target lane's coordinator in
+    /// the background (without stealing focus) when this routine is due.
+    auto_open: bool,
 }
 
 impl Default for Front {
@@ -229,6 +232,7 @@ impl Default for Front {
             lane: None,
             always: false,
             weekdays: Vec::new(),
+            auto_open: false,
         }
     }
 }
@@ -262,6 +266,9 @@ pub struct Routine {
     /// Optional sorted, deduplicated ISO weekdays (`1` = Mon .. `7` = Sun).
     /// Empty means every day.
     pub weekdays: Vec<u8>,
+    /// When `true`, the ticker opens an offline target lane's coordinator in
+    /// the background (without stealing focus) when this routine is due.
+    pub auto_open: bool,
 }
 
 /// A routine file that could not be used, keyed by its content hash so an
@@ -314,6 +321,7 @@ pub fn parse(name: &str, text: &str) -> Result<Routine> {
         lane,
         always: front.always,
         weekdays,
+        auto_open: front.auto_open,
     })
 }
 
@@ -427,9 +435,16 @@ pub fn format_list_lines(routines: &[Routine], broken: &[Broken], states: &State
     }
     for r in routines {
         // A leftover `command` line is reported, never run (t-0039).
-        let base_kind = if r.always { "prompt only, always" } else { "prompt only" };
+        let mut tags = vec!["prompt only"];
+        if r.always {
+            tags.push("always");
+        }
+        if r.auto_open {
+            tags.push("auto_open");
+        }
+        let base_kind = tags.join(", ");
         let kind = if r.command.is_empty() {
-            base_kind.to_string()
+            base_kind
         } else {
             format!("{base_kind} (its `command` is ignored: command routines were removed)")
         };

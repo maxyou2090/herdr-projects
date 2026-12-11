@@ -1126,6 +1126,7 @@ pub fn run() -> Result<()> {
                     here: !tab && person,
                     lane,
                     lane_name,
+                    background: false,
                 },
             )
         }
