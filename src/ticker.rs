@@ -1414,10 +1414,6 @@ fn brief_pass_in(ctx: &Ctx, log: &Log) -> bool {
         let Ok(project) = Project::load(&ctx.root, &slug) else {
             continue;
         };
-        let Ok(_gate) = project.try_terminal_transition(false) else { continue };
-        if crate::profile_switch::paused(&project) {
-            continue;
-        }
         let pending = recent_pending_briefs(&project, now);
         if pending.is_empty() {
             continue;
