@@ -424,6 +424,8 @@ pub struct TerminalFate {
     pub state: String,
     pub reason: String,
     pub pid: Option<u32>,
+    pub foreground_pid: Option<u32>,
+    pub foreground_name: String,
     pub exit_code: Option<i32>,
     /// True when a program in the terminal has reported a status over OSC 7501.
     /// A shell never does, so this is what tells an agent's terminal from the
@@ -465,6 +467,10 @@ impl TerminalFate {
 struct TermForeground {
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -704,13 +710,19 @@ fn acquire_session_sync_lock(root: &std::path::Path, session: &str, terminal: &s
     Some(file)
 }
 
-/// Best-effort persistence of a freshly synced `agy` `hp_session` into the
-/// project's `lanes.json` and `coordinator.json` under `project.lock()`, so a
-/// coordinator that exits before the next ticker pass does not lose its newly
-/// created conversation id. Only writes when the recorded `pane_id` still
-/// matches and the recorded `agent_session` is empty or not a valid `agy`
-/// UUIDv4.
-fn persist_synced_agy_session(root: &std::path::Path, term: &Term, session_id: &str) {
+fn valid_native_id(kind: &str, id: &str) -> bool {
+    match kind {
+        "agy" => crate::agents::is_agy_session_id(id),
+        "codex" => crate::agents::is_uuid(id),
+        "pi" => crate::agents::is_uuid(id) || (id.len() == 15 && crate::agents::is_minted_session(id)
+            && id[3..].bytes().all(|byte| byte.is_ascii_hexdigit())),
+        _ => false,
+    }
+}
+
+/// Store the session of the coordinator that first reported it. Managed thread
+/// sessions need only the pane label and are archived by profile switch.
+fn persist_synced_session(root: &std::path::Path, term: &Term, kind: &str, session_id: &str) {
     let project_slug = term.label(crate::labels::PROJECT_TOKEN);
     if project_slug.is_empty() {
         return;
@@ -723,6 +735,11 @@ fn persist_synced_agy_session(root: &std::path::Path, term: &Term, session_id: &
     };
     let pane_id = term.pane_id();
     let lane_id = term.label(crate::lanes::TOKEN);
+    if lane_id.is_empty() && crate::names::is_thread_name(&project_slug, &term.label(L_AGENT)) {
+        // Thread sessions are captured in the pane label; they do not own a
+        // coordinator record.
+        return;
+    }
     let now = crate::project::now();
     if let Some(mut registry) = crate::lanes::Registry::load(&project) {
         let mut changed = false;
@@ -733,11 +750,11 @@ fn persist_synced_agy_session(root: &std::path::Path, term: &Term, session_id: &
         };
         if let Some(lane) = target
             && (lane.pane_id.is_empty() || lane.pane_id == pane_id)
-            && !crate::agents::is_agy_session_id(&lane.agent_session)
+            && !(lane.agent_session_kind == kind && valid_native_id(kind, &lane.agent_session))
         {
             lane.pane_id = pane_id.clone();
             lane.agent_session = session_id.to_string();
-            lane.agent_session_kind = "agy".to_string();
+            lane.agent_session_kind = kind.to_string();
             lane.last_active = now.clone();
             changed = true;
         }
@@ -748,43 +765,46 @@ fn persist_synced_agy_session(root: &std::path::Path, term: &Term, session_id: &
     let is_default_lane = lane_id.is_empty() || crate::lanes::writes_default_record(&project, &lane_id);
     if is_default_lane {
         let _ = project.update_coordinator_locked(|record| {
-            if record.pane_id == pane_id && !crate::agents::is_agy_session_id(&record.agent_session) {
+            if record.pane_id == pane_id && !(record.agent_session_kind == kind && valid_native_id(kind, &record.agent_session)) {
                 record.agent_session = session_id.to_string();
-                record.agent_session_kind = "agy".to_string();
+                record.agent_session_kind = kind.to_string();
                 if record.agent.is_empty() {
-                    record.agent = "agy".to_string();
+                    record.agent = kind.to_string();
                 }
             }
         });
     }
 }
 
-/// When `hp` runs inside an `agy` child shell in a herdr-core terminal
-/// (`HC_TERMINAL_ID` and `ANTIGRAVITY_CONVERSATION_ID` both set and non-empty),
-/// mirror the conversation id onto the terminal's `hp_session` label so the
-/// ticker syncs it into `lanes.json` and `coordinator.json`.
-///
-/// Serialized per terminal via an advisory lock file under `<root>/.session-sync`
-/// so concurrent processes in the same pane cannot race on first-write.
-/// Best-effort: if the label already holds the same value or another valid
-/// `agy` UUIDv4, or `hc` is unreachable / errors / times out, this returns
-/// `false` silently and never blocks or fails the main command.
-pub fn sync_agy_session(ctx: &crate::paths::Ctx) -> bool {
+/// Mirror a harness's native ID from its tool environment onto its managed
+/// terminal. The reported harness must match, including when another harness's
+/// environment was inherited. First-write wins to protect against subagents.
+pub(crate) fn sync_native_session(ctx: &crate::paths::Ctx) -> bool {
     let Some(terminal) = ctx.env.this_terminal() else {
         return false;
     };
-    let Some(conversation_id) = ctx.env.agy_conversation_id() else {
+    let candidates = [
+        ("agy", ctx.env.agy_conversation_id()),
+        ("pi", ctx.env.var("PI_SESSION_ID")),
+        ("codex", ctx.env.var("CODEX_THREAD_ID")),
+    ];
+    if !candidates.iter().any(|(kind, id)| id.is_some_and(|id| valid_native_id(kind, id))) {
         return false;
-    };
+    }
     let _sync_lock = acquire_session_sync_lock(&ctx.root, ctx.env.this_session(), terminal);
     let herdr = Core::new(ctx.env.hc_bin(), ctx.env.this_session(), ctx.runner);
-    match herdr.sync_session_label_inner(terminal, conversation_id) {
-        Ok(Some(term)) => {
-            persist_synced_agy_session(&ctx.root, &term, conversation_id);
+    match herdr.sync_session_label_inner(terminal, &candidates) {
+        Ok(Some((term, kind, id))) => {
+            persist_synced_session(&ctx.root, &term, kind, id);
             true
         }
         _ => false,
     }
+}
+
+#[cfg(test)]
+fn sync_agy_session(ctx: &crate::paths::Ctx) -> bool {
+    sync_native_session(ctx)
 }
 
 impl<'a> Core<'a> {
@@ -1013,26 +1033,17 @@ impl<'a> Core<'a> {
         self.label(pane, &pairs)
     }
 
-    /// Opportunistically writes `hp_session=<session_id>` onto `pane` when it
-    /// is an `agy` coordinator terminal (`canonical_kind(L_KIND) == "agy"` and
-    /// either `L_AGENT` starts with `"hpc-"` or `hp_lane` is non-empty) and its
-    /// current `hp_session` label is not already a valid `agy` UUIDv4.
-    ///
-    /// Keeping an existing valid `agy` UUIDv4 prevents subagents spawned inside
-    /// the coordinator's pane (inheriting `HC_TERMINAL_ID` with their own
-    /// `ANTIGRAVITY_CONVERSATION_ID`) from clobbering the coordinator's session.
-    /// Returns `Ok(true)` when a write was performed, `Ok(false)` when already
-    /// up to date or skipped. Uses a short timeout so a slow or unreachable
-    /// core never stalls an `hp` subcommand.
+    /// Compare and write a native ID for a managed terminal.
     #[cfg(test)]
     pub fn sync_session_label(&self, pane: &str, session_id: &str) -> Result<bool, CoreError> {
-        Ok(self.sync_session_label_inner(pane, session_id)?.is_some())
+        Ok(self.sync_session_label_inner(pane, &[("agy", Some(session_id))])?.is_some())
     }
 
-    fn sync_session_label_inner(&self, pane: &str, session_id: &str) -> Result<Option<Term>, CoreError> {
+    fn sync_session_label_inner<'s>(
+        &self, pane: &str, candidates: &[(&'s str, Option<&'s str>)],
+    ) -> Result<Option<(Term, &'s str, &'s str)>, CoreError> {
         let pane = pane.trim();
-        let session_id = session_id.trim();
-        if pane.is_empty() || session_id.is_empty() || session_id.starts_with('-') || !crate::agents::is_agy_session_id(session_id) {
+        if pane.is_empty() {
             return Ok(None);
         }
         // Always fetch a fresh terminal snapshot rather than trusting the
@@ -1049,13 +1060,23 @@ impl<'a> Core<'a> {
         } else {
             current.status.as_ref().and_then(|s| s.app.as_deref()).unwrap_or("")
         };
-        let is_agy = crate::agents::canonical_kind(raw_kind) == "agy";
-        let is_coordinator = current.label(L_AGENT).starts_with("hpc-") || !current.label(crate::lanes::TOKEN).is_empty();
-        if !is_agy || !is_coordinator {
+        let kind = crate::agents::canonical_kind(raw_kind);
+        let reported = current.status.as_ref().and_then(|s| s.app.as_deref()).map(crate::agents::canonical_kind);
+        if !current.live() || (current.reported && reported.is_some_and(|reported| reported != kind)) {
+            return Ok(None);
+        }
+        let Some((kind, session_id)) = candidates.iter().find_map(|(candidate, id)| {
+            id.map(str::trim).filter(|id| *candidate == kind && valid_native_id(kind, id)).map(|id| (*candidate, id))
+        }) else { return Ok(None) };
+        let name = current.label(L_AGENT);
+        let slug = current.label(crate::labels::PROJECT_TOKEN);
+        let is_managed = name.starts_with("hpc-") || !current.label(crate::lanes::TOKEN).is_empty()
+            || (!slug.is_empty() && crate::names::is_thread_name(&slug, &name));
+        if !is_managed {
             return Ok(None);
         }
         let existing = current.label(L_SESSION);
-        if existing == session_id || crate::agents::is_agy_session_id(&existing) {
+        if existing == session_id || valid_native_id(kind, &existing) {
             return Ok(None);
         }
         let pair = format!("{L_SESSION}={session_id}");
@@ -1065,7 +1086,7 @@ impl<'a> Core<'a> {
         if !pane_id.is_empty() && pane_id != pane {
             view::relabel(&self.session, &pane_id, &[(L_SESSION, session_id)]);
         }
-        Ok(Some(current))
+        Ok(Some((current, kind, session_id)))
     }
 
     /// Reads one terminal directly and returns an `Agent` when it is either
@@ -1418,6 +1439,8 @@ impl<'a> Core<'a> {
             state: term.state.clone(),
             reason: term.reason.clone().unwrap_or_default(),
             pid: term.pid,
+            foreground_pid: term.foreground.as_ref().and_then(|f| f.pid),
+            foreground_name: term.foreground.as_ref().map(|f| f.name.clone()).unwrap_or_default(),
             exit_code: term.exit_code,
             reported: term.reported,
             status_app: if term.reported {
@@ -1694,8 +1717,15 @@ impl<'a> Core<'a> {
     /// program typed into the pane's shell, and "ready" is its first status
     /// report, so a trust dialog shows up as `blocked` rather than a timeout.
     pub fn agent_start(&self, name: &str, kind: &str, pane: &str, agent_args: &[String]) -> Result<Agent, CoreError> {
+        self.agent_start_in(name, kind, pane, agent_args, None)
+    }
+
+    pub(crate) fn agent_start_in(&self, name: &str, kind: &str, pane: &str, agent_args: &[String], cwd: Option<&str>) -> Result<Agent, CoreError> {
         self.label(pane, &[(L_AGENT, name), (L_KIND, kind)])?;
-        let line = agent_command(kind, agent_args);
+        let mut line = agent_command(kind, agent_args);
+        if let Some(cwd) = cwd {
+            line = format!("cd -- {} && {line}", crate::shell::quote(cwd));
+        }
         self.json(&["send", pane, "--", &line], AGENT_START_TIMEOUT)?;
         let deadline = std::time::Instant::now() + AGENT_START_TIMEOUT;
         loop {
@@ -1739,6 +1769,19 @@ impl<'a> Core<'a> {
     /// forced, which is what the caller wants to hear about.
     pub fn agent_prompt(&self, target: &str, text: &str) -> Result<(), CoreError> {
         self.agent_prompt_started(target, text).map(|_| ())
+    }
+
+    /// Exit commands use core's ordinary send arbitration and its idle
+    /// precondition where the CLI exposes one.
+    pub(crate) fn switch_exit(&self, pane: &str, command: &str, status: &str) -> Result<(), CoreError> {
+        let mut args = vec!["send"];
+        if status == "idle" {
+            args.extend(["--if", "idle"]);
+        }
+        args.extend([pane, "--", command]);
+        let result = self.json(&args, CALL_TIMEOUT);
+        view::forget_pane(&self.session, pane);
+        result.map(|_| ())
     }
 
     /// Submits a prompt and reports whether core saw the turn start.

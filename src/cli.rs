@@ -829,6 +829,8 @@ struct ProfileFields {
 
 #[derive(Subcommand)]
 enum ProfileCommand {
+    /// Preview and confirm a profile change in currently open projects
+    Switch(crate::profile_switch::Options),
     /// List the profiles (yours and the installed, signed-in harnesses), and with --project what it allows
     List {
         #[arg(long, value_name = "SLUG")]
@@ -938,7 +940,7 @@ enum TickerCommand {
 fn profile_change(ctx: &Ctx, command: ProfileCommand) -> Result<crate::profiles::Change> {
     use crate::profiles::{Change, Entry, Role};
     Ok(match command {
-        ProfileCommand::List { .. } | ProfileCommand::Resolve { .. } => bail!("`profile list` and `profile resolve` change nothing"),
+        ProfileCommand::List { .. } | ProfileCommand::Resolve { .. } | ProfileCommand::Switch(_) => bail!("this profile command has its own handler"),
         ProfileCommand::Add { name, agent, fields, on_request } => Change::Add {
             name,
             entry: Entry {
@@ -1063,6 +1065,7 @@ fn should_sync_agy_session(command: &Command) -> bool {
             | Command::Update { .. }
             | Command::OpenFile { .. }
             | Command::OpenUrl { .. }
+            | Command::Profile { command: ProfileCommand::Switch(_) }
     )
 }
 
@@ -1079,8 +1082,8 @@ pub fn run() -> Result<()> {
         runner: &runner,
         detached_ticker: true,
     };
-    if should_sync_agy_session(&cli.command) {
-        crate::core::sync_agy_session(&ctx);
+    if should_sync_agy_session(&cli.command) || matches!(cli.command, Command::Report { .. }) {
+        crate::core::sync_native_session(&ctx);
     }
 
     match cli.command {
@@ -1446,6 +1449,9 @@ pub fn run() -> Result<()> {
             crate::rename::cli(&ctx, &crate::rename::Args { from: &slug, to: &new_slug, name: name.as_deref(), dry_run, by_ticker: false }, &session.into())
         }
         Command::Profile { command } => {
+            if let ProfileCommand::Switch(options) = command {
+                return crate::profile_switch::run(&ctx, options);
+            }
             if let ProfileCommand::Resolve { name } = &command {
                 println!("{}", crate::profiles::resolve_json(&ctx, name.as_deref())?);
                 return Ok(());

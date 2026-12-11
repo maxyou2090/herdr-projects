@@ -591,6 +591,25 @@ impl Project {
         Ok(ProjectLock { _file: file })
     }
 
+    /// Serializes operations that replace or close live terminals against
+    /// background paths that may type or launch in the same project. Acquire
+    /// this before the record lock, and keep it from observation through the
+    /// last terminal action.
+    pub(crate) fn try_terminal_transition(&self, exclusive: bool) -> Result<File> {
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.state_dir().join("terminal-transition.lock"))?;
+        if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        }.with_context(|| format!("{}: another terminal transition is in progress", self.slug))?;
+        Ok(file)
+    }
+
     pub fn read_project_md(&self) -> Result<(Settings, String)> {
         let text = std::fs::read_to_string(self.project_md())
             .with_context(|| format!("could not read {}", self.project_md().display()))?;
