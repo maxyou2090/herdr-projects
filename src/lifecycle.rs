@@ -36,6 +36,15 @@ pub(crate) fn profile_switch_pending(project: &Project) -> bool {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
+pub(crate) fn clear_profile_switch_pending(project: &Project) -> Result<()> {
+    let path = project.state_dir().join("profile-switch.pending");
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("could not remove {}", path.display())),
+    }
+}
+
 pub(crate) fn require_no_profile_switch(project: &Project) -> Result<()> {
     if profile_switch_pending(project) {
         bail!("a profile switch is pending for `{}`; review its journal and release or retry the switch", project.slug);
@@ -224,6 +233,9 @@ fn close_inner(ctx: &Ctx, slug: &str, flags: &SessionFlags, result: &mut CloseRe
     result.session = bound.unwrap_or(session.socket);
     project::write_json(&project.state_dir().join("launch-intent.json"), &LaunchIntent { paused: true, session: result.session.clone() })?;
     result.paused = true;
+    // Clear any stale switch freeze now that the project is explicitly paused
+    // under the exclusive terminal transition lock, preventing a close+switch deadlock.
+    clear_profile_switch_pending(&project)?;
 
     let core = Core::new(ctx.env.hc_bin(), &result.session, ctx.runner);
     let ownership = Ownership::new(&project);
