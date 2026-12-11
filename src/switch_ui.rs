@@ -404,18 +404,14 @@ impl CurrentProfilesSummary {
 }
 
 #[derive(Clone)]
-enum ProfileChoice {
-    Profile { name: String, label: String },
-    ExpandBuiltins { label: String },
-    Back,
+struct ProfileChoice {
+    name: String,
+    label: String,
 }
 
 impl fmt::Display for ProfileChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Profile { label, .. } | Self::ExpandBuiltins { label } => f.write_str(label),
-            Self::Back => f.write_str("← 返回配置列表"),
-        }
+        f.write_str(&self.label)
     }
 }
 
@@ -425,14 +421,13 @@ fn format_profile_row(p: &Profile, is_current: bool) -> ProfileChoice {
     } else {
         p.name.clone()
     };
-    ProfileChoice::Profile {
+    ProfileChoice {
         name: p.name.clone(),
         label,
     }
 }
 
-/// Interactive step 2: select target model profile with grouped layout
-/// (common -> on-request -> collapsible bare CLIs).
+/// Interactive step 2: select target model profile (common first, then on-request).
 /// Returns `Ok(None)` if the user cancels (Esc / Ctrl-C).
 pub(crate) fn pick_profile(
     profiles: &[Profile],
@@ -446,72 +441,34 @@ pub(crate) fn pick_profile(
         .iter()
         .filter(|p| !p.builtin && p.on_request())
         .collect();
-    let builtins: Vec<&Profile> = profiles.iter().filter(|p| p.builtin).collect();
 
-    let has_configured = !common.is_empty() || !on_request.is_empty();
+    let mut choices = Vec::with_capacity(common.len() + on_request.len());
+    for p in &common {
+        choices.push(format_profile_row(p, current.active_names.contains(&p.name)));
+    }
+    for p in &on_request {
+        choices.push(format_profile_row(p, current.active_names.contains(&p.name)));
+    }
+
+    if choices.is_empty() {
+        anyhow::bail!("当前配置中没有可用的模型配置");
+    }
+
     let prompt_title = format!("选择目标模型配置 (当前: {})", current.header);
+    let start = choices
+        .iter()
+        .position(|c| current.active_names.contains(&c.name))
+        .unwrap_or(0);
+    let answer = Select::new(&prompt_title, choices)
+        .with_starting_cursor(start)
+        .with_help_message("↑↓ 选择 · 输入关键字过滤 · Enter 确认")
+        .with_page_size(14)
+        .prompt();
 
-    loop {
-        let mut choices = Vec::new();
-        for p in &common {
-            choices.push(format_profile_row(p, current.active_names.contains(&p.name)));
-        }
-        for p in &on_request {
-            choices.push(format_profile_row(p, current.active_names.contains(&p.name)));
-        }
-        if has_configured {
-            if !builtins.is_empty() {
-                choices.push(ProfileChoice::ExpandBuiltins {
-                    label: "▸ 展开裸 CLI".to_string(),
-                });
-            }
-        } else {
-            for p in &builtins {
-                choices.push(format_profile_row(p, current.active_names.contains(&p.name)));
-            }
-        }
-
-        if choices.is_empty() {
-            anyhow::bail!("当前配置中没有可用的模型配置");
-        }
-
-        let start = choices
-            .iter()
-            .position(|c| matches!(c, ProfileChoice::Profile { name, .. } if current.active_names.contains(name)))
-            .unwrap_or(0);
-        let answer = Select::new(&prompt_title, choices)
-            .with_starting_cursor(start)
-            .with_help_message("↑↓ 选择 · 输入关键字过滤 · Enter 确认")
-            .with_page_size(14)
-            .prompt();
-
-        match answer {
-            Ok(ProfileChoice::Profile { name, .. }) => return Ok(Some(name)),
-            Ok(ProfileChoice::ExpandBuiltins { .. }) => {
-                let mut sub_choices: Vec<ProfileChoice> = builtins
-                    .iter()
-                    .map(|p| format_profile_row(p, current.active_names.contains(&p.name)))
-                    .collect();
-                sub_choices.push(ProfileChoice::Back);
-                let sub_answer = Select::new("选择裸 CLI (无预设模型参数):", sub_choices)
-                    .with_help_message("↑↓ 选择 · Enter 确认 · Esc 取消")
-                    .prompt();
-                match sub_answer {
-                    Ok(ProfileChoice::Profile { name, .. }) => return Ok(Some(name)),
-                    Ok(ProfileChoice::Back) => continue,
-                    Ok(ProfileChoice::ExpandBuiltins { .. }) => continue,
-                    Err(InquireError::OperationCanceled | InquireError::OperationInterrupted) => {
-                        return Ok(None);
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            Ok(ProfileChoice::Back) => continue,
-            Err(InquireError::OperationCanceled | InquireError::OperationInterrupted) => {
-                return Ok(None);
-            }
-            Err(err) => return Err(err.into()),
-        }
+    match answer {
+        Ok(choice) => Ok(Some(choice.name)),
+        Err(InquireError::OperationCanceled | InquireError::OperationInterrupted) => Ok(None),
+        Err(err) => Err(err.into()),
     }
 }
 
