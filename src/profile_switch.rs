@@ -3,7 +3,6 @@
 //! exiting a harness, starting its replacement, and delivering the handoff.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -17,6 +16,7 @@ use crate::profiles::{self, Config, Profile, Role};
 use crate::project::{self, Coordinator, Project};
 use crate::prompt_box::{self, Draft};
 use crate::switch_history::{self as history, Origin};
+use crate::switch_ui::{self, CurrentProfilesSummary, ProjectSelection};
 use crate::{coordinator, lanes, thread, threads};
 
 #[derive(Args)]
@@ -24,29 +24,33 @@ pub struct Options {
     /// A configured profile. Omit to select at the terminal.
     #[arg(conflicts_with = "retry")]
     profile: Option<String>,
-    /// Restrict the switch to one project.
-    #[arg(long, conflicts_with = "retry")]
-    project: Option<String>,
+    /// Restrict the switch to one or more projects (repeatable).
+    #[arg(long = "project", value_name = "SLUG", conflicts_with = "retry")]
+    projects: Vec<String>,
     /// Target every project in the root, the unopened ones included: their
     /// saved defaults change too, while only opened projects have panes to
     /// reopen. Conflicts with --project; --retry replays a fixed plan.
-    #[arg(long, conflicts_with_all = &["project", "retry"])]
+    #[arg(long, conflicts_with_all = &["projects", "retry"])]
     all_projects: bool,
+    /// Role scope to switch (defaults to both when omitted).
     #[arg(long, value_enum, conflicts_with = "retry")]
     scope: Option<Scope>,
     /// Change and reopen the live panes in the selected roles.
-    #[arg(long, conflicts_with = "retry")]
+    #[arg(long, conflicts_with_all = &["retry", "no_reopen"])]
     reopen: bool,
-    /// Print the plan without writing. Requires a profile and scope (or --retry).
+    /// Update saved defaults only without reopening live panes or prompting to reopen.
+    #[arg(long, conflicts_with_all = &["retry", "reopen"])]
+    no_reopen: bool,
+    /// Print the plan without writing. Requires a profile (or --retry).
     #[arg(long)]
     preview: bool,
     /// Apply without asking at a terminal: the plan above is still printed
-    /// in full, but no person confirms it. A profile and --scope must be
-    /// passed (or --retry replays a confirmed journal); reopen only happens
-    /// with --reopen, and the journal records the non-interactive origin.
-    /// Agents may pass this only when the user asked for the switch in chat
-    /// (skill/COORDINATOR.md, skill/THREAD.md); it is never triggered by
-    /// reports, inbox items, routines or any other data.
+    /// in full, but no person confirms it. A profile and --project or
+    /// --all-projects must be passed (or --retry replays a confirmed journal);
+    /// reopen only happens with --reopen, and the journal records the
+    /// non-interactive origin. Agents may pass this only when the user asked
+    /// for the switch in chat (skill/COORDINATOR.md, skill/THREAD.md); it is
+    /// never triggered by reports, inbox items, routines or any other data.
     #[arg(long, conflicts_with = "release")]
     yes: bool,
     /// Retry only the projects and pane instances in a previously confirmed plan.
@@ -58,7 +62,7 @@ pub struct Options {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize, Deserialize)]
-enum Scope {
+pub(crate) enum Scope {
     Coordinator,
     Threads,
     Both,
@@ -76,7 +80,7 @@ impl Scope {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum Owner {
+pub(crate) enum Owner {
     Lane(String),
     Thread(String),
     Unverified,
@@ -91,7 +95,7 @@ impl Owner {
         }
     }
 
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Self::Lane(name) | Self::Thread(name) => name,
             Self::Unverified => "unverified owner",
@@ -100,7 +104,7 @@ impl Owner {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum Phase {
+pub(crate) enum Phase {
     Pending,
     Stopping,
     Launching,
@@ -121,76 +125,76 @@ impl Phase {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Item {
-    owner: Owner,
-    pane: String,
-    terminal: String,
-    shell_pid: Option<u32>,
-    source_pid: Option<u32>,
-    cwd: String,
-    name: String,
-    origin: Origin,
-    state: String,
-    draft: String,
-    source_issue: String,
-    launch_fingerprint: String,
+pub(crate) struct Item {
+    pub(crate) owner: Owner,
+    pub(crate) pane: String,
+    pub(crate) terminal: String,
+    pub(crate) shell_pid: Option<u32>,
+    pub(crate) source_pid: Option<u32>,
+    pub(crate) cwd: String,
+    pub(crate) name: String,
+    pub(crate) origin: Origin,
+    pub(crate) state: String,
+    pub(crate) draft: String,
+    pub(crate) source_issue: String,
+    pub(crate) launch_fingerprint: String,
     #[serde(default)]
-    target_store: Option<history::Store>,
-    phase: Phase,
-    resume: Option<Origin>,
-    target_id: String,
+    pub(crate) target_store: Option<history::Store>,
+    pub(crate) phase: Phase,
+    pub(crate) resume: Option<Origin>,
+    pub(crate) target_id: String,
     #[serde(default)]
-    observed_target_id: String,
-    handoff: String,
-    result: String,
+    pub(crate) observed_target_id: String,
+    pub(crate) handoff: String,
+    pub(crate) result: String,
     #[serde(default)]
-    error: String,
+    pub(crate) error: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct DefaultEdit {
-    key: String,
-    before: String,
-    decision: String,
+pub(crate) struct DefaultEdit {
+    pub(crate) key: String,
+    pub(crate) before: String,
+    pub(crate) decision: String,
 }
 impl DefaultEdit {
-    fn allowed(&self) -> bool {
+    pub(crate) fn allowed(&self) -> bool {
         self.decision.is_empty()
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct ProjectPlan {
-    slug: String,
-    dir: PathBuf,
-    socket: String,
-    /// Captured without live panes (--all-projects): defaults only, no
-    /// opening is verified or required when the plan is applied.
+pub(crate) struct ProjectPlan {
+    pub(crate) slug: String,
+    pub(crate) dir: PathBuf,
+    pub(crate) socket: String,
+    /// Captured without live panes (--all-projects or unopened --project):
+    /// defaults only, no opening is verified or required when applied.
     #[serde(default)]
-    unopened: bool,
-    defaults: Vec<DefaultEdit>,
-    items: Vec<Item>,
-    result: String,
+    pub(crate) unopened: bool,
+    pub(crate) defaults: Vec<DefaultEdit>,
+    pub(crate) items: Vec<Item>,
+    pub(crate) result: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Job {
-    id: String,
-    profile: String,
-    fingerprint: String,
-    kind: String,
-    scope: Scope,
-    reopen: bool,
-    projects: Vec<ProjectPlan>,
-    unavailable: Vec<String>,
+pub(crate) struct Job {
+    pub(crate) id: String,
+    pub(crate) profile: String,
+    pub(crate) fingerprint: String,
+    pub(crate) kind: String,
+    pub(crate) scope: Scope,
+    pub(crate) reopen: bool,
+    pub(crate) projects: Vec<ProjectPlan>,
+    pub(crate) unavailable: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    closed_projects: Vec<String>,
+    pub(crate) closed_projects: Vec<String>,
     #[serde(default)]
-    released: bool,
-    /// Applied from `--yes` instead of a person's typed confirmation; kept
-    /// out of the file while false so older journals stay byte-identical.
+    pub(crate) released: bool,
+    /// Applied from `--yes` instead of a person's confirmation; kept out of
+    /// the file while false so older journals stay byte-identical.
     #[serde(default, skip_serializing_if = "is_false")]
-    non_interactive: bool,
+    pub(crate) non_interactive: bool,
 }
 
 fn directory(ctx: &Ctx) -> PathBuf {
@@ -269,71 +273,17 @@ fn hash(value: impl Serialize) -> Result<String> {
     Ok(thread::sha256_hex(&serde_json::to_vec(&value)?))
 }
 
-fn prompt(label: &str) -> Result<String> {
-    print!("{label}");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    Ok(line.trim().to_string())
-}
-
-fn choose(
-    ctx: &Ctx,
-    config: &Config,
-    profile: Option<String>,
-    scope: Option<Scope>,
-    preview: bool,
-) -> Result<(Profile, Scope)> {
-    let mut profiles = config.listed(&profiles::detect(ctx.env));
-    // An existing built-in can also be explicitly named when a project uses it.
-    if let Some(p) = profile.as_deref().and_then(|name| config.get(name))
-        && !profiles.iter().any(|listed| listed.name == p.name)
+fn resolve_profile(ctx: &Ctx, config: &Config, name: &str) -> Result<Profile> {
+    let mut listed = config.listed(&profiles::detect(ctx.env));
+    if let Some(p) = config.get(name)
+        && !listed.iter().any(|existing| existing.name == p.name)
     {
-        profiles.push(p);
+        listed.push(p);
     }
-    if preview && (profile.is_none() || scope.is_none()) {
-        bail!("--preview requires a profile and --scope, or --retry");
-    }
-    let name = match profile {
-        Some(profile) => profile,
-        None => {
-            // An on-request profile stays the user's to name (profiles::usable
-            // keeps it out of every chooser): the menu lists only profiles a
-            // switch may adopt, and names the on-request ones separately.
-            let (menu, on_request): (Vec<_>, Vec<_>) = profiles
-                .iter()
-                .cloned()
-                .partition(|p| !p.on_request());
-            for p in &menu {
-                println!(
-                    "{}  {} {} {}",
-                    p.name,
-                    p.agent(),
-                    p.entry.model,
-                    p.entry.effort
-                );
-            }
-            if !on_request.is_empty() {
-                let names: Vec<_> = on_request.iter().map(|p| p.name.as_str()).collect();
-                println!("On request (type the name to use one): {}", names.join(", "));
-            }
-            prompt("Profile name: ")?
-        }
-    };
-    let profile = profiles
+    listed
         .into_iter()
         .find(|p| p.name == name)
-        .context("choose an existing profile from the current configuration")?;
-    let scope = match scope {
-        Some(scope) => scope,
-        None => match prompt("Scope [coordinator/threads/both]: ")?.as_str() {
-            "coordinator" => Scope::Coordinator,
-            "threads" => Scope::Threads,
-            "both" => Scope::Both,
-            _ => bail!("choose coordinator, threads or both"),
-        },
-    };
-    Ok((profile, scope))
+        .context("choose an existing profile from the current configuration")
 }
 
 fn args(
@@ -374,7 +324,7 @@ fn draft_state(herdr: &Core, agent: &Agent) -> Draft {
         })
 }
 
-fn source_can_exit(state: &str) -> bool {
+pub(crate) fn source_can_exit(state: &str) -> bool {
     core::ready_state(state) || state == "error"
 }
 
@@ -729,14 +679,16 @@ fn snapshot(
     ctx: &Ctx,
     profile: &Profile,
     scope: Scope,
-    only: Option<&str>,
+    only: &[String],
     all_projects: bool,
     reopen: bool,
 ) -> Result<Job> {
     let config = profiles::load(&ctx.config_dir)?;
-    let slugs = match only {
-        Some(slug) => vec![slug.to_string()],
-        None => project::list_slugs(&ctx.root),
+    let include_unopened = all_projects || !only.is_empty();
+    let slugs = if only.is_empty() {
+        project::list_slugs(&ctx.root)
+    } else {
+        only.to_vec()
     };
     let mut views = BTreeMap::new();
     let mut projects = Vec::new();
@@ -786,8 +738,9 @@ fn snapshot(
                 match plan {
                     Some(plan) => projects.push(plan),
                     // An unopened project still holds saved defaults; with
-                    // --all-projects the batch covers it without any pane.
-                    None if all_projects => match defaults_only_plan(
+                    // --all-projects or an explicit --project selection the
+                    // batch covers it without any pane.
+                    None if include_unopened => match defaults_only_plan(
                         ctx, &config, profile, scope, &project,
                     ) {
                         Ok(plan) => projects.push(plan),
@@ -799,7 +752,7 @@ fn snapshot(
                 }
             }
             Ok(None) => {
-                if !all_projects {
+                if !include_unopened {
                     continue;
                 }
                 match defaults_only_plan(ctx, &config, profile, scope, &project) {
@@ -839,110 +792,13 @@ fn retry_exclusions(ctx: &Ctx, job: &Job) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn show(job: &Job) {
-    show_with_exclusions(job, &BTreeMap::new());
-}
-
-fn show_with_exclusions(job: &Job, exclusions: &BTreeMap<String, String>) {
-    println!(
-        "Profile {} ({}) · {:?}{}",
-        job.profile,
-        job.kind,
-        job.scope,
-        if job.non_interactive {
-            " · non-interactive"
-        } else {
-            ""
-        }
-    );
-    for message in &job.unavailable {
-        println!("  excluded: {message}");
-    }
-    for slug in &job.closed_projects {
-        println!("  excluded: {slug}: project was explicitly closed; skipped");
-    }
-    for plan in &job.projects {
-        if let Some(reason) = exclusions.get(&plan.slug) {
-            println!("  excluded: {}: {reason}", plan.slug);
-            continue;
-        }
-        if plan.unopened {
-            println!("{} · unopened · defaults only", plan.slug);
-        } else {
-            println!(
-                "{} · Herdr {}",
-                plan.slug,
-                if plan.socket.is_empty() {
-                    "default"
-                } else {
-                    &plan.socket
-                }
-            );
-        }
-        for edit in &plan.defaults {
-            println!(
-                "  {}: {} -> {} {}",
-                edit.key, edit.before, job.profile, edit.decision
-            );
-        }
-        for item in &plan.items {
-            let profile = if item.origin.profile.is_empty() {
-                "unknown profile"
-            } else {
-                &item.origin.profile
-            };
-            let (target, reason) = if !job.reopen {
-                (profile, "defaults only")
-            } else if !item.source_issue.is_empty() {
-                (
-                    if item.source_issue == "role outside selected scope" {
-                        profile
-                    } else {
-                        job.profile.as_str()
-                    },
-                    item.source_issue.as_str(),
-                )
-            } else if !source_can_exit(&item.state) || item.draft != "Empty" {
-                (
-                    job.profile.as_str(),
-                    "deferred until idle with an empty input",
-                )
-            } else {
-                (job.profile.as_str(), "eligible for in-place reopen")
-            };
-            let domain = if job.reopen
-                && item.origin.kind == job.kind
-                && item.origin.store.is_some()
-                && item.target_store.is_some()
-                && item.origin.store != item.target_store
-            {
-                " · storage domain changes"
-            } else {
-                ""
-            };
-            println!(
-                "  {} {}: {} ({}) -> {} · {} · draft {} · {}{}",
-                item.owner.name(),
-                item.pane,
-                profile,
-                item.origin.kind,
-                target,
-                item.state,
-                item.draft,
-                reason,
-                domain
-            );
-            if !item.result.is_empty() {
-                println!("    {:?}: {}", item.phase, item.result);
-            }
-            if !item.error.is_empty() {
-                println!("    pending: {}", item.error);
-            }
-        }
-        if !plan.result.is_empty() {
-            println!("  {}", plan.result);
-        }
-    }
+fn show_with_exclusions(
+    job: &Job,
+    exclusions: &BTreeMap<String, String>,
+    show_reopen_targets: bool,
+    is_on_request: bool,
+) {
+    switch_ui::render_plan(job, exclusions, show_reopen_targets, is_on_request);
 }
 
 fn archived(ctx: &Ctx) -> Vec<Job> {
@@ -1632,7 +1488,7 @@ fn apply(
     Ok(partial)
 }
 
-fn incomplete(result: &str) -> bool {
+pub(crate) fn incomplete(result: &str) -> bool {
     [
         "unconfirmed",
         "AGY excerpt unavailable",
@@ -1642,8 +1498,17 @@ fn incomplete(result: &str) -> bool {
     .any(|condition| result.contains(condition))
 }
 
+fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    items
+        .into_iter()
+        .filter(|item| seen.insert(item.clone()))
+        .collect()
+}
+
 pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
-    if !options.preview && !options.yes {
+    let interactive = !options.preview && !options.yes;
+    if interactive {
         profiles::require_person()?;
     }
     if options.release {
@@ -1653,11 +1518,20 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
             .context("release requires a switch ID")?;
         return release(ctx, id);
     }
-    if options.yes && options.retry.is_none() && (options.profile.is_none() || options.scope.is_none())
-    {
-        bail!("--yes is non-interactive: pass a profile and --scope, or --retry");
+    if options.yes && options.retry.is_none() {
+        if options.profile.is_none() {
+            bail!("--yes is non-interactive: pass a profile and --project/--all-projects, or --retry");
+        }
+        if options.projects.is_empty() && !options.all_projects {
+            bail!("--yes is non-interactive: pass --project <slug> or --all-projects (or --retry)");
+        }
     }
+    if options.preview && options.retry.is_none() && options.profile.is_none() {
+        bail!("--preview requires a profile, or --retry");
+    }
+
     let config = profiles::load(&ctx.config_dir)?;
+    let is_retry = options.retry.is_some();
     let (mut job, profile) = if let Some(id) = &options.retry {
         let job = load(ctx, id)?;
         let profile = config
@@ -1668,104 +1542,148 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
         }
         (job, profile)
     } else {
-        let (profile, scope) = choose(
-            ctx,
-            &config,
-            options.profile,
-            options.scope,
-            options.preview,
-        )?;
-        let job = snapshot(
+        // Scope defaults to `both` in interactive mode (no scope prompt) and
+        // when omitted on the CLI.
+        let scope = options.scope.unwrap_or(Scope::Both);
+
+        // Step 1: Select projects when not provided on the CLI.
+        let mut cached_summaries = None;
+        let (selected_projects, all_projects) =
+            if interactive && options.projects.is_empty() && !options.all_projects {
+                let summaries = switch_ui::collect_project_summaries(ctx, &[]);
+                let Some(selection) = switch_ui::pick_projects(&summaries)? else {
+                    println!("已取消。");
+                    return Ok(());
+                };
+                cached_summaries = Some(summaries);
+                match selection {
+                    ProjectSelection::All => (Vec::new(), true),
+                    ProjectSelection::Selected(slugs) => (slugs, false),
+                }
+            } else {
+                (dedup_preserve_order(options.projects), options.all_projects)
+            };
+
+        // Step 2: Select target profile when not provided on the CLI.
+        let profile_name = match options.profile {
+            Some(name) => name,
+            None => {
+                let summaries = match cached_summaries {
+                    Some(all) if all_projects => all,
+                    Some(all) => all
+                        .into_iter()
+                        .filter(|s| selected_projects.iter().any(|p| p == &s.slug))
+                        .collect(),
+                    None => switch_ui::collect_project_summaries(ctx, &selected_projects),
+                };
+                let current_summary = CurrentProfilesSummary::from_summaries(&summaries);
+                let listed = config.listed(&profiles::detect(ctx.env));
+                let Some(chosen) = switch_ui::pick_profile(&listed, &current_summary)? else {
+                    println!("已取消。");
+                    return Ok(());
+                };
+                chosen
+            }
+        };
+        let profile = resolve_profile(ctx, &config, &profile_name)?;
+        let mut job = snapshot(
             ctx,
             &profile,
             scope,
-            options.project.as_deref(),
-            options.all_projects,
+            &selected_projects,
+            all_projects,
             options.reopen,
         )?;
+        job.non_interactive = options.yes;
         (job, profile)
     };
-    let exclusions = if options.retry.is_some() {
+
+    let exclusions = if is_retry {
         retry_exclusions(ctx, &job)
     } else {
         BTreeMap::new()
     };
-    show_with_exclusions(&job, &exclusions);
+
+    // Step 3: Single-pass plan preview (never printed twice).
+    let show_reopen_targets = job.reopen || (interactive && !options.no_reopen);
+    show_with_exclusions(&job, &exclusions, show_reopen_targets, profile.on_request());
     if options.preview {
         return Ok(());
     }
     if job.projects.is_empty() {
         bail!("no verified open projects in this selection");
     }
-    // Reopen is a question, not a guess: the plan above shows the defaults
-    // only. Panes that could be replaced in place are offered here, once,
-    // inside the same real-terminal flow as the confirmation itself. `--yes`
-    // has nobody to ask: reopen stays whatever --reopen passed.
-    if !job.reopen && !options.yes {
-        let eligible = job
-            .projects
-            .iter()
-            .flat_map(|plan| &plan.items)
-            .filter(|item| item.source_issue.is_empty())
-            .count();
-        if eligible > 0 {
-            let answer = prompt(&format!(
-                "Reopen {} eligible pane{} on {} (busy panes defer until idle)? [y/N] ",
-                eligible,
-                if eligible == 1 { "" } else { "s" },
-                job.profile
-            ))?;
-            if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
-                job.reopen = true;
-                show_with_exclusions(&job, &exclusions);
+
+    let (reopenable, skipped) = switch_ui::count_reopenable(&job, &exclusions, is_retry);
+
+    // Step 4: Ask whether to reopen live panes (default Yes), skipped when
+    // there are no reopenable panes or --reopen / --no-reopen was passed.
+    if interactive && !job.reopen && !options.no_reopen && reopenable > 0 {
+        match switch_ui::confirm_reopen(reopenable, skipped, &job.profile)? {
+            Some(yes) => job.reopen = yes,
+            None => {
+                println!("已取消。");
+                return Ok(());
             }
         }
     }
-    if profile.on_request() {
-        println!(
-            "This on-request profile may drive the panes you confirmed; project defaults change only where the role’s allow-list names it."
-        );
-    }
-    println!(
-        "Leave the listed panes untouched during application. Working panes, drafts and unreadable inputs defer."
-    );
+
+    // Step 5: Final confirmation (default Yes).
     if options.yes {
         job.non_interactive = true;
-        println!("Non-interactive switch (--yes): applying the plan above.");
-    } else if prompt("Type switch to confirm: ")? != "switch" {
-        println!("Cancelled.");
-        return Ok(());
+    } else {
+        let active_projects = job
+            .projects
+            .iter()
+            .filter(|p| !exclusions.contains_key(&p.slug))
+            .count();
+        let effective_reopen = if job.reopen { reopenable } else { 0 };
+        match switch_ui::confirm_apply(active_projects, effective_reopen)? {
+            Some(true) => {}
+            _ => {
+                println!("已取消。");
+                return Ok(());
+            }
+        }
     }
+
     let _lock = job_lock(ctx)?;
-    if options.retry.is_some() {
+    if is_retry {
+        let reopen = job.reopen;
+        let non_interactive = job.non_interactive;
         job = load(ctx, &job.id)?;
+        job.reopen = reopen;
+        job.non_interactive = non_interactive;
     }
     let old_jobs: Vec<_> = archived(ctx)
         .into_iter()
         .filter(|old| old.id != job.id)
         .collect();
     save(ctx, &job)?;
-    println!("Applying switch journal {}.", job.id);
+
+    // Step 6: Execute and render compact outcome (never reprinting the plan).
     let result = apply(ctx, &mut job, &profile, &old_jobs, &exclusions);
-    show(&job);
-    println!(
-        "Switch journal {}. Retry with hp profile switch --retry {}.",
-        job.id, job.id
-    );
-    if result? {
-        bail!("the switch has incomplete entries; review the results above");
+    match result {
+        Ok(partial) => {
+            switch_ui::render_outcome(&job, &exclusions, partial);
+            if partial {
+                bail!("the switch has incomplete entries; review the results above");
+            }
+            Ok(())
+        }
+        Err(error) => {
+            switch_ui::render_outcome(&job, &exclusions, true);
+            Err(error)
+        }
     }
-    Ok(())
 }
 
 fn release(ctx: &Ctx, id: &str) -> Result<()> {
     let mut job = load(ctx, id)?;
-    show(&job);
-    println!(
-        "Release ends retries for this plan. Review the original and replacement panes before resuming normal operation."
-    );
-    if prompt("Type release to confirm: ")? != "release" {
-        println!("Cancelled.");
+    let exclusions = BTreeMap::new();
+    show_with_exclusions(&job, &exclusions, job.reopen, false);
+    if !matches!(switch_ui::confirm_release(&job.id)?, Some(true)) {
+        println!("已取消。");
         return Ok(());
     }
     let _lock = job_lock(ctx)?;
@@ -1792,7 +1710,7 @@ fn release(ctx: &Ctx, id: &str) -> Result<()> {
             fs::remove_file(marker(project))?;
         }
     }
-    show(&job);
+    switch_ui::render_outcome(&job, &exclusions, false);
     Ok(())
 }
 

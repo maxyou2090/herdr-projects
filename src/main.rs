@@ -23,6 +23,7 @@ mod pr;
 mod profiles;
 mod profile_switch;
 mod switch_history;
+mod switch_ui;
 mod progress;
 mod prompt_box;
 mod project;
