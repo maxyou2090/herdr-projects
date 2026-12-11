@@ -63,7 +63,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Open a project: start a coordinator agent in its folder — in this terminal when no agent runs there, else in a new terminal of the project's Space
+    /// Focus the project's coordinator or start it in the project's home Space
+    ///
+    /// The current terminal can be reused when it is idle and belongs to the
+    /// project's home Space. Otherwise, open uses a tab in that Space.
     Open {
         slug: String,
         /// The coordinator's profile, one the project allows or an on-request profile (default: coordinator_profile in PROJECT.md); `profile list` shows them
@@ -72,8 +75,8 @@ enum Command {
         /// Start another coordinator even though one is running
         #[arg(long)]
         new: bool,
-        /// Start the coordinator in a new tab even when run from a free core
-        /// terminal (by default it starts in that terminal)
+        /// Skip launching in the current terminal. An existing coordinator is
+        /// still focused, and an eligible previously recorded tab can be reused.
         #[arg(long)]
         tab: bool,
         /// Move the project to this session when the session it was opened in no longer runs
@@ -93,6 +96,14 @@ enum Command {
         /// The display label when --lane creates a new lane (default: the name)
         #[arg(long, value_name = "LABEL", requires = "lane")]
         lane_name: Option<String>,
+        #[command(flatten)]
+        session: SessionArgs,
+    },
+    /// Close the project's terminals and pause automatic launches until Open
+    Close {
+        slug: String,
+        #[arg(long)]
+        json: bool,
         #[command(flatten)]
         session: SessionArgs,
     },
@@ -829,6 +840,8 @@ struct ProfileFields {
 
 #[derive(Subcommand)]
 enum ProfileCommand {
+    /// Preview and confirm a profile change in currently open projects
+    Switch(crate::profile_switch::Options),
     /// List the profiles (yours and the installed, signed-in harnesses), and with --project what it allows
     List {
         #[arg(long, value_name = "SLUG")]
@@ -938,7 +951,7 @@ enum TickerCommand {
 fn profile_change(ctx: &Ctx, command: ProfileCommand) -> Result<crate::profiles::Change> {
     use crate::profiles::{Change, Entry, Role};
     Ok(match command {
-        ProfileCommand::List { .. } | ProfileCommand::Resolve { .. } => bail!("`profile list` and `profile resolve` change nothing"),
+        ProfileCommand::List { .. } | ProfileCommand::Resolve { .. } | ProfileCommand::Switch(_) => bail!("this profile command has its own handler"),
         ProfileCommand::Add { name, agent, fields, on_request } => Change::Add {
             name,
             entry: Entry {
@@ -1058,11 +1071,13 @@ fn should_sync_agy_session(command: &Command) -> bool {
     !matches!(
         command,
         Command::Report { .. }
+            | Command::Close { .. }
             | Command::Progress { .. }
             | Command::Ticker { .. }
             | Command::Update { .. }
             | Command::OpenFile { .. }
             | Command::OpenUrl { .. }
+            | Command::Profile { command: ProfileCommand::Switch(_) }
     )
 }
 
@@ -1079,8 +1094,8 @@ pub fn run() -> Result<()> {
         runner: &runner,
         detached_ticker: true,
     };
-    if should_sync_agy_session(&cli.command) {
-        crate::core::sync_agy_session(&ctx);
+    if should_sync_agy_session(&cli.command) || matches!(cli.command, Command::Report { .. }) {
+        crate::core::sync_native_session(&ctx);
     }
 
     match cli.command {
@@ -1113,7 +1128,7 @@ pub fn run() -> Result<()> {
         Command::List { json } => list(&ctx, json),
         Command::Open { slug, profile, new, tab, rebind, lane, lane_name, session } => {
             let person = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-            coordinator::open(
+            coordinator::open_explicit(
                 &ctx,
                 &slug,
                 &OpenOptions {
@@ -1129,6 +1144,29 @@ pub fn run() -> Result<()> {
                     background: false,
                 },
             )
+        }
+        Command::Close { slug, json, session } => {
+            let result = lifecycle::close(&ctx, &slug, &session.into());
+            if json {
+                println!("{}", serde_json::to_string(&result)?);
+            } else {
+                if result.ok {
+                    println!("closed `{slug}` ({} terminals); `hp open {slug}` resumes launches", result.closed.len());
+                }
+                for failure in &result.failures {
+                    eprintln!("{}{}", failure.address.as_ref().map(|address| format!("{address}: ")).unwrap_or_default(), failure.message);
+                }
+                if !result.remaining.is_empty() {
+                    eprintln!("still live: {}", result.remaining.join(", "));
+                }
+                if !result.session_warnings.is_empty() {
+                    eprintln!("native session not recorded for: {}", result.session_warnings.join(", "));
+                }
+            }
+            if !result.ok {
+                bail!("could not verify a complete close for `{slug}`; retry `hp close {slug}`");
+            }
+            Ok(())
         }
         Command::Coordinator { command } => match command {
             CoordinatorCommand::Prompt { slug, lane, text_file } => {
@@ -1446,6 +1484,9 @@ pub fn run() -> Result<()> {
             crate::rename::cli(&ctx, &crate::rename::Args { from: &slug, to: &new_slug, name: name.as_deref(), dry_run, by_ticker: false }, &session.into())
         }
         Command::Profile { command } => {
+            if let ProfileCommand::Switch(options) = command {
+                return crate::profile_switch::run(&ctx, options);
+            }
             if let ProfileCommand::Resolve { name } = &command {
                 println!("{}", crate::profiles::resolve_json(&ctx, name.as_deref())?);
                 return Ok(());

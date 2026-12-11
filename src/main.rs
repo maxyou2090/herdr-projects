@@ -21,6 +21,8 @@ mod overview;
 mod paths;
 mod pr;
 mod profiles;
+mod profile_switch;
+mod switch_history;
 mod progress;
 mod prompt_box;
 mod project;
