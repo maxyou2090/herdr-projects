@@ -719,6 +719,10 @@ pub fn restart_plan(thread: &Thread, live: &Live, branch_exists: bool, now: jiff
 /// worktree or a new tab, with the same or another profile.
 pub fn restart(ctx: &Ctx, slug: &str, id: &str, profile: Option<&str>) -> Result<Thread> {
     let project = Project::load(&ctx.root, slug)?;
+    let _terminal_gate = project.try_terminal_transition(false)?;
+    if crate::profile_switch::paused(&project) {
+        bail!("a profile switch is pending for `{slug}`; review its journal and retry the switch");
+    }
     let record = thread::load(&project, id)?;
     let profile = profile.map(|name| thread_profile(ctx, &project, Some(name))).transpose()?;
     // Settle any older ticker before examining the pane state; no restart pane changes happen yet.

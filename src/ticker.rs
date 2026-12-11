@@ -1288,11 +1288,17 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
     let mut sessions = Sessions::new(ctx);
     let mut thread_cache = steps::ThreadCache::new();
     let mut net_probe = steps::NetProbe::default_probe();
+    let mut terminal_gates = Vec::new();
     for slug in project::list_slugs(&ctx.root) {
         timings.stage(&slug, "load");
         let Ok(project) = Project::load(&ctx.root, &slug) else {
             continue;
         };
+        let Ok(gate) = project.try_terminal_transition(false) else { continue };
+        if crate::profile_switch::paused(&project) {
+            continue;
+        }
+        terminal_gates.push(gate);
         match tick_cheap(ctx, &project, &mut sessions, memory, &mut thread_cache, &mut net_probe, timings) {
             Ok(Some(seen)) => {
                 if let Some(line) = update_held_log(memory, &slug, &seen.nudge_held, jiff::Timestamp::now()) {
@@ -1407,6 +1413,10 @@ fn brief_pass_in(ctx: &Ctx, log: &Log) -> bool {
         let Ok(project) = Project::load(&ctx.root, &slug) else {
             continue;
         };
+        let Ok(_gate) = project.try_terminal_transition(false) else { continue };
+        if crate::profile_switch::paused(&project) {
+            continue;
+        }
         let pending = recent_pending_briefs(&project, now);
         if pending.is_empty() {
             continue;
@@ -2251,6 +2261,11 @@ fn launch_pass(
                 panes.iter().find(|p| p.pane_id == t.pane_id && !p.cwd.is_empty()).map(|p| Path::new(p.cwd.as_str()))
             };
             let args = safety.launch_args(&kind, &args, launch_cwd);
+            // This path launches a new thread conversation, even when it
+            // reuses a shell. A stale label would suppress the new harness's
+            // first-write native ID and make the next switch archive the old
+            // conversation under the new instance.
+            herdr.clear_labels(&t.pane_id, &[crate::core::L_SESSION])?;
             herdr.agent_start(&t.agent_name, &kind, &t.pane_id, &args)?;
             Ok(())
         })();

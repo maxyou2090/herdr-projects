@@ -872,7 +872,7 @@ fn fresh_session(kind: &str, base_args: &[String], resuming: bool) -> Option<(St
 /// harness refuses beside one it is given, with or without a value. `-c` and
 /// `-r` are pi's short forms of `--continue` and `--resume`; `--conversation`
 /// is agy's.
-fn names_a_session(args: &[String]) -> bool {
+pub(crate) fn names_a_session(args: &[String]) -> bool {
     const FLAGS: [&str; 7] = ["--session", "--session-id", "--continue", "--resume", "--conversation", "-c", "-r"];
     args.iter().any(|arg| {
         arg == "--no-session"
@@ -1169,6 +1169,11 @@ fn stray_signal(project: &Project, home: &Path, agent: &Agent, resolution: &crat
 
 pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
     let project = Project::load(&ctx.root, slug)?;
+    // Ticker background opens already hold the shared transition lock.
+    let _terminal_gate = (!options.background).then(|| project.try_terminal_transition(false)).transpose()?;
+    if crate::profile_switch::paused(&project) {
+        bail!("a profile switch is pending for `{slug}`; review its journal and retry the switch");
+    }
     let (settings, body) = project.read_project_md()?;
     if !options.background && body.chars().count() > crate::project::BODY_WARN_CHARS {
         eprintln!(
@@ -1579,6 +1584,8 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         );
         report_tokens(&herdr, &project, &record.pane_id);
         ticker::start(ctx)?;
+        // run_here waits for the whole interactive session.
+        drop(_terminal_gate);
         return run_here(ctx, &herdr, &project, HereRun { record: &record, lane_id: Some(&target_lane.id), args: &args, base_args: &base_args, prefix: &prefix, resuming: !resume.is_empty() });
     }
     if options.background {
@@ -4966,6 +4973,7 @@ mod default_line_tests {
             reported: true,
             status_app: "antigravity".into(),
             labels: std::collections::BTreeMap::new(),
+            ..Default::default()
         };
         let (name, kind) = live_without_labels(&project, &record, &terminal, "c-1").expect("recognized as coordinator");
         assert_eq!(name, "hpc-demo");
@@ -5180,6 +5188,7 @@ mod default_line_tests {
             reported: true,
             status_app: "antigravity".into(),
             labels: std::collections::BTreeMap::new(),
+            ..Default::default()
         };
         let (name, kind) = live_without_labels(&project, &record, &terminal, "c-2").expect("recognized as coordinator");
         assert_eq!(name, "hpc-demo-1");
