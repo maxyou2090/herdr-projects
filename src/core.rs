@@ -1719,6 +1719,17 @@ impl<'a> Core<'a> {
         }
     }
 
+    /// Labels `pane` and sends the agent launch command without blocking for
+    /// `agent.ready()`. Used by the ticker's `auto_open` path so launching a
+    /// coordinator in the background never stalls other projects' ticks.
+    pub fn agent_start_nowait(&self, name: &str, kind: &str, pane: &str, agent_args: &[String]) -> Result<(), CoreError> {
+        self.label(pane, &[(L_AGENT, name), (L_KIND, kind)])?;
+        let line = agent_command(kind, agent_args);
+        self.json(&["send", pane, "--", &line], CALL_TIMEOUT)?;
+        view::forget_pane(&self.session, pane);
+        Ok(())
+    }
+
     /// One agent by pane id.
     fn agent(&self, pane: &str) -> Result<Agent, CoreError> {
         Ok(Self::term_to_agent(&self.term(pane)?))

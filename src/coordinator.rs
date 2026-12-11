@@ -821,6 +821,11 @@ pub struct OpenOptions {
     /// `--lane-name`: the label a newly created lane gets; ignored for an
     /// existing lane. Without it the handle is the label.
     pub lane_name: Option<String>,
+    /// Background auto-open (used by the ticker for `auto_open = true`
+    /// routines): never steals UI focus, never creates a missing lane, skips
+    /// `ticker::start` and interactive output, and launches the agent without
+    /// blocking for startup readiness.
+    pub background: bool,
 }
 
 /// The terminal `open` runs in, when the coordinator can start right there:
@@ -922,10 +927,16 @@ fn open_target(project: &Project, options: &OpenOptions, agents: &[Agent]) -> Re
     }
     let Some(handle) = options.lane.as_deref() else {
         let lane = registry.default_lane().cloned().with_context(|| format!("`{}` has no default lane", project.slug))?;
+        if options.background && !lane.is_open() {
+            bail!("default lane `{}` ({}) is closed; reopen it with `lane open {}` first", lane.label, lane.id, lane.id);
+        }
         return Ok((registry, lane));
     };
     // A bare `--lane` picks the line itself: reopen a free one, else make one.
     if handle.trim().is_empty() {
+        if options.background {
+            bail!("background open requires a concrete lane");
+        }
         return auto_lane(project, options, agents);
     }
     if let Some(lane) = registry.find(handle).cloned() {
@@ -933,6 +944,9 @@ fn open_target(project: &Project, options: &OpenOptions, agents: &[Agent]) -> Re
             bail!("lane `{}` ({}) is closed; reopen it with `lane open {}` first", lane.label, lane.id, lane.id);
         }
         return Ok((registry, lane));
+    }
+    if options.background {
+        bail!("no lane `{handle}` in `{}`", project.slug);
     }
     crate::profiles::validate_name(handle)?;
     let label = options.lane_name.as_deref().filter(|label| !label.trim().is_empty()).unwrap_or(handle).to_string();
@@ -1156,7 +1170,7 @@ fn stray_signal(project: &Project, home: &Path, agent: &Agent, resolution: &crat
 pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
     let project = Project::load(&ctx.root, slug)?;
     let (settings, body) = project.read_project_md()?;
-    if body.chars().count() > crate::project::BODY_WARN_CHARS {
+    if !options.background && body.chars().count() > crate::project::BODY_WARN_CHARS {
         eprintln!(
             "warning: the instructions in PROJECT.md are over {} characters",
             crate::project::BODY_WARN_CHARS
@@ -1286,7 +1300,9 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         // hp never wrote any — a coordinator started in a terminal the window
         // made has only those (t-0051).
         let (space, tab) = keep_names_for_lane(&herdr, &project, &agent.pane_id, Some(&target_lane.id));
-        let _ = herdr.agent_focus(&agent.pane_id);
+        if !options.background {
+            let _ = herdr.agent_focus(&agent.pane_id);
+        }
         // `coordinator.json` is the default lane's view, so a second lane's
         // `open` writes `lanes.json` alone (2026-11-26). The pane, session and
         // profile this branch records are the lane's then, not the file's —
@@ -1320,13 +1336,15 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         }
         crate::lanes::sync_instance(&project, &target_lane.id, &pane_id, &agent_session, &agent_session_kind, &lane_profile, &agent.name, &project::now())?;
         report_tokens(&herdr, &project, &pane_id);
-        ticker::start(ctx)?;
-        println!(
-            "coordinator is running in pane {pane_id} ({} more on this line; use --new for another one here)",
-            running.len() - 1
-        );
-        println!("{}", another_line_hint(&lane_registry, &project, &prefix));
-        println!("Commands: {prefix}");
+        if !options.background {
+            ticker::start(ctx)?;
+            println!(
+                "coordinator is running in pane {pane_id} ({} more on this line; use --new for another one here)",
+                running.len() - 1
+            );
+            println!("{}", another_line_hint(&lane_registry, &project, &prefix));
+            println!("Commands: {prefix}");
+        }
         return Ok(());
     }
 
@@ -1356,7 +1374,9 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
             .set_labels(&record.pane_id, &pairs)
             .with_context(|| format!("could not write the agent labels of pane {}", record.pane_id))?;
         let (space, tab) = keep_names_for_lane(&herdr, &project, &record.pane_id, Some(&target_lane.id));
-        let _ = herdr.agent_focus(&record.pane_id);
+        if !options.background {
+            let _ = herdr.agent_focus(&record.pane_id);
+        }
         let (pane_id, agent_session, agent_session_kind, lane_profile) =
             (record.pane_id.clone(), record.agent_session.clone(), record.agent_session_kind.clone(), record.profile.clone());
         if crate::lanes::writes_default_record(&project, &target_lane.id) {
@@ -1372,12 +1392,14 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         }
         crate::lanes::sync_instance(&project, &target_lane.id, &pane_id, &agent_session, &agent_session_kind, &lane_profile, &name, &project::now())?;
         report_tokens(&herdr, &project, &pane_id);
-        ticker::start(ctx)?;
-        println!(
-            "coordinator is running in pane {pane_id} (its `hp_agent`/`hp_kind` labels were missing and are written back)"
-        );
-        println!("{}", another_line_hint(&lane_registry, &project, &prefix));
-        println!("Commands: {prefix}");
+        if !options.background {
+            ticker::start(ctx)?;
+            println!(
+                "coordinator is running in pane {pane_id} (its `hp_agent`/`hp_kind` labels were missing and are written back)"
+            );
+            println!("{}", another_line_hint(&lane_registry, &project, &prefix));
+            println!("Commands: {prefix}");
+        }
         return Ok(());
     }
 
@@ -1559,6 +1581,12 @@ pub fn open(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()> {
         ticker::start(ctx)?;
         return run_here(ctx, &herdr, &project, HereRun { record: &record, lane_id: Some(&target_lane.id), args: &args, base_args: &base_args, prefix: &prefix, resuming: !resume.is_empty() });
     }
+    if options.background {
+        start_when_shell_ready_nowait(&herdr, &name, &kind, &record.pane_id, &args)
+            .with_context(|| format!("could not launch {kind} in pane {}", record.pane_id))?;
+        report_tokens(&herdr, &project, &record.pane_id);
+        return Ok(());
+    }
     let mut started = start_when_shell_ready(&herdr, &name, &kind, &record.pane_id, &args);
     // The id the retry mints, if the resume failed: recorded only once the
     // retry has actually come up (`fresh_retry`).
@@ -1719,6 +1747,21 @@ fn start_when_shell_ready(herdr: &Core, name: &str, kind: &str, pane: &str, args
         match herdr.agent_start(name, kind, pane, args) {
             Err(error) if error.code == "agent_pane_busy" && std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(500));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Non-blocking counterpart to [`start_when_shell_ready`] for background
+/// `auto_open`: retries briefly only on `agent_pane_busy` and returns as soon
+/// as the launch command is sent, without waiting for `agent.ready()`.
+fn start_when_shell_ready_nowait(herdr: &Core, name: &str, kind: &str, pane: &str, args: &[String]) -> Result<(), crate::core::CoreError> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match herdr.agent_start_nowait(name, kind, pane, args) {
+            Err(error) if error.code == "agent_pane_busy" && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(250));
             }
             other => return other,
         }

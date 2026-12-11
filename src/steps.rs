@@ -3741,6 +3741,7 @@ pub fn routines_for_lanes(
     routines_for_lanes_with(project, state, online_lanes, project_md_error, now, None)
 }
 
+#[cfg(test)]
 pub fn routines_for_lanes_with(
     project: &Project,
     state: &mut State,
@@ -3749,7 +3750,28 @@ pub fn routines_for_lanes_with(
     now: &jiff::Zoned,
     cached_threads: Option<&[Thread]>,
 ) -> Vec<anyhow::Error> {
+    routines_for_lanes_with_auto_open(project, state, online_lanes, project_md_error, now, cached_threads, |_, _| {
+        anyhow::bail!("auto_open unavailable in this context")
+    })
+    .0
+}
+
+pub fn routines_for_lanes_with_auto_open<F>(
+    project: &Project,
+    state: &mut State,
+    online_lanes: &BTreeSet<String>,
+    project_md_error: Option<(String, String)>,
+    now: &jiff::Zoned,
+    cached_threads: Option<&[Thread]>,
+    mut auto_open: F,
+) -> (Vec<anyhow::Error>, Vec<String>)
+where
+    F: FnMut(&str, &str) -> anyhow::Result<()>,
+{
     let mut errors = Vec::new();
+    let mut notes = Vec::new();
+    let mut effective_online = online_lanes.clone();
+    let mut failed_open_lanes: BTreeSet<String> = BTreeSet::new();
     let (routines, broken) = routine::load_all(project);
 
     let mut problems: Vec<(String, String, String)> = broken.into_iter().map(|b| (b.file, b.hash, b.error)).collect();
@@ -3808,6 +3830,9 @@ pub fn routines_for_lanes_with(
                                 r.name, lane.id, project.slug, lane.id, r.name
                             );
                             errors.extend(inbox::write(project, "config-error", &r.name, "closed lane", &summary, "").err());
+                            if r.auto_open {
+                                notes.push(format!("routine `{}` (auto_open) skipped: target lane `{handle}` ({}) is closed", r.name, lane.id));
+                            }
                         }
                         Vec::new()
                     }
@@ -3818,6 +3843,9 @@ pub fn routines_for_lanes_with(
                                 r.name, project.slug, r.name
                             );
                             errors.extend(inbox::write(project, "config-error", &r.name, "unknown lane", &summary, "").err());
+                            if r.auto_open {
+                                notes.push(format!("routine `{}` (auto_open) skipped: target lane `{handle}` not found", r.name));
+                            }
                         }
                         Vec::new()
                     }
@@ -3832,6 +3860,9 @@ pub fn routines_for_lanes_with(
                                 r.name, project.slug
                             );
                             errors.extend(inbox::write(project, "config-error", &r.name, "unknown lane", &summary, "").err());
+                            if r.auto_open {
+                                notes.push(format!("routine `{}` (auto_open) skipped: target lane `{handle}` not found", r.name));
+                            }
                         }
                         Vec::new()
                     }
@@ -3852,11 +3883,11 @@ pub fn routines_for_lanes_with(
             }
             entry.last_run = now.timestamp().to_string();
             let effective_lane = scope_lane.as_deref().unwrap_or(&default_lane);
-            if !online_lanes.contains(effective_lane) {
+            let is_online = effective_online.contains(effective_lane);
+            if !is_online && !r.auto_open {
                 entry.no_coordinator += 1;
                 continue;
             }
-            entry.no_coordinator = 0;
 
             // One unhandled item per routine per target lane: a run while it waits is counted.
             let already_unhandled = if split {
@@ -3869,6 +3900,9 @@ pub fn routines_for_lanes_with(
                     .any(|i| i.kind == "routine" && i.subject == r.name)
             };
             if already_unhandled {
+                if is_online {
+                    entry.no_coordinator = 0;
+                }
                 entry.skipped += 1;
                 continue;
             }
@@ -3879,10 +3913,35 @@ pub fn routines_for_lanes_with(
             let unseen_thread = threads.iter().any(|t| !entry.seen_threads.contains(t));
             let unseen_item = items.iter().any(|i| !entry.seen_items.contains(&i.id));
             if !r.always && !prompt_changed && !unseen_thread && !unseen_item {
+                if is_online {
+                    entry.no_coordinator = 0;
+                }
                 entry.seen_threads.retain(|t| threads.contains(t));
                 entry.quiet += 1;
                 continue;
             }
+            if !is_online {
+                if failed_open_lanes.contains(effective_lane) {
+                    entry.no_coordinator += 1;
+                    continue;
+                }
+                match auto_open(effective_lane, &r.name) {
+                    Ok(()) => {
+                        effective_online.insert(effective_lane.to_string());
+                        notes.push(format!("routine `{}`: auto-opened lane `{effective_lane}` in background", r.name));
+                    }
+                    Err(error) => {
+                        failed_open_lanes.insert(effective_lane.to_string());
+                        entry.no_coordinator += 1;
+                        notes.push(format!(
+                            "routine `{}`: auto_open failed for lane `{effective_lane}` (skipped: no coordinator): {error:#}",
+                            r.name
+                        ));
+                        continue;
+                    }
+                }
+            }
+            entry.no_coordinator = 0;
             entry.skipped = 0;
             entry.quiet = 0;
             entry.output_hash = hash;
@@ -3906,7 +3965,7 @@ pub fn routines_for_lanes_with(
         let open_ids: BTreeSet<String> = reg.open_lanes().into_iter().map(|l| l.id.clone()).collect();
         routine::prune_closed_lane_states(&mut state.routines, &open_ids);
     }
-    errors
+    (errors, notes)
 }
 
 #[cfg(test)]
