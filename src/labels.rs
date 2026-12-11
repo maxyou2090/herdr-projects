@@ -65,6 +65,7 @@ pub fn state_line(group: Group, thread: &Thread, live: &Live, now: jiff::Timesta
         Group::WaitingOnYou if live.queued_blocked.is_some() => live.queued_blocked.clone(),
         Group::WaitingOnYou if !live.pane_exists => Some("pane closed".to_string()),
         Group::WaitingOnYou if thread.status == crate::thread::Status::Failed => Some("failed".to_string()),
+        Group::WaitingOnYou if let Some(reason) = &live.quota_block => Some(format!("blocked: {reason}")),
         Group::WaitingOnYou if live.agent_state.as_deref() == Some("blocked") => Some("blocked".to_string()),
         Group::WaitingOnYou if live.agent_state.as_deref() == Some("error") => {
             let msg = live.agent_status_msg.trim();

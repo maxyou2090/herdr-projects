@@ -1242,6 +1242,8 @@ pub struct Live {
     pub agent_state: Option<String>,
     /// Optional status summary from OSC 7501 `status.msg` (e.g. `agy` API error).
     pub agent_status_msg: String,
+    /// Antigravity's current quota error from its native OSC 7501 status.
+    pub quota_block: Option<String>,
     /// How long the agent has been in that state.
     pub state_secs: i64,
     /// The agent's own report (built-in progress), for local panes only.
@@ -1341,6 +1343,9 @@ pub fn group(thread: &Thread, live: &Live, now: jiff::Timestamp) -> Group {
     if thread.status == Status::Failed || (!live.pane_exists && !has_report) || stuck_launch {
         return Group::WaitingOnYou;
     }
+    if live.quota_block.is_some() {
+        return Group::WaitingOnYou;
+    }
     // 4: the harness shows a question or permission prompt, or the agent
     // said it is waiting for the user.
     let blocked_long = state == Some("blocked") && live.state_secs >= BLOCKED_DEBOUNCE_SECS;
@@ -1419,6 +1424,7 @@ pub fn live_state(thread: &Thread, agents: &[Agent], panes: &[Pane], now: jiff::
         pane_exists: pane_exists && !foreign,
         agent_state,
         agent_status_msg,
+        quota_block: None,
         state_secs,
         self_report: None,
         report_age_secs: 0,
@@ -1426,16 +1432,24 @@ pub fn live_state(thread: &Thread, agents: &[Agent], panes: &[Pane], now: jiff::
     }
 }
 
-/// `live_state` plus the agent's own report from `<root>/.progress/`, matched
+/// Live state plus the agent's own report from `<root>/.progress/`, matched
 /// by pane id and terminal id.
 pub fn live_with_report(thread: &Thread, agents: &[Agent], panes: &[Pane], now: jiff::Timestamp, root: &Path, socket: &str) -> Live {
     let mut live = live_state(thread, agents, panes, now);
     if !live.pane_exists {
         return live;
     }
-    let terminal = agents
-        .iter()
-        .find(|a| agent_matches(thread, a))
+    let agent = agents.iter().find(|a| agent_matches(thread, a));
+    if thread.status == Status::Open
+        && let Some(agent) = agent
+        && crate::harness::canonical_kind(if agent.agent.is_empty() { &thread.agent } else { &agent.agent }) == "agy"
+        && let Some(reason) = crate::stuck::agy_quota_message(&agent.agent_status, &agent.agent_status_msg)
+    {
+        live.quota_block = Some(reason.to_string());
+        // Keep the self-report on disk; it describes the work before the block.
+        return live;
+    }
+    let terminal = agent
         .map(|a| a.terminal_id.clone())
         .or_else(|| panes.iter().find(|p| pane_matches(thread, p)).map(|p| p.terminal_id.clone()))
         .unwrap_or_default();

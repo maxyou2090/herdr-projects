@@ -1733,7 +1733,9 @@ fn row(t: &Thread, all_threads: &[Thread], root: &Path, view: Option<&SessionVie
     // A report the ticker has not hashed yet still counts, as it does for the ticker.
     let fresh = Thread { report_hash: thread::local_report_hash(t).unwrap_or_else(|| t.report_hash.clone()), ..t.clone() };
     let group = thread::group(&fresh, &live, now);
-    let note = if t.status == Status::Failed {
+    let note = if let Some(reason) = &live.quota_block {
+        format!("blocked: {reason}")
+    } else if t.status == Status::Failed {
         format!("failed: {}", t.error)
     } else if t.pane_id.is_empty() && t.prompt_pending {
         if let Some(conflict) = thread::checkout_conflict(t, all_threads) {
@@ -1754,7 +1756,11 @@ fn row(t: &Thread, all_threads: &[Thread], root: &Path, view: Option<&SessionVie
     } else {
         live.agent_state.unwrap_or_else(|| "no agent".into())
     };
-    Row { thread: t.clone(), group, note }
+    let mut thread = t.clone();
+    if live.quota_block.is_some() {
+        thread.activity.clear();
+    }
+    Row { thread, group, note }
 }
 
 /// One thread as JSON: the record, its group and note, the Next list and the

@@ -1974,8 +1974,13 @@ fn thread_pass(
         // has just been given work, so it is Working, not Idle.
         let group = if delivered { thread::Group::Working } else { thread::group(&after, &live, now) };
         if !t.last_group.is_empty() && group.token() != t.last_group {
-            let note = if !live.pane_exists { "pane closed".to_string() } else if state.is_empty() { "no agent".to_string() } else { state.clone() };
-            let detail = if state == "error" { live.agent_status_msg.clone() } else { String::new() };
+            let (note, detail) = if let Some(reason) = &live.quota_block {
+                ("error".to_string(), reason.clone())
+            } else {
+                let note = if !live.pane_exists { "pane closed".to_string() } else if state.is_empty() { "no agent".to_string() } else { state.clone() };
+                let detail = if state == "error" { live.agent_status_msg.clone() } else { String::new() };
+                (note, detail)
+            };
             pass.transitions.push(Transition { id: t.id.clone(), to: group, note, detail });
         }
         let line = crate::labels::state_line(group, &after, &live, now);
