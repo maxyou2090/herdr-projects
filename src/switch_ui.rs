@@ -419,44 +419,15 @@ impl fmt::Display for ProfileChoice {
     }
 }
 
-fn format_profile_detail(p: &Profile) -> String {
-    let mut parts = vec![p.agent().to_string()];
-    if !p.entry.model.is_empty() {
-        parts.push(p.entry.model.clone());
-    }
-    if !p.entry.effort.is_empty() {
-        parts.push(p.entry.effort.clone());
-    }
-    let mut detail = parts.join(" · ");
-    if !p.entry.description.is_empty() {
-        detail.push_str(" — ");
-        detail.push_str(&p.entry.description);
-    }
-    detail
-}
-
-fn format_profile_row(
-    p: &Profile,
-    name_width: usize,
-    tag: &str,
-    is_current: bool,
-) -> ProfileChoice {
-    let detail = format_profile_detail(p);
-    let mut badges = Vec::new();
-    if !tag.is_empty() {
-        badges.push(format!("[{tag}]"));
-    }
-    if is_current {
-        badges.push("[当前]".to_string());
-    }
-    let suffix = if badges.is_empty() {
-        String::new()
+fn format_profile_row(p: &Profile, is_current: bool) -> ProfileChoice {
+    let label = if is_current {
+        format!("{} [当前]", p.name)
     } else {
-        format!("  {}", badges.join(" "))
+        p.name.clone()
     };
     ProfileChoice::Profile {
         name: p.name.clone(),
-        label: format!("{:<width$}  {}{}", p.name, detail, suffix, width = name_width),
+        label,
     }
 }
 
@@ -478,49 +449,25 @@ pub(crate) fn pick_profile(
     let builtins: Vec<&Profile> = profiles.iter().filter(|p| p.builtin).collect();
 
     let has_configured = !common.is_empty() || !on_request.is_empty();
-    let name_width = profiles
-        .iter()
-        .filter(|p| !has_configured || !p.builtin)
-        .map(|p| p.name.len())
-        .max()
-        .unwrap_or(0)
-        .min(34);
-
     let prompt_title = format!("选择目标模型配置 (当前: {})", current.header);
 
     loop {
         let mut choices = Vec::new();
         for p in &common {
-            choices.push(format_profile_row(
-                p,
-                name_width,
-                "常用",
-                current.active_names.contains(&p.name),
-            ));
+            choices.push(format_profile_row(p, current.active_names.contains(&p.name)));
         }
         for p in &on_request {
-            choices.push(format_profile_row(
-                p,
-                name_width,
-                "on-request",
-                current.active_names.contains(&p.name),
-            ));
+            choices.push(format_profile_row(p, current.active_names.contains(&p.name)));
         }
         if has_configured {
             if !builtins.is_empty() {
-                let names: Vec<&str> = builtins.iter().map(|p| p.name.as_str()).collect();
                 choices.push(ProfileChoice::ExpandBuiltins {
-                    label: format!("▸ 展开裸 CLI ({})", names.join(" / ")),
+                    label: "▸ 展开裸 CLI".to_string(),
                 });
             }
         } else {
             for p in &builtins {
-                choices.push(format_profile_row(
-                    p,
-                    name_width,
-                    "裸 CLI",
-                    current.active_names.contains(&p.name),
-                ));
+                choices.push(format_profile_row(p, current.active_names.contains(&p.name)));
             }
         }
 
@@ -528,7 +475,12 @@ pub(crate) fn pick_profile(
             anyhow::bail!("当前配置中没有可用的模型配置");
         }
 
+        let start = choices
+            .iter()
+            .position(|c| matches!(c, ProfileChoice::Profile { name, .. } if current.active_names.contains(name)))
+            .unwrap_or(0);
         let answer = Select::new(&prompt_title, choices)
+            .with_starting_cursor(start)
             .with_help_message("↑↓ 选择 · 输入关键字过滤 · Enter 确认")
             .with_page_size(14)
             .prompt();
@@ -536,22 +488,9 @@ pub(crate) fn pick_profile(
         match answer {
             Ok(ProfileChoice::Profile { name, .. }) => return Ok(Some(name)),
             Ok(ProfileChoice::ExpandBuiltins { .. }) => {
-                let b_width = builtins
-                    .iter()
-                    .map(|p| p.name.len())
-                    .max()
-                    .unwrap_or(0)
-                    .min(20);
                 let mut sub_choices: Vec<ProfileChoice> = builtins
                     .iter()
-                    .map(|p| {
-                        format_profile_row(
-                            p,
-                            b_width,
-                            "裸 CLI",
-                            current.active_names.contains(&p.name),
-                        )
-                    })
+                    .map(|p| format_profile_row(p, current.active_names.contains(&p.name)))
                     .collect();
                 sub_choices.push(ProfileChoice::Back);
                 let sub_answer = Select::new("选择裸 CLI (无预设模型参数):", sub_choices)
