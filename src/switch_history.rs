@@ -263,14 +263,33 @@ fn query(ctx: &Ctx, db: &Path, sql: &str) -> Result<Vec<Value>> {
     if !db.is_file() {
         bail!("local AGY database is missing");
     }
-    let cmd = Cmd::new("sqlite3", Duration::from_secs(3))
-        .args(["-batch", "-bail", "-readonly", "-json"])
-        .arg(db.to_string_lossy())
-        .arg(sql);
-    let out = ctx
-        .runner
-        .run(&cmd)
-        .context("cannot run the local SQLite reader")?;
+    let read = |location: &str| {
+        let cmd = Cmd::new("sqlite3", Duration::from_secs(3)).args([
+            "-batch",
+            "-bail",
+            "-readonly",
+            "-json",
+            location,
+            sql,
+        ]);
+        ctx.runner
+            .run(&cmd)
+            .context("cannot run the local SQLite reader")
+    };
+    let mut out = read(&db.to_string_lossy())?;
+    // The macOS reader can refuse a checkpointed WAL database whose -shm
+    // was removed on last close. Immutable mode opens the main file alone.
+    // Use it only while the main file is stable and there are no WAL frames
+    // to lose. An active WAL must be read through ordinary SQLite locking.
+    if !out.success()
+        && out.stderr.contains("unable to open database file")
+        && let Some(before) = checkpointed(db)
+    {
+        out = read(&immutable_uri(db))?;
+        if checkpointed(db) != Some(before) {
+            bail!("the AGY database changed during the checkpointed read");
+        }
+    }
     if !out.success() {
         bail!("the local AGY SQLite reader could not read this schema or database");
     }
@@ -278,6 +297,31 @@ fn query(ctx: &Ctx, db: &Path, sql: &str) -> Result<Vec<Value>> {
         return Ok(Vec::new());
     }
     serde_json::from_str(&out.stdout).context("the SQLite reader returned an unexpected format")
+}
+
+fn checkpointed(db: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let mut wal = db.as_os_str().to_os_string();
+    wal.push("-wal");
+    match fs::metadata(wal) {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+    let meta = fs::metadata(db).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+fn immutable_uri(db: &Path) -> String {
+    let mut uri = String::from("file:");
+    for byte in db.to_string_lossy().bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    uri
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
