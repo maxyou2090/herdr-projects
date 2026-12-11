@@ -531,12 +531,6 @@ pub struct ProjectLock {
     _file: File,
 }
 
-/// Serializes operations that change which project agents are running.
-/// Always acquired before the state/placement lock.
-pub struct LaunchLock {
-    _file: File,
-}
-
 impl Project {
     /// An existing project. Validates the slug before building any path.
     pub fn load(root: &Path, slug: &str) -> Result<Project> {
@@ -589,23 +583,24 @@ impl Project {
         Ok(ProjectLock { _file: file })
     }
 
-    pub fn launch_lock(&self) -> Result<LaunchLock> {
-        let file = self.lock_file("launch.lock")?;
+    /// Lifecycle operations take the transition lock before the record lock.
+    /// The ticker uses a shared guard across its observations and actions.
+    pub(crate) fn terminal_transition(&self) -> Result<File> {
+        let file = self.lock_file("terminal-transition.lock")?;
         file.lock()?;
         self.check_exists()?;
-        Ok(LaunchLock { _file: file })
+        Ok(file)
     }
 
-    pub fn try_launch_lock(&self) -> Result<Option<LaunchLock>> {
-        let file = self.lock_file("launch.lock")?;
-        match file.try_lock() {
-            Ok(()) => {
-                self.check_exists()?;
-                Ok(Some(LaunchLock { _file: file }))
-            }
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+    pub(crate) fn try_terminal_transition(&self, exclusive: bool) -> Result<File> {
+        let file = self.lock_file("terminal-transition.lock")?;
+        if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        }.with_context(|| format!("{}: another terminal transition is in progress", self.slug))?;
+        self.check_exists()?;
+        Ok(file)
     }
 
     fn lock_file(&self, name: &str) -> Result<File> {

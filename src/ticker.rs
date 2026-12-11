@@ -1288,11 +1288,17 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
     let mut sessions = Sessions::new(ctx);
     let mut thread_cache = steps::ThreadCache::new();
     let mut net_probe = steps::NetProbe::default_probe();
+    let mut terminal_gates = Vec::new();
     for slug in project::list_slugs(&ctx.root) {
         timings.stage(&slug, "load");
         let Ok(project) = Project::load(&ctx.root, &slug) else {
             continue;
         };
+        let Ok(gate) = project.try_terminal_transition(false) else { continue };
+        if crate::lifecycle::profile_switch_pending(&project) {
+            continue;
+        }
+        terminal_gates.push(gate);
         match tick_cheap(ctx, &project, &mut sessions, memory, &mut thread_cache, &mut net_probe, timings) {
             Ok(Some(seen)) => {
                 if let Some(line) = update_held_log(memory, &slug, &seen.nudge_held, jiff::Timestamp::now()) {
@@ -1334,6 +1340,7 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
             log.line(&format!("{}: {error:#}", project.slug));
         }
     }
+    drop(terminal_gates);
     timings.stop();
     crate::core::view::end();
     crate::app::end();
@@ -1411,14 +1418,15 @@ fn brief_pass_in(ctx: &Ctx, log: &Log) -> bool {
         if pending.is_empty() {
             continue;
         }
-        let _launch = match crate::lifecycle::try_background_launch(&project) {
-            Ok(Some(lock)) => lock,
-            Ok(None) => continue,
+        let Ok(_transition) = project.try_terminal_transition(false) else { continue };
+        match crate::lifecycle::launch_paused(&project) {
+            Ok(false) if !crate::lifecycle::profile_switch_pending(&project) => {}
+            Ok(_) => continue,
             Err(error) => {
                 log.line(&format!("{slug}: checking brief launch intent: {error:#}"));
                 continue;
             }
-        };
+        }
         let Some(record) = project.coordinator() else {
             continue;
         };
@@ -2045,17 +2053,14 @@ fn launch_pass(
     thread_cache: &mut steps::ThreadCache,
     errors: &mut Vec<anyhow::Error>,
 ) {
-    if !threads.iter().any(|t| t.status == thread::Status::Open && t.prompt_pending) {
-        return;
-    }
-    let _launch = match crate::lifecycle::try_background_launch(project) {
-        Ok(Some(lock)) => lock,
-        Ok(None) => return,
+    match crate::lifecycle::launch_paused(project) {
+        Ok(false) => {}
+        Ok(true) => return,
         Err(error) => {
             errors.push(error);
             return;
         }
-    };
+    }
     let now = jiff::Timestamp::now();
     let herdr = Core::new(ctx.env.hc_bin(), &seen.socket, ctx.runner);
     let (agents, panes) = (&seen.agents, &seen.panes);
@@ -2332,7 +2337,6 @@ fn tick_cheap(
     net_probe: &mut steps::NetProbe<'_>,
     timings: &mut Timings,
 ) -> Result<Option<Seen>> {
-    let Some(_launch) = project.try_launch_lock()? else { return Ok(None) };
     timings.stage(&project.slug, "state");
     let mut state = steps::load_state(project);
     let before = state.clone();
@@ -2608,6 +2612,10 @@ fn tick_slow(
     log: &Log,
     timings: &mut Timings,
 ) -> Vec<anyhow::Error> {
+    let paused = match crate::lifecycle::launch_paused(project) {
+        Ok(paused) => paused,
+        Err(error) => return vec![error],
+    };
     let slug = &project.slug;
     timings.stage(slug, "slow_load");
     let mut errors = Vec::new();
@@ -2699,10 +2707,8 @@ fn tick_slow(
     timings.stage(slug, "pr");
     errors.extend(steps::pull_requests_with(ctx, project, &mut state, memory, now, thread_cache));
     timings.stage(slug, "resolve");
-    match crate::lifecycle::try_background_launch(project) {
-        Ok(Some(_lock)) => errors.extend(steps::resolve_merged_with(ctx, project, &mut state, Some(memory), now, thread_cache)),
-        Ok(None) => {}
-        Err(error) => errors.push(error),
+    if !paused {
+        errors.extend(steps::resolve_merged_with(ctx, project, &mut state, Some(memory), now, thread_cache));
     }
     timings.stage(slug, "routines");
     errors.extend(routine_pass_for_lanes_with_open(
@@ -2714,14 +2720,7 @@ fn tick_slow(
         Some(thread_cache.get(project)),
         log,
     ));
-    let maintenance = match crate::lifecycle::try_background_launch(project) {
-        Ok(lock) => lock,
-        Err(error) => {
-            errors.push(error);
-            None
-        }
-    };
-    if maintenance.is_some()
+    if !paused
         && let Ok((settings, _)) = project.read_project_md()
     {
         // First the close a reader is likelier to be surprised by (a thread
@@ -2760,7 +2759,7 @@ fn tick_slow(
     // Self-healing: attach live headless-fallback (`hpw-*`) open threads into
     // `herdr-app` once the app window is running again.
     timings.stage(slug, "attach_headless");
-    if maintenance.is_some() {
+    if !paused {
         let attached = crate::spaces::attach_headless_threads(
             project,
             &herdr,
@@ -2775,7 +2774,6 @@ fn tick_slow(
         }
         errors.extend(attached.errors);
     }
-    drop(maintenance);
     let open_ids: std::collections::BTreeSet<String> = thread_cache
         .get(project)
         .iter()

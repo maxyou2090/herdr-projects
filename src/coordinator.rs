@@ -1177,13 +1177,12 @@ pub fn open_explicit(ctx: &Ctx, slug: &str, options: &OpenOptions) -> Result<()>
 
 fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool) -> Result<()> {
     let project = Project::load(&ctx.root, slug)?;
-    let launch = if options.background {
-        crate::lifecycle::try_background_launch(&project)?.ok_or(crate::lifecycle::LaunchDeferred)?
+    // Routine opens borrow the ticker round's shared terminal transition.
+    let transition = if options.background { None } else { Some(project.terminal_transition()?) };
+    if explicit {
+        crate::lifecycle::require_no_profile_switch(&project)?;
     } else {
-        project.launch_lock()?
-    };
-    if !explicit && !options.background {
-        crate::lifecycle::require_launch_enabled(&project, &launch)?;
+        crate::lifecycle::require_launch_enabled(&project)?;
     }
     let (settings, body) = project.read_project_md()?;
     if !options.background && body.chars().count() > crate::project::BODY_WARN_CHARS {
@@ -1352,10 +1351,10 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
         }
         crate::lanes::sync_instance(&project, &target_lane.id, &pane_id, &agent_session, &agent_session_kind, &lane_profile, &agent.name, &project::now())?;
         report_tokens(&herdr, &project, &pane_id);
-        if explicit {
-            crate::lifecycle::resume_launches(&project, &launch)?;
+        if let Some(lock) = transition.as_ref().filter(|_| explicit) {
+            crate::lifecycle::resume_launches(&project, lock)?;
         }
-        drop(launch);
+        drop(transition);
         if !options.background {
             ticker::start(ctx)?;
             println!(
@@ -1412,10 +1411,10 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
         }
         crate::lanes::sync_instance(&project, &target_lane.id, &pane_id, &agent_session, &agent_session_kind, &lane_profile, &name, &project::now())?;
         report_tokens(&herdr, &project, &pane_id);
-        if explicit {
-            crate::lifecycle::resume_launches(&project, &launch)?;
+        if let Some(lock) = transition.as_ref().filter(|_| explicit) {
+            crate::lifecycle::resume_launches(&project, lock)?;
         }
-        drop(launch);
+        drop(transition);
         if !options.background {
             ticker::start(ctx)?;
             println!(
@@ -1603,7 +1602,8 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
             ],
         );
         report_tokens(&herdr, &project, &record.pane_id);
-        return run_here(ctx, &herdr, &project, HereRun { record: &record, lane_id: Some(&target_lane.id), args: &args, base_args: &base_args, prefix: &prefix, resuming: !resume.is_empty() }, launch);
+        let lock = transition.context("foreground open requires a terminal transition lock")?;
+        return run_here(ctx, &herdr, &project, HereRun { record: &record, lane_id: Some(&target_lane.id), args: &args, base_args: &base_args, prefix: &prefix, resuming: !resume.is_empty() }, lock);
     }
     if options.background {
         start_when_shell_ready_nowait(&herdr, &name, &kind, &record.pane_id, &args)
@@ -1670,10 +1670,10 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
         ),
     }
     report_tokens(&herdr, &project, &record.pane_id);
-    if explicit && accepted {
-        crate::lifecycle::resume_launches(&project, &launch)?;
+    if let Some(lock) = transition.as_ref().filter(|_| explicit && accepted) {
+        crate::lifecycle::resume_launches(&project, lock)?;
     }
-    drop(launch);
+    drop(transition);
     ticker::start(ctx)?;
     println!("opened `{slug}` in workspace {} (pane {})", record.workspace_id, record.pane_id);
     println!("Commands: {prefix}");
@@ -1684,7 +1684,7 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
 /// returns when it exits: the pane is back at the user's shell. While it
 /// starts, the agent Herdr detects in the pane gets its name and its session
 /// is recorded. Nothing is printed while the agent owns the terminal.
-fn run_here(ctx: &Ctx, herdr: &Core, project: &Project, run: HereRun<'_>, launch_lock: crate::project::LaunchLock) -> Result<()> {
+fn run_here(ctx: &Ctx, herdr: &Core, project: &Project, run: HereRun<'_>, transition: std::fs::File) -> Result<()> {
     let record = run.record;
     let kind = &record.agent;
     let resuming = run.resuming;
@@ -1707,8 +1707,8 @@ fn run_here(ctx: &Ctx, herdr: &Core, project: &Project, run: HereRun<'_>, launch
                 drop(lock);
                 startup = resumed.and_then(|()| ticker::start(ctx));
             }
-            if let Ok(Some(lock)) = project.try_launch_lock() {
-                if crate::lifecycle::require_launch_enabled(project, &lock).is_err() {
+            if let Ok(_transition) = project.try_terminal_transition(false) {
+                if crate::lifecycle::require_launch_enabled(project).is_err() {
                     return true;
                 }
                 detected = detected || adopt_here(herdr, project, record, run.lane_id);
@@ -1723,22 +1723,22 @@ fn run_here(ctx: &Ctx, herdr: &Core, project: &Project, run: HereRun<'_>, launch
         startup?;
         Ok((code, detected))
     };
-    let (code, detected) = launch(run.args, launch_lock)?;
+    let (code, detected) = launch(run.args, transition)?;
     if resuming && !detected && code != Some(0) {
         // The recorded session may be gone: start fresh once. The id is written
         // only after the retry has run, and a retry that fails leaves the record
         // naming the session it still has (2026-11-21).
         println!("resuming session {} failed; starting a fresh {kind}", record.agent_session);
         let (minted, retry_args) = fresh_retry(kind, run.base_args);
-        let lock = project.launch_lock()?;
-        crate::lifecycle::require_launch_enabled(project, &lock)?;
+        let lock = project.terminal_transition()?;
+        crate::lifecycle::require_launch_enabled(project)?;
         if !herdr.fresh_terminal(&terminal).is_ok_and(|terminal| terminal.live()) {
             bail!("the foreground coordinator terminal {terminal} is gone");
         }
         let (code, detected) = launch(&retry_args, lock)?;
         if let Some(id) = minted.filter(|_| detected || code == Some(0)) {
-            let lock = project.launch_lock()?;
-            crate::lifecycle::require_launch_enabled(project, &lock)?;
+            let _transition = project.terminal_transition()?;
+            crate::lifecycle::require_launch_enabled(project)?;
             if run.lane_id.is_none_or(|lane| crate::lanes::writes_default_record(project, lane)) {
                 let _ = project.update_coordinator(|c| {
                     c.agent_session = id.clone();

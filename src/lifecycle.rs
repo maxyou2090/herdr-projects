@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{self, Core, Term};
 use crate::paths::{self, Ctx, SessionFlags};
-use crate::project::{self, Coordinator, LaunchLock, Project};
+use crate::project::{self, Coordinator, Project};
 use crate::thread;
 use crate::threads::{self, SessionView};
 use crate::coordinator;
@@ -31,30 +31,27 @@ pub(crate) fn launch_paused(project: &Project) -> Result<bool> {
     Ok(launch_intent(project)?.paused)
 }
 
-pub(crate) fn require_launch_enabled(project: &Project, _lock: &LaunchLock) -> Result<()> {
+pub(crate) fn profile_switch_pending(project: &Project) -> bool {
+    !matches!(project.state_dir().join("profile-switch.pending").symlink_metadata(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+pub(crate) fn require_no_profile_switch(project: &Project) -> Result<()> {
+    if profile_switch_pending(project) {
+        bail!("a profile switch is pending for `{}`; review its journal and release or retry the switch", project.slug);
+    }
+    Ok(())
+}
+
+pub(crate) fn require_launch_enabled(project: &Project) -> Result<()> {
+    require_no_profile_switch(project)?;
     if launch_paused(project)? {
         bail!("`{}` was closed; run `hp open {}` first", project.slug, project.slug);
     }
     Ok(())
 }
 
-pub(crate) fn try_background_launch(project: &Project) -> Result<Option<LaunchLock>> {
-    let Some(lock) = project.try_launch_lock()? else { return Ok(None) };
-    Ok((!launch_paused(project)?).then_some(lock))
-}
-
-#[derive(Debug)]
-pub(crate) struct LaunchDeferred;
-
-impl std::fmt::Display for LaunchDeferred {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("project launches are paused or another lifecycle operation is in progress")
-    }
-}
-
-impl std::error::Error for LaunchDeferred {}
-
-pub(crate) fn resume_launches(project: &Project, _lock: &LaunchLock) -> Result<()> {
+pub(crate) fn resume_launches(project: &Project, _lock: &std::fs::File) -> Result<()> {
     if launch_paused(project)? {
         project::write_json(&project.state_dir().join("launch-intent.json"), &LaunchIntent::default())?;
     }
@@ -212,7 +209,7 @@ pub fn close(ctx: &Ctx, slug: &str, flags: &SessionFlags) -> CloseResult {
 
 fn close_inner(ctx: &Ctx, slug: &str, flags: &SessionFlags, result: &mut CloseResult) -> Result<()> {
     let project = Project::load(&ctx.root, slug)?;
-    let _launch = project.launch_lock()?;
+    let _transition = project.terminal_transition()?;
     let intent = launch_intent(&project)?;
     result.paused = intent.paused;
     let bound = crate::lanes::read_coordinator(&project)
@@ -351,7 +348,7 @@ pub(crate) fn alive_panes(project: &Project, view: &SessionView) -> Vec<(String,
 /// worktree, branch or pull request.
 pub fn delete(ctx: &Ctx, slug: &str, force: bool) -> Result<()> {
     let project = Project::load(&ctx.root, slug)?;
-    let _launch = project.launch_lock()?;
+    let _transition = project.terminal_transition()?;
     if !force
         && let Some(view) = threads::session_view(ctx, &project)
     {

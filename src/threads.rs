@@ -236,8 +236,8 @@ pub fn start(ctx: &Ctx, slug: &str, args: StartArgs) -> Result<Thread> {
     let (settings, _) = project.read_project_md()?;
     // Without a running ticker nothing launches.
     ticker::start(ctx)?;
-    let launch = project.launch_lock()?;
-    crate::lifecycle::require_launch_enabled(&project, &launch)?;
+    let _transition = project.terminal_transition()?;
+    crate::lifecycle::require_launch_enabled(&project)?;
     let view = require_session(ctx, &project)?;
 
     let repo = match &args.repo {
@@ -726,8 +726,8 @@ pub fn restart(ctx: &Ctx, slug: &str, id: &str, profile: Option<&str>) -> Result
     let profile = profile.map(|name| thread_profile(ctx, &project, Some(name))).transpose()?;
     // Settle any older ticker before examining the pane state; no restart pane changes happen yet.
     ticker::start(ctx)?;
-    let launch = project.launch_lock()?;
-    crate::lifecycle::require_launch_enabled(&project, &launch)?;
+    let _transition = project.terminal_transition()?;
+    crate::lifecycle::require_launch_enabled(&project)?;
     let record = thread::load(&project, id)?;
     let view = require_session(ctx, &project)?;
     let (agents, panes) = (&view.agents, &view.panes);
@@ -1629,8 +1629,8 @@ pub fn unqueue(ctx: &Ctx, slug: &str, id: &str, cancel: bool) -> Result<UnqueueR
         return Ok(UnqueueResult { thread: cancelled, conflict_id: None, conflict_title: None });
     }
 
-    let launch = project.launch_lock()?;
-    crate::lifecycle::require_launch_enabled(&project, &launch)?;
+    let _transition = project.terminal_transition()?;
+    crate::lifecycle::require_launch_enabled(&project)?;
     let unqueued = {
         let _lock = project.lock()?;
         let current = thread::load(&project, id)?;

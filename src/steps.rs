@@ -3930,12 +3930,6 @@ where
                         effective_online.insert(effective_lane.to_string());
                         notes.push(format!("routine `{}`: auto-opened lane `{effective_lane}` in background", r.name));
                     }
-                    Err(error) if error.is::<crate::lifecycle::LaunchDeferred>() => {
-                        // A close or another startup won the lock. Keep this
-                        // occurrence due so the next eligible tick can run it.
-                        entry.last_run = last_run.to_string();
-                        continue;
-                    }
                     Err(error) => {
                         failed_open_lanes.insert(effective_lane.to_string());
                         entry.no_coordinator += 1;
