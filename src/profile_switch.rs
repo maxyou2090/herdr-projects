@@ -1657,6 +1657,35 @@ fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// Reject `--project` slugs that are not real projects under the root, before
+/// any prompt, preview or snapshot. Lists every missing slug at once.
+fn validate_projects(ctx: &Ctx, slugs: &[String]) -> Result<()> {
+    if slugs.is_empty() {
+        return Ok(());
+    }
+    let known = project::list_slugs(&ctx.root);
+    let mut missing: Vec<&str> = Vec::new();
+    for slug in slugs {
+        if !known.iter().any(|k| k == slug) && !missing.contains(&slug.as_str()) {
+            missing.push(slug);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let available = if known.is_empty() {
+        "(none)".to_string()
+    } else {
+        known.join(", ")
+    };
+    bail!(
+        "unknown project{}: {}\navailable projects: {}",
+        if missing.len() == 1 { "" } else { "s" },
+        missing.join(", "),
+        available
+    );
+}
+
 pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
     let interactive = !options.preview && !options.yes;
     if interactive {
@@ -1679,6 +1708,10 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
     }
     if options.preview && options.retry.is_none() && options.profile.is_none() {
         bail!("--preview requires a profile, or --retry");
+    }
+
+    if options.retry.is_none() {
+        validate_projects(ctx, &options.projects)?;
     }
 
     let config = profiles::load(&ctx.config_dir)?;
