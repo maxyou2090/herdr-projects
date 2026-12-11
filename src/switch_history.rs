@@ -403,27 +403,29 @@ pub(crate) fn agy_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<Strin
          ORDER BY chunk_index DESC LIMIT 2",
         sql_quote(&origin.id)
     );
-    let mut excerpt = String::new();
+    let mut turns = TurnCollector::new();
     for row in query(ctx, &db, &sql)?.iter().rev() {
-        for (label, field) in [
-            ("user excerpt", "user_text"),
-            ("assistant excerpt", "assistant_text"),
-        ] {
-            if let Some(text) = row[field].as_str().filter(|s| !s.trim().is_empty()) {
-                let text = sanitize_text(text);
-                excerpt.push_str(&format!("{label}: {}\n", serde_json::to_string(&text)?));
+        for (role, field) in [("user", "user_text"), ("assistant", "assistant_text")] {
+            if let Some(text) = row[field].as_str() {
+                turns.push(role, text);
             }
         }
     }
-    if excerpt.is_empty() {
-        bail!("the AGY index contains no readable user or assistant excerpt");
-    }
-    Ok(excerpt)
+    turns.finish()
 }
 
 const MAX_EXCERPT_TURNS: usize = 8;
 const MAX_EXCERPT_CHARS: usize = 5000;
 const MAX_TURN_CHARS: usize = 1500;
+
+fn is_automated_user_message(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("[hp inbox]")
+        || trimmed.starts_with("[hp ticker]")
+        || trimmed.starts_with("[hp ticker:")
+        || trimmed.starts_with("This session was opened by the user\u{2019}s profile switch.")
+        || trimmed.starts_with("This session was opened by the user's profile switch.")
+}
 
 fn sanitize_text(text: &str) -> String {
     text.chars()
@@ -445,20 +447,64 @@ fn bound_text(text: &str, max_chars: usize) -> String {
     format!("{prefix}\n[...]\n{suffix}")
 }
 
-fn push_turn(turns: &mut VecDeque<(&'static str, String)>, role: &'static str, text: &str) {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return;
+struct TurnCollector {
+    turns: VecDeque<(&'static str, String)>,
+    saw_any: bool,
+    skip_assistant_reply: bool,
+}
+
+impl TurnCollector {
+    fn new() -> Self {
+        Self {
+            turns: VecDeque::with_capacity(MAX_EXCERPT_TURNS),
+            saw_any: false,
+            skip_assistant_reply: false,
+        }
     }
-    if turns.len() == MAX_EXCERPT_TURNS {
-        turns.pop_front();
+
+    fn push(&mut self, role: &'static str, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.saw_any = true;
+        if role == "user" {
+            if is_automated_user_message(trimmed) {
+                self.skip_assistant_reply = true;
+                return;
+            }
+            self.skip_assistant_reply = false;
+        } else if self.skip_assistant_reply {
+            return;
+        }
+        let bounded = bound_text(trimmed, MAX_TURN_CHARS);
+        if self
+            .turns
+            .back()
+            .is_some_and(|(prev_role, prev_text)| *prev_role == role && prev_text == &bounded)
+        {
+            return;
+        }
+        if self.turns.len() == MAX_EXCERPT_TURNS {
+            self.turns.pop_front();
+        }
+        self.turns.push_back((role, bounded));
     }
-    turns.push_back((role, bound_text(trimmed, MAX_TURN_CHARS)));
+
+    fn finish(self) -> Result<String> {
+        if !self.saw_any {
+            bail!("source transcript contains no readable user or assistant turns");
+        }
+        if self.turns.is_empty() {
+            return Ok(String::new());
+        }
+        format_turns(self.turns)
+    }
 }
 
 fn format_turns(turns: VecDeque<(&'static str, String)>) -> Result<String> {
     if turns.is_empty() {
-        bail!("source transcript contains no readable user or assistant turns");
+        return Ok(String::new());
     }
     let mut chosen = Vec::new();
     let mut used = 0usize;
@@ -512,7 +558,7 @@ fn pi_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<String> {
         .context("the Pi session storage directory is unavailable")?;
     let path = session_file(&root, &origin.id, cwd, false)?;
     let reader = BufReader::new(fs::File::open(&path).context("could not open Pi session file")?);
-    let mut turns = VecDeque::with_capacity(MAX_EXCERPT_TURNS);
+    let mut turns = TurnCollector::new();
     for line in reader.lines() {
         let Ok(line) = line else {
             continue;
@@ -533,9 +579,9 @@ fn pi_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<String> {
             _ => continue,
         };
         let text = extract_content_blocks(&msg["content"], &["text"]);
-        push_turn(&mut turns, role, &text);
+        turns.push(role, &text);
     }
-    format_turns(turns)
+    turns.finish()
 }
 
 fn codex_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<String> {
@@ -548,7 +594,7 @@ fn codex_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<String> {
     let path = session_file(&root, &origin.id, cwd, true)?;
     let reader =
         BufReader::new(fs::File::open(&path).context("could not open Codex session file")?);
-    let mut turns = VecDeque::with_capacity(MAX_EXCERPT_TURNS);
+    let mut turns = TurnCollector::new();
     for line in reader.lines() {
         let Ok(line) = line else {
             continue;
@@ -577,9 +623,9 @@ fn codex_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<String> {
         {
             continue;
         }
-        push_turn(&mut turns, role, trimmed);
+        turns.push(role, trimmed);
     }
-    format_turns(turns)
+    turns.finish()
 }
 
 fn strip_agy_user_wrapper(content: &str) -> &str {
@@ -612,7 +658,7 @@ fn agy_transcript_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<Strin
     }
     let reader =
         BufReader::new(fs::File::open(&path).context("could not open AGY transcript.jsonl")?);
-    let mut turns = VecDeque::with_capacity(MAX_EXCERPT_TURNS);
+    let mut turns = TurnCollector::new();
     for line in reader.lines() {
         let Ok(line) = line else {
             continue;
@@ -626,18 +672,19 @@ fn agy_transcript_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<Strin
         match val["type"].as_str() {
             Some("USER_INPUT") => {
                 if let Some(content) = val["content"].as_str() {
-                    push_turn(&mut turns, "user", strip_agy_user_wrapper(content));
+                    turns.push("user", strip_agy_user_wrapper(content));
                 }
             }
             Some("PLANNER_RESPONSE") => {
-                if let Some(content) = val["content"].as_str() {
-                    push_turn(&mut turns, "assistant", content);
-                }
+                // Visible assistant replies in AGY transcript.jsonl live in `content`
+                // (separate from `thinking` and `tool_calls`).
+                let text = extract_content_blocks(&val["content"], &["text", "output_text"]);
+                turns.push("assistant", &text);
             }
             _ => {}
         }
     }
-    format_turns(turns)
+    turns.finish()
 }
 
 /// Extract bounded recent user/assistant conversation turns from local

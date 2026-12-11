@@ -1054,10 +1054,17 @@ fn handmade_prompt(
     );
     match &item.owner {
         Owner::Lane(_) => {
-            prompt.push_str(&format!(
-                "First run `hp context {}` to load the current Inbox, Open threads, Tasks, Memory, and Routines, then combine that with the recent conversation excerpts below.\n",
-                plan.slug
-            ));
+            if excerpt.trim().is_empty() {
+                prompt.push_str(&format!(
+                    "First run `hp context {}` to load the current Inbox, Open threads, Tasks, Memory, and Routines.\n",
+                    plan.slug
+                ));
+            } else {
+                prompt.push_str(&format!(
+                    "First run `hp context {}` to load the current Inbox, Open threads, Tasks, Memory, and Routines, then combine that with the recent conversation excerpts below.\n",
+                    plan.slug
+                ));
+            }
             let open_threads: Vec<_> = thread::list(project)
                 .into_iter()
                 .filter(|t| matches!(t.status, thread::Status::Open | thread::Status::Starting))
@@ -1095,7 +1102,7 @@ fn handmade_prompt(
         }
         Owner::Unverified => {}
     }
-    if !excerpt.is_empty() {
+    if !excerpt.trim().is_empty() {
         prompt.push_str("Bounded excerpts from the source conversation, JSON-quoted:\n");
         prompt.push_str(excerpt);
     }
@@ -1283,7 +1290,9 @@ fn replace(
             match history::extract_excerpt(ctx, &item.origin, &item.cwd) {
                 Ok(text) => {
                     excerpt = text;
-                    item.result.push_str("; conversation excerpt prepared");
+                    if !excerpt.trim().is_empty() {
+                        item.result.push_str("; conversation excerpt prepared");
+                    }
                 }
                 Err(error) => item
                     .result
