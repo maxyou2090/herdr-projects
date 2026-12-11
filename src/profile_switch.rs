@@ -163,6 +163,8 @@ struct Job {
     reopen: bool,
     projects: Vec<ProjectPlan>,
     unavailable: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    closed_projects: Vec<String>,
     #[serde(default)]
     released: bool,
 }
@@ -224,7 +226,15 @@ fn marker(project: &Project) -> PathBuf {
 }
 
 pub(crate) fn paused(project: &Project) -> bool {
-    !matches!(marker(project).symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    crate::lifecycle::profile_switch_pending(project)
+}
+
+fn close_exclusion(project: &Project) -> Option<String> {
+    match crate::lifecycle::launch_paused(project) {
+        Ok(false) => None,
+        Ok(true) => Some("project was explicitly closed; skipped".into()),
+        Err(error) => Some(format!("could not verify project close intent: {error:#}")),
+    }
 }
 
 fn hash(value: impl Serialize) -> Result<String> {
@@ -416,9 +426,13 @@ fn ownership(
         } else {
             ""
         };
+        let native_id = t.native_session
+            .filter(|session| session.matches(&agent.agent, &t.profile))
+            .map(|session| session.id)
+            .unwrap_or_default();
         let previous = claims.insert(
             agent.pane_id.clone(),
-            (Owner::Thread(t.id), t.profile, String::new(), issue.into()),
+            (Owner::Thread(t.id), t.profile, native_id, issue.into()),
         );
         if previous.is_some() {
             claims.insert(
@@ -660,8 +674,27 @@ fn snapshot(
     let mut views = BTreeMap::new();
     let mut projects = Vec::new();
     let mut unavailable = BTreeSet::new();
+    let mut closed_projects = Vec::new();
     for slug in slugs {
         let project = Project::load(&ctx.root, &slug)?;
+        let _gate = match project.try_terminal_transition(false) {
+            Ok(gate) => gate,
+            Err(error) => {
+                unavailable.insert(format!("{slug}: {error:#}"));
+                continue;
+            }
+        };
+        match crate::lifecycle::launch_paused(&project) {
+            Ok(false) => {}
+            Ok(true) => {
+                closed_projects.push(slug);
+                continue;
+            }
+            Err(error) => {
+                unavailable.insert(format!("{slug}: could not verify project close intent: {error:#}"));
+                continue;
+            }
+        }
         let record = project.coordinator().unwrap_or_else(|| Coordinator {
             socket: ctx.env.this_session().into(),
             ..Default::default()
@@ -696,16 +729,38 @@ fn snapshot(
         reopen,
         projects,
         unavailable: unavailable.into_iter().collect(),
+        closed_projects,
         released: false,
     })
 }
 
+fn retry_exclusions(ctx: &Ctx, job: &Job) -> BTreeMap<String, String> {
+    job.projects
+        .iter()
+        .filter_map(|plan| {
+            let project = Project::load(&ctx.root, &plan.slug).ok()?;
+            close_exclusion(&project).map(|reason| (plan.slug.clone(), reason))
+        })
+        .collect()
+}
+
 fn show(job: &Job) {
+    show_with_exclusions(job, &BTreeMap::new());
+}
+
+fn show_with_exclusions(job: &Job, exclusions: &BTreeMap<String, String>) {
     println!("Profile {} ({}) · {:?}", job.profile, job.kind, job.scope);
     for message in &job.unavailable {
         println!("  excluded: {message}");
     }
+    for slug in &job.closed_projects {
+        println!("  excluded: {slug}: project was explicitly closed; skipped");
+    }
     for plan in &job.projects {
+        if let Some(reason) = exclusions.get(&plan.slug) {
+            println!("  excluded: {}: {reason}", plan.slug);
+            continue;
+        }
         println!(
             "{} · Herdr {}",
             plan.slug,
@@ -1054,6 +1109,11 @@ fn record_target(
                 t.agent = profile.agent().to_string();
                 t.profile.clone_from(&profile.name);
                 t.agent_args.clear();
+                t.native_session = (!session_id.is_empty()).then(|| thread::NativeSession {
+                    id: session_id.into(),
+                    kind: profile.agent().into(),
+                    profile: profile.name.clone(),
+                });
                 t.status = thread::Status::Open;
                 t.error.clear();
                 t.last_state.clear();
@@ -1279,7 +1339,13 @@ fn replace(
     save_item(ctx, job, p, i, &item)
 }
 
-fn apply(ctx: &Ctx, job: &mut Job, profile: &Profile, old_jobs: &[Job]) -> Result<bool> {
+fn apply(
+    ctx: &Ctx,
+    job: &mut Job,
+    profile: &Profile,
+    old_jobs: &[Job],
+    exclusions: &BTreeMap<String, String>,
+) -> Result<bool> {
     if job.released {
         bail!("this plan was released; create a new preview for any further switches");
     }
@@ -1304,6 +1370,12 @@ fn apply(ctx: &Ctx, job: &mut Job, profile: &Profile, old_jobs: &[Job]) -> Resul
                 continue;
             }
         };
+        if let Some(reason) = close_exclusion(&project).or_else(|| exclusions.get(&plan.slug).cloned()) {
+            job.projects[p].result = reason;
+            partial = true;
+            save(ctx, job)?;
+            continue;
+        }
         let pending = fs::read_to_string(marker(&project));
         if paused(&project) && pending.as_deref().ok() != Some(job.id.as_str()) {
             job.projects[p].result =
@@ -1470,7 +1542,12 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
         )?;
         (job, profile)
     };
-    show(&job);
+    let exclusions = if options.retry.is_some() {
+        retry_exclusions(ctx, &job)
+    } else {
+        BTreeMap::new()
+    };
+    show_with_exclusions(&job, &exclusions);
     if options.preview {
         return Ok(());
     }
@@ -1499,7 +1576,7 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
         .collect();
     save(ctx, &job)?;
     println!("Applying switch journal {}.", job.id);
-    let result = apply(ctx, &mut job, &profile, &old_jobs);
+    let result = apply(ctx, &mut job, &profile, &old_jobs, &exclusions);
     show(&job);
     println!(
         "Switch journal {}. Retry with hp profile switch --retry {}.",
