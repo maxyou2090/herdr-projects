@@ -902,7 +902,7 @@ fn format_plan_item(
     };
     let badge = if !source_can_exit(&item.state) {
         style.warn("[运行中·将跳过]")
-    } else if item.draft == "Text" {
+    } else if item.draft == "Typed" {
         style.warn("[有草稿·将跳过]")
     } else if item.draft != "Empty" {
         style.warn("[无法读屏·将跳过]")
@@ -1102,17 +1102,8 @@ fn format_item_outcome(
     }
 
     if !item.error.is_empty() {
-        if item.error == "waiting for a settled source pane with a readable empty input" {
+        if let Some(reason) = friendly_skip_error(&item.error, item) {
             *skipped += 1;
-            let reason = if !source_can_exit(&item.state) {
-                "正在运行中"
-            } else if item.draft == "Text" {
-                "输入框有未发送草稿"
-            } else if item.draft != "Empty" {
-                "无法读取输入框状态"
-            } else {
-                "正在运行中或输入框非空"
-            };
             return format!(
                 "  {} {}  跳过：{reason}\n",
                 style.warn("⊘"),
@@ -1175,6 +1166,32 @@ fn format_item_outcome(
     }
 }
 
+/// Map expected pre-exit skip errors (from `matching_source`) to concise
+/// Chinese reasons so they render as `⊘ 跳过` instead of `✗ 失败`.
+fn friendly_skip_error(error: &str, item: &Item) -> Option<&'static str> {
+    if error.starts_with("skipped: pane is busy") {
+        Some("正在运行中")
+    } else if error.starts_with("skipped: pane has unsent draft text") {
+        Some("输入框有未发送草稿")
+    } else if error.starts_with("skipped: input box could not be read") {
+        Some("无法读取输入框状态")
+    } else if error.starts_with("skipped: pane is showing a trust prompt") {
+        Some("正在显示目录信任提示")
+    } else if error == "waiting for a settled source pane with a readable empty input" {
+        if !source_can_exit(&item.state) {
+            Some("正在运行中")
+        } else if item.draft == "Typed" {
+            Some("输入框有未发送草稿")
+        } else if item.draft != "Empty" {
+            Some("无法读取输入框状态")
+        } else {
+            Some("正在运行中或输入框非空")
+        }
+    } else {
+        None
+    }
+}
+
 /// Convert internal `item.result` strings into clean, human-readable Chinese
 /// notes without exposing error-like messages such as
 /// `no compatible native session was saved` on normal cross-harness handoffs.
@@ -1186,6 +1203,9 @@ fn friendly_item_result(raw: &str) -> String {
         return "已是目标配置，无需重开".to_string();
     }
     let mut notes = Vec::new();
+    if raw.contains("project closed during switch") {
+        notes.push("切换期间项目已关闭".to_string());
+    }
     if raw.contains("native session rejected or replaced") {
         notes.push("原会话不可复用，已开启新会话".to_string());
     } else if raw.contains("exact native session selected") || raw.contains("native reopen requested") {
