@@ -1564,6 +1564,10 @@ impl<'a> Core<'a> {
         Ok(space_and_tab(&self.term(pane)?))
     }
 
+    pub(crate) fn app_shown(&self, space: &str, terminal: &str) -> Option<crate::app::Shown> {
+        crate::app::shown(self.runner, space, terminal)
+    }
+
     /// Names a Space for every reader: hp's label on each of its terminals (that
     /// is the record), and the app's own name while the window shows an `sp…`
     /// Space — a Space the app made is the app's to draw. Returns one line per
