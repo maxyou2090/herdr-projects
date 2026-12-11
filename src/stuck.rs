@@ -220,6 +220,42 @@ fn is_agy_error_id_line(line: &str) -> bool {
     !token.is_empty() && !token.contains(char::is_whitespace)
 }
 
+fn agy_quota_message(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let line = line.strip_prefix('⚠').unwrap_or(line).trim_start_matches('\u{fe0f}').trim_start();
+    line.get(.."Individual quota reached".len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case("Individual quota reached"))?;
+    let suffix = &line["Individual quota reached".len()..];
+    (suffix.is_empty() || suffix.starts_with('.') || suffix.starts_with(char::is_whitespace)).then_some(line)
+}
+
+/// Prefer the native quota message. If agy returns to a ready input box
+/// without the message, only its final warning and Error ID qualify.
+pub fn agy_quota_block(agent: &crate::core::Agent, herdr: &crate::core::Core<'_>) -> Option<String> {
+    let state = agent.agent_status.as_str();
+    if !matches!(state, "idle" | "done" | "blocked" | "error") {
+        return None;
+    }
+    if let Some(msg) = agy_quota_message(&agent.agent_status_msg) {
+        return Some(msg.to_string());
+    }
+    if !agent.agent_status_msg.is_empty() || state == "blocked" {
+        return None;
+    }
+    let screen = herdr.observe_agent_screen(&agent.pane_id)?;
+    if !screen.complete || crate::prompt_box::check("agy", &screen.text) == crate::prompt_box::Draft::Unknown {
+        return None;
+    }
+    let tail = crate::prompt_box::tail_above_input_box("agy", &screen.text, IDLE_SCREEN_TAIL_LINES);
+    let mut lines: Vec<_> = tail.lines().map(str::trim).collect();
+    if !lines.pop().is_some_and(is_agy_error_id_line) {
+        return None;
+    }
+    let warning = lines.iter().rposition(|line| line.starts_with('⚠'))?;
+    let banner = lines[warning..].join(" ");
+    agy_quota_message(&banner).map(|msg| msg.chars().take(200).collect())
+}
+
 /// True when the final non-empty lines directly above the input box end with a
 /// standalone Antigravity CLI `Verification Required` banner followed within
 /// 1–2 non-empty lines by `Error ID: <token>`, with no trailing prose after it.

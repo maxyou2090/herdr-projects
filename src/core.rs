@@ -539,7 +539,7 @@ fn term_cache_id(term: &Term) -> String {
         .to_string()
 }
 
-fn parse_terminal_list_rpc(stdout: &str) -> Option<Vec<Term>> {
+fn connect_result(stdout: &str) -> Option<serde_json::Value> {
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -554,10 +554,14 @@ fn parse_terminal_list_rpc(stdout: &str) -> Option<Vec<Term>> {
         if reply.get("error").is_some_and(|e| !e.is_null()) {
             return None;
         }
-        let terminals = reply.get("result")?.get("terminals")?.clone();
-        return serde_json::from_value::<Vec<Term>>(terminals).ok();
+        return reply.get("result").cloned();
     }
     None
+}
+
+fn parse_terminal_list_rpc(stdout: &str) -> Option<Vec<Term>> {
+    let mut result = connect_result(stdout)?;
+    serde_json::from_value(result.get_mut("terminals")?.take()).ok()
 }
 
 /// The Space and tab a terminal sits in: hp's labels, else the app's copies.
@@ -958,11 +962,15 @@ impl<'a> Core<'a> {
     ///   (avoids paying a second timeout on fallback).
     fn list_terminals_rpc(&self) -> Result<Option<Vec<Term>>, CoreError> {
         const REQUEST: &str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"terminal.list\",\"params\":{}}\n";
+        Ok(self.connect_request(REQUEST.into())?.and_then(|stdout| parse_terminal_list_rpc(&stdout)))
+    }
+
+    fn connect_request(&self, request: String) -> Result<Option<String>, CoreError> {
         let mut cmd = self.cmd(CALL_TIMEOUT).arg("connect");
         if !self.session.is_empty() {
             cmd = cmd.args(["--session", &self.session]);
         }
-        cmd.stdin = Some(REQUEST.to_string());
+        cmd.stdin = Some(request);
         let out = match self.runner.run(&cmd) {
             Ok(out) => out,
             Err(_) => return Ok(None),
@@ -976,7 +984,7 @@ impl<'a> Core<'a> {
         if !out.success() {
             return Ok(None);
         }
-        Ok(parse_terminal_list_rpc(&out.stdout))
+        Ok(Some(out.stdout))
     }
 
     /// The local terminal ids `hc ls` lists for this session, in its order.
@@ -1891,6 +1899,20 @@ impl<'a> Core<'a> {
     pub fn agent_screen_detail(&self, target: &str) -> Result<ReadOutput, CoreError> {
         let result = self.json(&["read", target], CALL_TIMEOUT)?;
         Ok(ReadOutput::from_json(&result))
+    }
+
+    /// Inspect the visible screen without crediting a parent with seeing its
+    /// child's notification. The CLI's `hc read` always supplies a caller.
+    pub(crate) fn observe_agent_screen(&self, target: &str) -> Option<ReadOutput> {
+        let mut request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "terminal.read",
+            "params": {"terminal": target, "lines": 0}
+        }).to_string();
+        request.push('\n');
+        let stdout = self.connect_request(request).ok()??;
+        let result = connect_result(&stdout)?;
+        result.get("text")?.as_str()?;
+        Some(ReadOutput::from_json(&result))
     }
 
     /// The trust-screen line on the pane's screen now, read right before typing

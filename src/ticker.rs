@@ -1908,7 +1908,7 @@ fn thread_pass(
             }
             continue;
         }
-        let mut live = thread::live_with_report(t, agents, panes, now, &project.root, socket);
+        let mut live = thread::live_with_report(t, agents, panes, now, &project.root, socket, herdr);
         let matched_agent = agents.iter().find(|a| thread::agent_matches(t, a));
         // Herdr's native resume starts our agent again without its name.
         if let Some(agent) = agents.iter().find(|a| thread::needs_rename(t, a))
@@ -1925,7 +1925,7 @@ fn thread_pass(
         let brief_due = !paused && t.prompt_pending && live.agent_state.as_deref().is_some_and(crate::core::ready_state);
         // An unreadable screen holds the brief too, without calling it blocked.
         let screen = brief_due.then(|| herdr.trust_screen(&t.pane_id, &t.agent));
-        let hold_brief = !matches!(screen, None | Some(Ok(None)));
+        let hold_brief = live.quota_block.is_some() || !matches!(screen, None | Some(Ok(None)));
         if matches!(screen, Some(Ok(Some(_)))) {
             live.agent_state = Some("blocked".into());
             live.state_secs = if t.last_state == "blocked" { thread::seconds_since(&t.last_state_change, now) } else { 0 };
