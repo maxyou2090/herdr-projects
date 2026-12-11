@@ -194,6 +194,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
     // A rename that stopped after the folder moved: finish it.
     let resuming = !old_dir.exists() && Project::load(&ctx.root, to).is_ok_and(|p| p.former_slugs().iter().any(|s| s == from));
     let project = if resuming { Project::load(&ctx.root, to)? } else { Project::load(&ctx.root, from)? };
+    let _launch = if args.dry_run { None } else { Some(project.launch_lock()?) };
     if !resuming {
         if std::fs::symlink_metadata(&new_dir).is_ok() {
             bail!("`{to}` is taken: {} already exists", new_dir.display());

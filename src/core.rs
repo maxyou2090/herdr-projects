@@ -367,9 +367,15 @@ impl InterruptOutcome {
 
 /// A terminal as core reports it, cut to what this binary reads.
 #[derive(Debug, Clone, Deserialize, Default)]
-struct Term {
+pub(crate) struct Term {
     #[serde(default)]
-    address: String,
+    pub(crate) address: String,
+    #[serde(default)]
+    pub(crate) created_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) parent: Option<String>,
+    #[serde(default)]
+    pub(crate) die_with_parent: Option<bool>,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -490,13 +496,13 @@ fn clean_status_msg(msg: Option<&str>) -> String {
 impl Term {
     /// The pane id the rest of the binary stores: the terminal's name, which
     /// survives a core restart, else its address.
-    fn pane_id(&self) -> String {
+    pub(crate) fn pane_id(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.address.clone())
     }
-    fn label(&self, key: &str) -> String {
+    pub(crate) fn label(&self, key: &str) -> String {
         self.labels.get(key).cloned().unwrap_or_default()
     }
-    fn live(&self) -> bool {
+    pub(crate) fn live(&self) -> bool {
         self.state != "finished"
     }
     fn cwd(&self) -> String {
@@ -546,7 +552,7 @@ fn parse_terminal_list_rpc(stdout: &str) -> Option<Vec<Term>> {
 }
 
 /// The Space and tab a terminal sits in: hp's labels, else the app's copies.
-fn space_and_tab(term: &Term) -> (String, String) {
+pub(crate) fn space_and_tab(term: &Term) -> (String, String) {
     let space = [term.label(L_WS), term.label(L_APP_SPACE)].into_iter().find(|value| !value.is_empty()).unwrap_or_default();
     let tab = [term.label(L_TAB), term.label(L_APP_TAB)].into_iter().find(|value| !value.is_empty()).unwrap_or_default();
     (space, tab)
@@ -976,13 +982,57 @@ impl<'a> Core<'a> {
         if let Some(term) = view::term(&self.session, pane) {
             return Ok(term);
         }
-        let result = self.json(&["get", pane], CALL_TIMEOUT)?;
-        let term: Term = serde_json::from_value(result).map_err(|e| CoreError {
-            code: "failed".into(),
-            message: format!("`hc get {pane}` reply changed: {e}"),
-        })?;
+        let term = self.fresh_terminal(pane)?;
         view::put_term(&self.session, pane, &term);
         Ok(term)
+    }
+
+    pub(crate) fn fresh_terminal(&self, address: &str) -> Result<Term, CoreError> {
+        let result = self.json(&["get", address], CALL_TIMEOUT)?;
+        serde_json::from_value(result).map_err(|e| CoreError {
+            code: "failed".into(),
+            message: format!("`hc get {address}` reply changed: {e}"),
+        })
+    }
+
+    /// Uncached inventory for lifecycle decisions, including visible peer terminals
+    /// because their lifetime can depend on a local terminal.
+    pub(crate) fn close_inventory(&self) -> Result<Vec<Term>, CoreError> {
+        if let Some(terms) = self.list_terminals_rpc()? {
+            if terms.iter().any(|term| term.address.is_empty()) {
+                return Err(CoreError { code: "failed".into(), message: "core returned a terminal without an address".into() });
+            }
+            return Ok(terms.into_iter().filter(Term::live).collect());
+        }
+        let result = self.json(&["ls"], CALL_TIMEOUT)?;
+        let rows = result["terminals"].as_array().ok_or_else(|| CoreError {
+            code: "failed".into(),
+            message: "`hc ls` did not return a terminal list".into(),
+        })?;
+        let mut terms = Vec::new();
+        for row in rows {
+            let address = row["address"].as_str().filter(|address| !address.is_empty()).ok_or_else(|| CoreError {
+                code: "failed".into(),
+                message: "`hc ls` returned a terminal without an address".into(),
+            })?;
+            match self.fresh_terminal(address) {
+                Ok(term) if term.live() => terms.push(term),
+                Ok(_) => {}
+                Err(error) if error.code == "pane_not_found" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(terms)
+    }
+
+    pub(crate) fn kill_terminal(&self, address: &str) -> Result<(), CoreError> {
+        let result = self.json(&["kill", address], CALL_TIMEOUT);
+        view::forget();
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if error.code == "pane_not_found" => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn label(&self, pane: &str, pairs: &[(&str, &str)]) -> Result<(), CoreError> {
@@ -1107,7 +1157,7 @@ impl<'a> Core<'a> {
         Ok(Some(agent))
     }
 
-    fn term_to_pane(t: &Term) -> Pane {
+    pub(crate) fn term_to_pane(t: &Term) -> Pane {
         Pane {
             pane_id: t.pane_id(),
             tab_id: t.label(L_TAB),
@@ -1119,7 +1169,7 @@ impl<'a> Core<'a> {
         }
     }
 
-    fn term_to_agent(t: &Term) -> Agent {
+    pub(crate) fn term_to_agent(t: &Term) -> Agent {
         let status = t.status.clone().unwrap_or_default();
         Agent {
             pane_id: t.pane_id(),

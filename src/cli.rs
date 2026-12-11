@@ -96,6 +96,14 @@ enum Command {
         #[command(flatten)]
         session: SessionArgs,
     },
+    /// Close the project's terminals and pause automatic launches until Open
+    Close {
+        slug: String,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        session: SessionArgs,
+    },
     /// The coordinator: send it a sentence
     Coordinator {
         #[command(subcommand)]
@@ -1058,6 +1066,7 @@ fn should_sync_agy_session(command: &Command) -> bool {
     !matches!(
         command,
         Command::Report { .. }
+            | Command::Close { .. }
             | Command::Progress { .. }
             | Command::Ticker { .. }
             | Command::Update { .. }
@@ -1113,7 +1122,7 @@ pub fn run() -> Result<()> {
         Command::List { json } => list(&ctx, json),
         Command::Open { slug, profile, new, tab, rebind, lane, lane_name, session } => {
             let person = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-            coordinator::open(
+            coordinator::open_explicit(
                 &ctx,
                 &slug,
                 &OpenOptions {
@@ -1129,6 +1138,29 @@ pub fn run() -> Result<()> {
                     background: false,
                 },
             )
+        }
+        Command::Close { slug, json, session } => {
+            let result = lifecycle::close(&ctx, &slug, &session.into());
+            if json {
+                println!("{}", serde_json::to_string(&result)?);
+            } else {
+                if result.ok {
+                    println!("closed `{slug}` ({} terminals); `hp open {slug}` resumes launches", result.closed.len());
+                }
+                for failure in &result.failures {
+                    eprintln!("{}{}", failure.address.as_ref().map(|address| format!("{address}: ")).unwrap_or_default(), failure.message);
+                }
+                if !result.remaining.is_empty() {
+                    eprintln!("still live: {}", result.remaining.join(", "));
+                }
+                if !result.session_warnings.is_empty() {
+                    eprintln!("native session not recorded for: {}", result.session_warnings.join(", "));
+                }
+            }
+            if !result.ok {
+                bail!("could not verify a complete close for `{slug}`; retry `hp close {slug}`");
+            }
+            Ok(())
         }
         Command::Coordinator { command } => match command {
             CoordinatorCommand::Prompt { slug, lane, text_file } => {

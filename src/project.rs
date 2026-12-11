@@ -531,6 +531,12 @@ pub struct ProjectLock {
     _file: File,
 }
 
+/// Serializes operations that change which project agents are running.
+/// Always acquired before the state/placement lock.
+pub struct LaunchLock {
+    _file: File,
+}
+
 impl Project {
     /// An existing project. Validates the slug before building any path.
     pub fn load(root: &Path, slug: &str) -> Result<Project> {
@@ -577,18 +583,47 @@ impl Project {
     /// parent directories, and the project is re-checked afterwards, so a
     /// `delete` that lands mid-operation cannot be resurrected by a writer.
     pub fn lock(&self) -> Result<ProjectLock> {
-        let path = self.state_dir().join("lock");
+        let file = self.lock_file("lock")?;
+        file.lock()?;
+        self.check_exists()?;
+        Ok(ProjectLock { _file: file })
+    }
+
+    pub fn launch_lock(&self) -> Result<LaunchLock> {
+        let file = self.lock_file("launch.lock")?;
+        file.lock()?;
+        self.check_exists()?;
+        Ok(LaunchLock { _file: file })
+    }
+
+    pub fn try_launch_lock(&self) -> Result<Option<LaunchLock>> {
+        let file = self.lock_file("launch.lock")?;
+        match file.try_lock() {
+            Ok(()) => {
+                self.check_exists()?;
+                Ok(Some(LaunchLock { _file: file }))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn lock_file(&self, name: &str) -> Result<File> {
+        let path = self.state_dir().join(name);
         let file = File::options()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&path)
             .with_context(|| format!("project `{}` is gone ({})", self.slug, path.display()))?;
-        file.lock()?;
+        Ok(file)
+    }
+
+    fn check_exists(&self) -> Result<()> {
         if !self.project_md().is_file() {
             bail!("project `{}` is gone", self.slug);
         }
-        Ok(ProjectLock { _file: file })
+        Ok(())
     }
 
     pub fn read_project_md(&self) -> Result<(Settings, String)> {
