@@ -1011,7 +1011,9 @@ pub fn compose_brief(input: &BriefInput) -> String {
 
     body.push_str("\n# Progress\n\n");
     if input.report_prefix.is_empty() {
-        body.push_str("Report progress with `hp report --activity '...'` if that command exists on this machine (use `--activity 'Waiting for you'` before asking the user something, and `--done` when finished); otherwise skip it.\n");
+        body.push_str("Report progress with `hp report --activity '...'` if that command exists on this machine. Use `--done` only when the entire requested outcome and its checks are finished.\n\n");
+        body.push_str(crate::progress::WAITING_GUIDANCE);
+        body.push('\n');
     } else {
         body.push_str(&crate::progress::guidance(input.report_prefix, None));
         body.push('\n');

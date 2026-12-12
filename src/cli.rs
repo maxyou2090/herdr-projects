@@ -246,7 +246,7 @@ enum Command {
         /// The whole requested outcome and its checks are finished
         #[arg(long)]
         done: bool,
-        /// Two to four words; `Waiting for you` before asking the user something
+        /// Two to four words. Use `Waiting for you` only for a pending user decision, permission, or manual action.
         #[arg(long, default_value = "")]
         activity: String,
     },
