@@ -761,7 +761,12 @@ fn format_plan_item(
         item.origin.profile.as_str()
     };
     if item.phase == Phase::Complete {
-        return format!("{}  {}", style.accent(&job.profile), style.ok("[已完成]"));
+        let status = if incomplete(&item.result) {
+            style.warn("[已重开·交接或续接未完整确认]")
+        } else {
+            style.ok("[已就绪]")
+        };
+        return format!("{}  {status}", style.accent(&job.profile));
     }
     if item.phase == Phase::Missing {
         return format!("{}  {}", style.dim(current), style.warn("[原窗格已关闭]"));
@@ -814,7 +819,7 @@ fn format_plan_item(
 }
 
 /// Render compact execution results to stdout. Never reprints the plan.
-/// Only prints `--retry <id>` when `partial` is true.
+/// Only offers retry while the journal contains a step retry can execute.
 pub(crate) fn render_outcome(job: &Job, exclusions: &BTreeMap<String, String>, partial: bool) {
     let style = Style::detect();
     print!("{}", render_outcome_to_string(job, exclusions, partial, style));
@@ -842,6 +847,8 @@ pub(crate) fn render_outcome_to_string(
     let mut updated_projects = 0usize;
     let mut target_panes = 0usize;
     let mut reopened_panes = 0usize;
+    let mut already_on_target = 0usize;
+    let mut incomplete_reopens = 0usize;
     let mut skipped_panes = 0usize;
     let mut failed_panes = 0usize;
 
@@ -868,10 +875,17 @@ pub(crate) fn render_outcome_to_string(
                     continue;
                 }
                 target_panes += 1;
+                if item.phase == Phase::Complete {
+                    if item.result == "already runs the target profile and storage domain" {
+                        already_on_target += 1;
+                    } else {
+                        reopened_panes += 1;
+                        incomplete_reopens += usize::from(incomplete(&item.result));
+                    }
+                }
                 out.push_str(&format_item_outcome(
                     item,
                     &job.profile,
-                    &mut reopened_panes,
                     &mut skipped_panes,
                     &mut failed_panes,
                     style,
@@ -881,11 +895,17 @@ pub(crate) fn render_outcome_to_string(
     }
 
     out.push('\n');
-    let mut summary = format!("完成：{updated_projects}/{total_projects} 个项目默认配置已更新");
+    let mut summary = format!("结果：{updated_projects}/{total_projects} 个项目默认配置已更新");
     if job.reopen && target_panes > 0 {
         summary.push_str(&format!(
             "，{reopened_panes}/{target_panes} 个窗格已重开"
         ));
+        if incomplete_reopens > 0 {
+            summary.push_str(&format!("，其中 {incomplete_reopens} 个交接或续接未完整确认"));
+        }
+        if already_on_target > 0 {
+            summary.push_str(&format!("，{already_on_target} 个已是目标配置"));
+        }
         if skipped_panes > 0 {
             summary.push_str(&format!("，{skipped_panes} 个跳过"));
         }
@@ -896,10 +916,15 @@ pub(crate) fn render_outcome_to_string(
     summary.push('。');
     if partial {
         out.push_str(&format!("{}\n", style.warn(&summary)));
-        out.push_str(&format!(
-            "如需补切未完成项：{}\n",
-            style.accent(&format!("hp profile switch --retry {}", job.id))
-        ));
+        if crate::profile_switch::retryable(job, exclusions) {
+            out.push_str(&format!(
+                "继续尚未执行的切换步骤：{}\n",
+                style.accent(&format!("hp profile switch --retry {}", job.id))
+            ));
+        }
+        if incomplete_reopens > 0 {
+            out.push_str("已重开的会话请检查当前记录。重试切换不会补发交接。\n");
+        }
     } else {
         out.push_str(&format!("{}\n", style.ok(&summary)));
     }
@@ -989,7 +1014,6 @@ fn friendly_decision(text: &str) -> String {
 fn format_item_outcome(
     item: &Item,
     target_profile: &str,
-    reopened: &mut usize,
     skipped: &mut usize,
     failed: &mut usize,
     style: Style,
@@ -1026,7 +1050,6 @@ fn format_item_outcome(
 
     match item.phase {
         Phase::Complete => {
-            *reopened += 1;
             let note = friendly_item_result(&item.result);
             if incomplete(&item.result) {
                 format!(
@@ -1125,15 +1148,19 @@ fn friendly_item_result(raw: &str) -> String {
             "已准备对话摘录"
         };
         notes.push(status.to_string());
+    } else if raw.contains("AGY did not report a valid conversation ID") {
+        notes.push("无法确认原 AGY 会话 ID，缺少历史摘录".to_string());
     } else if raw.contains("AGY excerpt unavailable") || raw.contains("excerpt unavailable") {
         notes.push("对话摘录不可用".to_string());
     } else if raw.contains("no eligible conversation excerpt") {
-        notes.push("仅交接项目上下文".to_string());
+        notes.push("原会话无符合条件的对话摘录".to_string());
     }
     if raw.contains("handoff submission unconfirmed") {
         notes.push("交接发送未确认，请检查窗格".to_string());
     } else if raw.contains("handoff turn started") {
-        if notes.is_empty() {
+        if raw.contains("excerpt unavailable") || raw.contains("no eligible conversation excerpt") {
+            notes.push("已发送项目上下文".to_string());
+        } else if notes.is_empty() {
             notes.push("已开启新会话并发送交接".to_string());
         } else {
             notes.push("已发送交接".to_string());

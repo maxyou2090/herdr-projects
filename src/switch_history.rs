@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -147,6 +148,133 @@ pub(crate) fn running_store(ctx: &Ctx, kind: &str, cwd: &str, argv: &[String]) -
         return None;
     }
     store(ctx, kind, cwd, flags)
+}
+
+/// With quota failures there may be no tool invocation to publish hp_session.
+/// Read only a per-invocation log held open by the verified foreground AGY
+/// process (or its direct AGY child when hp-agent is the foreground wrapper).
+/// A shared log, a closed log and workspace recency cannot identify a pane.
+pub(crate) fn running_agy_id(
+    ctx: &Ctx,
+    saved: Option<&Store>,
+    cwd: &str,
+    pid: u32,
+    argv: &[String],
+) -> Option<String> {
+    let saved = saved?;
+    let executable = |arg: &str, name: &str| Path::new(arg).file_name().is_some_and(|p| p == name);
+    let (program, args) = argv.split_first()?;
+    let pid = if executable(program, "agy") {
+        pid
+    } else if executable(program, "hp-agent") && executable(args.first()?, "agy") {
+        let out = ctx
+            .runner
+            .run(&Cmd::new("ps", Duration::from_secs(2)).args(["-axo", "pid=,ppid=,comm="]))
+            .ok()?;
+        if !out.success() {
+            return None;
+        }
+        let mut children = out.stdout.lines().filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let child = fields.next()?.parse::<u32>().ok()?;
+            let parent = fields.next()?.parse::<u32>().ok()?;
+            (parent == pid && executable(fields.next()?, "agy")).then_some(child)
+        });
+        let child = children.next()?;
+        if children.next().is_some() {
+            return None;
+        }
+        child
+    } else {
+        return None;
+    };
+    let out = ctx
+        .runner
+        .run(&Cmd::new("lsof", Duration::from_secs(2)).args([
+            "-nP", "-a", "-p", &pid.to_string(), "-Fain",
+        ]))
+        .ok()?;
+    if !out.success() {
+        return None;
+    }
+    let log_dir = saved.path.join("log");
+    let mut writable = false;
+    let mut inode = None;
+    let mut paths = out
+        .stdout
+        .lines()
+        .filter_map(|line| {
+            if line.starts_with('f') {
+                writable = false;
+                inode = None;
+            } else if let Some(access) = line.strip_prefix('a') {
+                writable = matches!(access, "w" | "u");
+            } else if let Some(value) = line.strip_prefix('i') {
+                inode = value.parse::<u64>().ok();
+            }
+            let path = Path::new(line.strip_prefix('n')?);
+            let name = path.file_name()?.to_str()?;
+            (writable
+                && path.parent() == Some(log_dir.as_path())
+                && name.starts_with("cli-")
+                && name.ends_with(".log"))
+            .then_some((path, inode?))
+        })
+        .collect::<Vec<_>>();
+    paths.sort_unstable();
+    paths.dedup();
+    let [(path, inode)] = paths.as_slice() else {
+        return None;
+    };
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.ino() != *inode || meta.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    if file.metadata().ok()?.ino() != *inode {
+        return None;
+    }
+    let workspace = format!(
+        "Creating CLI server backend: product=antigravity workspaceDirs=[{cwd}] appDataDir={} ",
+        saved.path.display()
+    );
+    let reader = BufReader::new(file.take(meta.len()));
+    let mut backend = false;
+    let mut id = None;
+    for line in reader.lines() {
+        let line = line.ok()?;
+        let Some((header, message)) = line.split_once("] ") else {
+            continue;
+        };
+        if !header.contains(" server.go:") {
+            continue;
+        }
+        if message.starts_with("Creating CLI server backend:") {
+            if backend || !message.starts_with(&workspace) {
+                return None;
+            }
+            backend = true;
+        }
+        let Some(value) = message.strip_prefix("Starting conversation update stream for ") else {
+            continue;
+        };
+        let value = value.trim();
+        if !backend
+            || !crate::agents::is_agy_session_id(value)
+            || id.as_deref().is_some_and(|previous| previous != value)
+        {
+            return None;
+        }
+        id = Some(value.to_owned());
+    }
+    let id = id?;
+    let origin = Origin {
+        id: id.clone(),
+        store: Some(saved.clone()),
+        ..Origin::default()
+    };
+    verified_agy_store(ctx, &origin, cwd).ok()?;
+    Some(id)
 }
 
 pub(crate) fn native(
@@ -384,9 +512,17 @@ fn agy_summary(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<(PathBuf, Vec<St
     Ok((db, uris))
 }
 
-/// Read a bounded excerpt from the index, without trajectory blobs, tool
-/// results, system messages, credentials or neighboring conversations.
-pub(crate) fn agy_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<String> {
+fn verified_agy_store(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<PathBuf> {
+    let saved = origin
+        .store
+        .as_ref()
+        .context("the AGY local storage domain is unavailable")?;
+    if saved.account.is_none() {
+        bail!("the saved AGY login could not be verified");
+    }
+    if store(ctx, "agy", cwd, &[]).as_ref() != Some(saved) {
+        bail!("the AGY storage domain or observed login changed");
+    }
     let (db, uris) = agy_summary(ctx, origin, cwd)?;
     if !uris
         .iter()
@@ -394,21 +530,58 @@ pub(crate) fn agy_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<Strin
     {
         bail!("the AGY conversation is associated with additional workspaces");
     }
-    if store(ctx, "agy", cwd, &[]).as_ref() != origin.store.as_ref() {
-        bail!("the AGY storage domain or observed login changed");
-    }
+    Ok(db)
+}
+
+/// Reconstruct visible steps in order before filtering user inputs and replies.
+fn agy_index_excerpt(ctx: &Ctx, db: &Path, origin: &Origin, brief: Option<&str>) -> Result<String> {
     let sql = format!(
-        "SELECT substr(user_body, -1000) AS user_text, substr(agent_body, -1400) AS assistant_text \
+        "SELECT CASE WHEN size <= 262144 THEN user_body END AS user_body, \
+         CASE WHEN size <= 262144 THEN agent_body END AS agent_body, \
+         CASE WHEN size <= 262144 THEN CAST(user_step_byte_offsets AS TEXT) END AS user_offsets, \
+         CASE WHEN size <= 262144 THEN CAST(agent_step_byte_offsets AS TEXT) END AS agent_offsets, \
+         size > 262144 AS oversized \
+         FROM (SELECT *, COALESCE(length(CAST(user_body AS BLOB)), 0) \
+         + COALESCE(length(CAST(agent_body AS BLOB)), 0) AS size \
          FROM conversations_fts WHERE conversation_id = {} AND archived = 0 AND chunk_index >= 0 \
-         ORDER BY chunk_index DESC LIMIT 2",
+         ORDER BY chunk_index DESC LIMIT 2) ORDER BY chunk_index DESC",
         sql_quote(&origin.id)
     );
     let mut turns = TurnCollector::new();
-    for row in query(ctx, &db, &sql)?.iter().rev() {
-        for (role, field) in [("user", "user_text"), ("assistant", "assistant_text")] {
-            if let Some(text) = row[field].as_str() {
-                turns.push(role, text);
+    turns.skip_assistant_reply = true; // The first indexed chunk can start mid-reply.
+    for row in query(ctx, db, &sql)?.iter().rev() {
+        if row["oversized"] == 1 {
+            bail!("an AGY index chunk is too large to filter safely");
+        }
+        let mut steps = Vec::new();
+        for (role, body, offsets) in [
+            ("user", "user_body", "user_offsets"),
+            ("assistant", "agent_body", "agent_offsets"),
+        ] {
+            let text = row[body].as_str().unwrap_or("");
+            if text.is_empty() && row[offsets].is_null() {
+                continue;
             }
+            let offsets: Vec<(usize, usize)> = serde_json::from_str(
+                row[offsets]
+                    .as_str()
+                    .context("AGY index is missing step offsets")?,
+            )?;
+            if offsets.first().map(|(_, start)| *start).unwrap_or(text.len()) != 0 {
+                bail!("AGY index step offsets do not cover the body");
+            }
+            for (i, &(step, start)) in offsets.iter().enumerate() {
+                let end = offsets.get(i + 1).map_or(text.len(), |(_, next)| *next);
+                let part = text.get(start..end).context("invalid AGY index step range")?;
+                steps.push((step, role, part));
+            }
+        }
+        steps.sort_unstable_by_key(|(step, _, _)| *step);
+        if steps.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            bail!("AGY index assigns multiple messages to the same step");
+        }
+        for (_, role, text) in steps {
+            push_agy_step(&mut turns, role, text, brief);
         }
     }
     turns.finish()
@@ -636,43 +809,39 @@ fn strip_agy_user_wrapper(content: &str) -> &str {
     text
 }
 
-fn agy_transcript_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<String> {
-    if !crate::agents::is_agy_session_id(&origin.id) {
-        bail!("AGY did not report a valid conversation ID");
+fn push_agy_step(turns: &mut TurnCollector, role: &'static str, text: &str, brief: Option<&str>) {
+    let text = if role == "user" {
+        strip_agy_user_wrapper(text)
+    } else {
+        text
+    };
+    if role == "user" && brief == Some(text) {
+        // The destination already reads the brief, but replies may contain
+        // actual work performed after launch.
+        turns.saw_any = true;
+        turns.skip_assistant_reply = false;
+    } else if role == "user" && text.is_empty() {
+        turns.skip_assistant_reply = true;
+    } else {
+        turns.push(role, text);
     }
-    let root = origin
-        .store
-        .as_ref()
-        .map(|s| s.path.clone())
-        .or_else(|| store(ctx, "agy", cwd, &[]).map(|s| s.path))
-        .context("the AGY local storage domain is unavailable")?;
-    let path = root
-        .join("brain")
-        .join(&origin.id)
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl");
-    if !path.is_file() {
-        bail!("local AGY transcript.jsonl is unavailable");
-    }
+}
+
+fn agy_transcript_excerpt(path: &Path, brief: Option<&str>) -> Result<String> {
     let reader =
-        BufReader::new(fs::File::open(&path).context("could not open AGY transcript.jsonl")?);
+        BufReader::new(fs::File::open(path).context("could not open AGY transcript")?);
     let mut turns = TurnCollector::new();
+    turns.skip_assistant_reply = true;
     for line in reader.lines() {
-        let Ok(line) = line else {
-            continue;
-        };
+        let line = line.context("could not read an AGY transcript line")?;
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
+        let val: Value = serde_json::from_str(&line).context("invalid AGY transcript line")?;
         match val["type"].as_str() {
             Some("USER_INPUT") => {
-                if let Some(content) = val["content"].as_str() {
-                    turns.push("user", strip_agy_user_wrapper(content));
-                }
+                let text = extract_content_blocks(&val["content"], &["text", "input_text"]);
+                push_agy_step(&mut turns, "user", &text, brief);
             }
             Some("PLANNER_RESPONSE") => {
                 // Visible assistant replies in AGY transcript.jsonl live in `content`
@@ -688,14 +857,34 @@ fn agy_transcript_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<Strin
 
 /// Extract bounded recent user/assistant conversation turns from local
 /// transcripts for any supported source harness (`pi`, `codex`, `agy`).
-pub(crate) fn extract_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<String> {
+pub(crate) fn extract_excerpt(
+    ctx: &Ctx,
+    origin: &Origin,
+    cwd: &str,
+    brief: Option<&str>,
+) -> Result<String> {
     match origin.kind.as_str() {
         "pi" => pi_excerpt(ctx, origin, cwd),
         "codex" => codex_excerpt(ctx, origin, cwd),
-        "agy" => agy_transcript_excerpt(ctx, origin, cwd).or_else(|transcript| {
-            agy_excerpt(ctx, origin, cwd)
-                .with_context(|| format!("AGY transcript could not be read ({transcript:#}); index fallback failed"))
-        }),
+        "agy" => {
+            if !crate::agents::is_agy_session_id(&origin.id) {
+                bail!("AGY did not report a valid conversation ID");
+            }
+            let db = verified_agy_store(ctx, origin, cwd)?;
+            let logs = db
+                .parent()
+                .context("invalid AGY store path")?
+                .join("brain")
+                .join(&origin.id)
+                .join(".system_generated/logs");
+            agy_transcript_excerpt(&logs.join("transcript_full.jsonl"), brief)
+                .or_else(|_| agy_transcript_excerpt(&logs.join("transcript.jsonl"), brief))
+                .or_else(|transcript| {
+                    agy_index_excerpt(ctx, &db, origin, brief).with_context(|| {
+                        format!("AGY transcript could not be read ({transcript:#}); index fallback failed")
+                    })
+                })
+        }
         other => bail!("no local transcript reader for source harness `{other}`"),
     }
 }

@@ -332,6 +332,15 @@ fn live_source(fate: &core::TerminalFate) -> bool {
     fate.live() && fate.reported && fate.foreground_pid.is_some() && fate.foreground_pid != fate.pid
 }
 
+fn reported_source_id(agent: &Agent) -> &str {
+    let id = agent.session_id();
+    if agent.agent == "agy" && !crate::agents::is_agy_session_id(id) {
+        ""
+    } else {
+        id
+    }
+}
+
 fn shell(fate: &core::TerminalFate, pid: Option<u32>) -> bool {
     fate.live()
         && pid.is_some()
@@ -572,10 +581,11 @@ fn inspect(
         }
         let name = agent.name.clone();
         let cwd = core::own_dir(&agent.cwd, &agent.foreground_cwd).to_string();
-        let id = if agent.session_id().is_empty() {
+        let reported = reported_source_id(agent);
+        let id = if reported.is_empty() && agent.agent != "agy" {
             fallback
         } else {
-            agent.session_id().to_string()
+            reported.to_string()
         };
         let origin = Origin {
             store: history::running_store(ctx, &agent.agent, &cwd, &fate.foreground_args),
@@ -1057,9 +1067,9 @@ fn matching_source(herdr: &Core, item: &Item, fate: &core::TerminalFate) -> Resu
         || fate.status_app != item.origin.kind
         || fate.foreground_pid != item.source_pid
         || !live_source(fate)
-        || (!agent.session_id().is_empty()
+        || (!reported_source_id(&agent).is_empty()
             && !item.origin.id.is_empty()
-            && agent.session_id() != item.origin.id)
+            && reported_source_id(&agent) != item.origin.id)
         || core::own_dir(&agent.cwd, &agent.foreground_cwd) != item.cwd
     {
         bail!("the original live process, directory or session changed");
@@ -1162,7 +1172,11 @@ fn handmade_prompt(
 }
 
 fn prepare_handoff(ctx: &Ctx, project: &Project, plan: &ProjectPlan, item: &mut Item) -> Result<()> {
-    let excerpt = match history::extract_excerpt(ctx, &item.origin, &item.cwd) {
+    let brief = match &item.owner {
+        Owner::Thread(id) => Some(thread::launch_prompt(&plan.slug, id)),
+        _ => None,
+    };
+    let excerpt = match history::extract_excerpt(ctx, &item.origin, &item.cwd, brief.as_deref()) {
         Ok(text) if text.is_empty() => {
             item.result.push_str("; no eligible conversation excerpt");
             text
@@ -1365,8 +1379,24 @@ fn replace(
             }
         }
         let source = matching_source(&herdr, &item, &fate)?;
-        if !source.session_id().is_empty() {
-            item.origin.id = source.session_id().into();
+        let reported = reported_source_id(&source);
+        if !reported.is_empty() {
+            item.origin.id = reported.into();
+        } else if item.origin.kind == "agy" {
+            // A legacy preview may contain a registry fallback from an older
+            // process. Require current process evidence before using it.
+            item.origin.id = fate
+                .foreground_pid
+                .and_then(|pid| {
+                    history::running_agy_id(
+                        ctx,
+                        item.origin.store.as_ref(),
+                        &item.cwd,
+                        pid,
+                        &fate.foreground_args,
+                    )
+                })
+                .unwrap_or_default();
         }
         let (resume, note) = choose_history(ctx, &item, &plan, profile, &launch, old_jobs);
         item.resume = resume;
@@ -1718,10 +1748,25 @@ pub(crate) fn incomplete(result: &str) -> bool {
     [
         "unconfirmed",
         "excerpt unavailable",
+        "no eligible conversation excerpt",
         "native session rejected",
     ]
     .iter()
     .any(|condition| result.contains(condition))
+}
+
+pub(crate) fn retryable(job: &Job, exclusions: &BTreeMap<String, String>) -> bool {
+    !job.released && job.projects.iter().any(|plan| {
+        !exclusions.contains_key(&plan.slug)
+            && (plan.result.is_empty()
+                || plan.result.starts_with("defaults pending:")
+                || plan.result.contains("retry this plan")
+                || plan.result == "another profile switch has an unfinished transition here"
+                || (job.reopen && plan.items.iter().any(|item| {
+                    item.source_issue.is_empty()
+                        && (item.phase == Phase::Pending || item.phase.in_transition())
+                })))
+    })
 }
 
 fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
@@ -1868,6 +1913,20 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
     let show_reopen_targets = job.reopen || (interactive && !options.no_reopen);
     show_with_exclusions(&job, &exclusions, show_reopen_targets, profile.on_request());
     if options.preview {
+        return Ok(());
+    }
+    if is_retry && job.reopen && !job.released && !retryable(&job, &exclusions) {
+        let partial = job.projects.iter().any(|plan| {
+            exclusions.contains_key(&plan.slug) || plan.items.iter().any(|item| {
+                matches!(item.phase, Phase::Missing | Phase::Released)
+                    || incomplete(&item.result)
+                    || (!item.source_issue.is_empty() && item.source_issue != "role outside selected scope")
+            })
+        }) || !job.unavailable.is_empty();
+        switch_ui::render_outcome(&job, &exclusions, partial);
+        if partial {
+            bail!("this switch has incomplete entries and no retryable steps");
+        }
         return Ok(());
     }
     if job.projects.is_empty() {
