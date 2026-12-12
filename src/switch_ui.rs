@@ -1153,7 +1153,7 @@ fn friendly_item_result(raw: &str) -> String {
     } else if raw.contains("AGY excerpt unavailable") || raw.contains("excerpt unavailable") {
         notes.push("对话摘录不可用".to_string());
     } else if raw.contains("no eligible conversation excerpt") {
-        notes.push("原会话无符合条件的对话摘录".to_string());
+        notes.push("旧会话没有可交接的对话".to_string());
     }
     if raw.contains("handoff submission unconfirmed") {
         notes.push("交接发送未确认，请检查窗格".to_string());

@@ -1748,7 +1748,6 @@ pub(crate) fn incomplete(result: &str) -> bool {
     [
         "unconfirmed",
         "excerpt unavailable",
-        "no eligible conversation excerpt",
         "native session rejected",
     ]
     .iter()
@@ -1767,6 +1766,37 @@ pub(crate) fn retryable(job: &Job, exclusions: &BTreeMap<String, String>) -> boo
                         && (item.phase == Phase::Pending || item.phase.in_transition())
                 })))
     })
+}
+
+fn report_if_no_retryable_steps(job: &Job, exclusions: &BTreeMap<String, String>) -> Result<bool> {
+    if job.released {
+        bail!("this plan was released; create a new preview for any further switches");
+    }
+    if retryable(job, exclusions) {
+        return Ok(false);
+    }
+
+    let partial = !job.unavailable.is_empty()
+        || job.projects.iter().any(|plan| {
+            let defaults_complete = plan.result == "authorised project defaults applied"
+                || plan.result.starts_with("project defaults skipped:")
+                || plan.result.starts_with("project defaults partly applied; skipped:");
+            exclusions.contains_key(&plan.slug)
+                || !defaults_complete
+                || (job.reopen
+                    && plan.items.iter().any(|item| {
+                        matches!(item.phase, Phase::Missing | Phase::Released)
+                            || incomplete(&item.result)
+                            || (!item.source_issue.is_empty()
+                                && item.source_issue != "role outside selected scope")
+                    }))
+        });
+    switch_ui::render_outcome(job, exclusions, partial);
+    if partial {
+        bail!("this switch has incomplete entries and no retryable steps");
+    }
+    println!("此切换没有待重试的步骤。");
+    Ok(true)
 }
 
 fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
@@ -1910,23 +1940,12 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
     };
 
     // Step 3: Single-pass plan preview (never printed twice).
-    let show_reopen_targets = job.reopen || (interactive && !options.no_reopen);
+    let show_reopen_targets = job.reopen || (!is_retry && interactive && !options.no_reopen);
     show_with_exclusions(&job, &exclusions, show_reopen_targets, profile.on_request());
     if options.preview {
         return Ok(());
     }
-    if is_retry && job.reopen && !job.released && !retryable(&job, &exclusions) {
-        let partial = job.projects.iter().any(|plan| {
-            exclusions.contains_key(&plan.slug) || plan.items.iter().any(|item| {
-                matches!(item.phase, Phase::Missing | Phase::Released)
-                    || incomplete(&item.result)
-                    || (!item.source_issue.is_empty() && item.source_issue != "role outside selected scope")
-            })
-        }) || !job.unavailable.is_empty();
-        switch_ui::render_outcome(&job, &exclusions, partial);
-        if partial {
-            bail!("this switch has incomplete entries and no retryable steps");
-        }
+    if is_retry && report_if_no_retryable_steps(&job, &exclusions)? {
         return Ok(());
     }
     if job.projects.is_empty() {
@@ -1938,9 +1957,9 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
 
     let (reopenable, skipped) = switch_ui::count_reopenable(&job, &exclusions, is_retry);
 
-    // Step 4: Ask whether to reopen live panes (default Yes), skipped when
-    // there are no reopenable panes or --reopen / --no-reopen was passed.
-    if interactive && !job.reopen && !options.no_reopen && reopenable > 0 {
+    // Step 4: Ask about reopening on new plans only. Retries keep the
+    // journal's confirmed scope.
+    if !is_retry && interactive && !job.reopen && !options.no_reopen && reopenable > 0 {
         match switch_ui::confirm_reopen(reopenable, skipped, &job.profile)? {
             Some(yes) => job.reopen = yes,
             None => {
@@ -1971,10 +1990,11 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
 
     let _lock = job_lock(ctx)?;
     if is_retry {
-        let confirmed_reopen = job.reopen;
         let confirmed_non_interactive = job.non_interactive;
         job = load(ctx, &job.id)?;
-        job.reopen |= confirmed_reopen;
+        if report_if_no_retryable_steps(&job, &exclusions)? {
+            return Ok(());
+        }
         job.non_interactive |= confirmed_non_interactive;
     }
     let old_jobs: Vec<_> = archived(ctx)
