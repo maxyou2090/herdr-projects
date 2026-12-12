@@ -989,7 +989,7 @@ pub(crate) fn blocks_session_args(kind: &str, args: &[String]) -> bool {
     while let Some(arg) = args.next() {
         let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), false), |(flag, _)| (flag, true));
         match flag {
-            "--" | "-" | "--help" | "-h" | "--version" | "-V" => return true,
+            "--" | "-" | "--help" | "-h" | "--version" | "-V" | "--worktree" => return true,
             _ if crate::agents::codex_option_takes_value(flag)
                 || matches!(flag, "--cd" | "-C" | "--remote" | "--remote-auth-token-env" | "--env") =>
             {
@@ -1005,7 +1005,7 @@ pub(crate) fn blocks_session_args(kind: &str, args: &[String]) -> bool {
             }
             // Codex already has a subcommand (e.g. resume, fork, or exec
             // resume) or an initial prompt. Preserve that invocation.
-            _ if !arg.starts_with('-') => return true,
+            _ if !arg.starts_with('-') || names_a_session(std::slice::from_ref(arg)) => return true,
             _ => {}
         }
     }
