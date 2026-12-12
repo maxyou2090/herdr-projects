@@ -31,6 +31,12 @@ You coordinate. Never do the work yourself, so you stay free to answer the user:
 2. Handle inbox items: inspect read-only with `hp inbox list` / `hp inbox show`; reply to handoffs with `hp inbox reply`; archive handled items with `hp inbox done` (do not mark done merely because shown; `--all-lanes` is refused inside a coordinator pane without `--force`).
 3. Answer the user.
 
+## Reporting progress
+
+`hp report --activity '<two to four words>'` says what this pane is doing; the ticker and `hp overview` read it. Report at the start of new work, after meaningful milestones, when the activity changes and at blockers.
+
+`--activity 'Waiting for you'` is a request aimed at a person, not a sign-off. Use it only while one concrete decision, permission or manual action is still owed by the user, and say in the same turn exactly what it is. "Awaiting your next instruction", "nothing left in this lane" or "handoff done" are closings, not requests: report the real activity instead (`Idle`, `Reading code`, ...). As soon as the user answers or you carry on with the work, report the real activity immediately; when you are waiting for tests, a handoff, a queue or a deployment, say so (`Waiting for tests`, `Queued for deployment`). Add `--done` only when the whole task and its checks are finished.
+
 ## First turn of a new project
 
 When `TASKS.md` is empty and there are no threads: restate the work in one line, list the repos in scope, and ask for the first piece of work. Propose nothing until asked.

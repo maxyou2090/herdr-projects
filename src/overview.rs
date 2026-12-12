@@ -322,19 +322,19 @@ pub fn needs_you_text(ctx: &Ctx, slugs: &[String]) -> Result<String> {
     Ok(out)
 }
 
-/// Whether this live coordinator reported `Waiting for you` in its own pane
-/// and is not working right now. The report is `hp report`'s, so it has to be
-/// bound to the same socket, pane and terminal: a record from before a restart,
-/// or one left behind by a closed lane, never counts. Only the boolean is
-/// published; the activity text itself stays on disk.
-fn coordinator_waiting(root: &Path, socket: &str, agents: &[crate::core::Agent], live: &crate::coordinator::LivePane) -> bool {
+/// When this live coordinator last reported `Waiting for you` in its own pane
+/// and is not working right now: the progress record's `reported_at`, in epoch
+/// seconds. The report is `hp report`'s, so it has to be bound to the same
+/// socket, pane and terminal: a record from before a restart, or one left
+/// behind by a closed lane, never counts. Only the timestamp is published; the
+/// activity text itself stays on disk.
+fn coordinator_waiting_since(root: &Path, socket: &str, agents: &[crate::core::Agent], live: &crate::coordinator::LivePane) -> Option<i64> {
     if live.pane_id.is_empty() || live.agent_status == "working" {
-        return false;
+        return None;
     }
-    let Some(agent) = agents.iter().find(|a| a.pane_id == live.pane_id) else {
-        return false;
-    };
-    crate::progress::self_report(root, socket, &live.pane_id, &agent.terminal_id).is_some_and(|r| r.waiting())
+    let agent = agents.iter().find(|a| a.pane_id == live.pane_id)?;
+    let record = crate::progress::self_report(root, socket, &live.pane_id, &agent.terminal_id)?;
+    record.waiting().then_some(record.reported_at)
 }
 
 /// Structured JSON summary for `hp overview --json`: projects, threads,
@@ -385,18 +385,24 @@ fn json_value_with_replies(
                 .map(|lane| {
                     let live = live_coords.iter().find(|c| c.lane == lane.id);
                     let live_pane = live.map(|c| c.pane_id.as_str()).unwrap_or("");
-                    let waiting = live.is_some_and(|c| {
-                        view.is_some_and(|v| coordinator_waiting(&ctx.root, &v.socket, &v.agents, c))
+                    let waiting_since = live.and_then(|c| {
+                        view.and_then(|v| coordinator_waiting_since(&ctx.root, &v.socket, &v.agents, c))
                     });
-                    serde_json::json!({
+                    let mut lane_json = serde_json::json!({
                         "id": lane.id,
                         "name": lane.name,
                         "label": lane.label,
                         "status": if lane.is_open() { "open" } else { "closed" },
                         "default": lane.id == reg.default,
                         "coordinator_pane": live_pane,
-                        "coordinator_waiting": waiting,
-                    })
+                        "coordinator_waiting": waiting_since.is_some(),
+                    });
+                    // The key is omitted rather than null when the coordinator
+                    // is not waiting, so a consumer reads its presence alone.
+                    if let Some(since) = waiting_since {
+                        lane_json["coordinator_waiting_since"] = serde_json::json!(since);
+                    }
+                    lane_json
                 })
                 .collect()
         } else {

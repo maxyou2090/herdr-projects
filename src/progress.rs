@@ -17,7 +17,7 @@ pub const ACTIVITY_TTL_MS: u64 = 300_000;
 pub const WAITING: &str = "Waiting for you";
 pub const DONE: &str = "Done";
 
-pub const WAITING_GUIDANCE: &str = "Use `--activity 'Waiting for you'` only while the user still needs to make a specific decision, grant permission, or perform a manual action. Tell the user exactly what you need from them. When the decision or permission arrives or the manual action is complete, update your report immediately. If you are waiting for tests, a coordinator handoff, a queue, or an automated deployment, report that reason, for example `Waiting for tests` or `Queued for deployment`.";
+pub const WAITING_GUIDANCE: &str = "Use `--activity 'Waiting for you'` only while one concrete decision, permission or manual action is still owed by the user, and say in your reply exactly what it is. Signing off is not asking: 'awaiting your next instruction', 'nothing left in this lane', 'handoff done' and similar closings report the real activity instead, for example `Idle` or `Reading code`. As soon as the user answers or you carry on with the work, report the real activity immediately. If you are waiting for tests, a coordinator handoff, a queue, or an automated deployment, report that reason, for example `Waiting for tests` or `Queued for deployment`.";
 
 /// One pane's self-report.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
