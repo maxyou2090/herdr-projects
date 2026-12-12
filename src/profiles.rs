@@ -199,6 +199,23 @@ impl Config {
         out
     }
 
+    /// Explicitly configured profile names from `config.toml` (excluding
+    /// built-in bare harnesses), ordered like `hdsw`: ordinary profiles first,
+    /// then on-request profiles, each in name order.
+    pub fn configured_names(&self) -> Vec<&str> {
+        let common = self
+            .profiles
+            .iter()
+            .filter(|(_, entry)| !entry.on_request)
+            .map(|(name, _)| name.as_str());
+        let on_request = self
+            .profiles
+            .iter()
+            .filter(|(_, entry)| entry.on_request)
+            .map(|(name, _)| name.as_str());
+        common.chain(on_request).collect()
+    }
+
     /// The names `role` may use in a project: its own `[safety]` list, else
     /// `[safety.default]`'s (both merged by `load_safety`), else `None`
     /// (any profile).

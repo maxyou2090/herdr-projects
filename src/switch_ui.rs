@@ -498,9 +498,25 @@ pub(crate) fn confirm_reopen(
 
 /// Interactive step 5: final apply confirmation (default Yes).
 /// Returns `Ok(None)` if cancelled.
-pub(crate) fn confirm_apply(project_count: usize, reopen_count: usize) -> Result<Option<bool>> {
+pub(crate) fn confirm_apply(
+    project_count: usize,
+    reopen_count: usize,
+    closed_count: usize,
+) -> Result<Option<bool>> {
     let prompt = if reopen_count > 0 {
-        format!("确认应用以上切换？（{project_count} 个项目，将重开 {reopen_count} 个活跃窗格）")
+        if closed_count > 0 {
+            format!(
+                "确认应用以上切换？（{project_count} 个项目，将重开 {reopen_count} 个活跃窗格；{closed_count} 个已关闭项目保持关闭并仅更新默认配置）"
+            )
+        } else {
+            format!("确认应用以上切换？（{project_count} 个项目，将重开 {reopen_count} 个活跃窗格）")
+        }
+    } else if closed_count == project_count && closed_count > 0 {
+        format!("确认应用以上切换？（{project_count} 个已关闭项目，保持关闭状态，仅更新默认配置）")
+    } else if closed_count > 0 {
+        format!(
+            "确认应用以上切换？（{project_count} 个项目，仅更新默认配置；{closed_count} 个已关闭项目保持关闭状态）"
+        )
     } else {
         format!("确认应用以上切换？（{project_count} 个项目，仅更新默认配置）")
     };
@@ -572,6 +588,7 @@ fn friendly_issue(issue: &str) -> &str {
 fn friendly_exclusion(reason: &str) -> &str {
     match reason {
         "project was explicitly closed; skipped" => "项目已关闭，已跳过",
+        "project is no longer closed; create a new preview" => "项目已不再处于关闭状态，请重新预览",
         other => other,
     }
 }
@@ -656,10 +673,18 @@ pub(crate) fn render_plan_to_string(
         out.push_str(&format!("  {} 排除：{message}\n", style.warn("⊘")));
     }
     for slug in &job.closed_projects {
+        let note = if job.reopen {
+            "项目已关闭，已跳过，不会重开"
+        } else {
+            "项目已关闭，已跳过"
+        };
         out.push_str(&format!(
-            "  {} 排除：{slug}（项目已关闭，已跳过）\n",
+            "  {} 排除：{slug}（{note}）\n",
             style.warn("⊘")
         ));
+    }
+    if job.projects.is_empty() && job.unavailable.is_empty() && job.closed_projects.is_empty() {
+        out.push_str(&format!("  {}\n", style.dim("当前没有可切换的项目。")));
     }
 
     for plan in &job.projects {
@@ -673,7 +698,13 @@ pub(crate) fn render_plan_to_string(
             continue;
         }
         out.push('\n');
-        let status_tag = if plan.unopened {
+        let status_tag = if plan.closed {
+            if job.reopen {
+                style.dim("(已关闭 · 保持关闭状态，仅更新默认配置，已跳过重开)")
+            } else {
+                style.dim("(已关闭 · 保持关闭状态，仅更新默认配置)")
+            }
+        } else if plan.unopened {
             style.dim("(未打开 · 仅更新默认配置)")
         } else if plan.socket.is_empty() {
             style.dim("(已打开)")
@@ -688,6 +719,19 @@ pub(crate) fn render_plan_to_string(
                 "    {}  {}\n",
                 style.dim(prefix),
                 format_default_edit(edit, &job.profile, style)
+            ));
+        }
+
+        if plan.closed {
+            let note = if job.reopen {
+                "保留显式关闭意图，已跳过重开，不打开或重开任何窗格"
+            } else {
+                "保留显式关闭意图，不打开或重开任何窗格"
+            };
+            out.push_str(&format!(
+                "    {}  {}\n",
+                style.dim("关闭状态"),
+                style.dim(note)
             ));
         }
 
@@ -844,6 +888,7 @@ pub(crate) fn render_outcome_to_string(
 
     let mut total_projects = 0usize;
     let mut updated_projects = 0usize;
+    let mut closed_kept = 0usize;
     let mut target_panes = 0usize;
     let mut reopened_panes = 0usize;
     let mut already_on_target = 0usize;
@@ -869,11 +914,13 @@ pub(crate) fn render_outcome_to_string(
         total_projects += 1;
         out.push_str(&format_project_outcome(
             plan,
+            job.reopen,
             &mut updated_projects,
+            &mut closed_kept,
             style,
         ));
 
-        if job.reopen {
+        if job.reopen && !plan.closed {
             for item in &plan.items {
                 if item.source_issue == "role outside selected scope" {
                     continue;
@@ -911,6 +958,9 @@ pub(crate) fn render_outcome_to_string(
 
     out.push('\n');
     let mut summary = format!("结果：{updated_projects}/{total_projects} 个项目默认配置已更新");
+    if closed_kept > 0 {
+        summary.push_str(&format!("（{closed_kept} 个已关闭项目保持关闭状态）"));
+    }
     if job.reopen && target_panes > 0 {
         summary.push_str(&format!(
             "，{reopened_panes}/{target_panes} 个窗格已重开"
@@ -961,29 +1011,51 @@ pub(crate) fn render_outcome_to_string(
 
 fn format_project_outcome(
     plan: &ProjectPlan,
+    reopen: bool,
     updated_projects: &mut usize,
+    closed_kept: &mut usize,
     style: Style,
 ) -> String {
+    let closed_note = if !plan.closed {
+        ""
+    } else if reopen {
+        "（保持关闭状态，已跳过重开，未打开窗格）"
+    } else {
+        "（保持关闭状态，未打开或重开窗格）"
+    };
     match plan.result.as_str() {
         "authorised project defaults applied" => {
             *updated_projects += 1;
-            format!("  {} {}  默认配置已更新\n", style.ok("✓"), plan.slug)
+            if plan.closed {
+                *closed_kept += 1;
+            }
+            format!(
+                "  {} {}  默认配置已更新{closed_note}\n",
+                style.ok("✓"),
+                plan.slug
+            )
         }
         other if other.starts_with("project defaults skipped:") => {
+            if plan.closed {
+                *closed_kept += 1;
+            }
             let detail = friendly_decision(other.trim_start_matches("project defaults skipped:"));
             format!(
-                "  {} {}  默认配置未写入 PROJECT.md：{detail}\n",
+                "  {} {}  默认配置未写入 PROJECT.md：{detail}{closed_note}\n",
                 style.warn("⊘"),
                 plan.slug
             )
         }
         other if other.starts_with("project defaults partly applied; skipped:") => {
             *updated_projects += 1;
+            if plan.closed {
+                *closed_kept += 1;
+            }
             let detail = friendly_decision(
                 other.trim_start_matches("project defaults partly applied; skipped:"),
             );
             format!(
-                "  {} {}  默认配置部分更新，跳过：{detail}\n",
+                "  {} {}  默认配置部分更新，跳过：{detail}{closed_note}\n",
                 style.warn("⊘"),
                 plan.slug
             )
@@ -997,6 +1069,13 @@ fn format_project_outcome(
         }
         "project was explicitly closed; skipped" => {
             format!("  {} {}  跳过：项目已关闭\n", style.warn("⊘"), plan.slug)
+        }
+        "project is no longer closed; create a new preview" => {
+            format!(
+                "  {} {}  跳过：项目已不再处于关闭状态，请重新预览\n",
+                style.warn("⊘"),
+                plan.slug
+            )
         }
         "project is no longer verified open; skipped" => {
             format!(

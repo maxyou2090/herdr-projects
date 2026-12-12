@@ -44,10 +44,11 @@ pub struct Options {
     /// Print the plan without writing. Requires a profile (or --retry).
     #[arg(long)]
     preview: bool,
-    /// Return a read-only JSON preview for one project and an explicit reopen choice.
+    /// Return a read-only JSON preview for --project SLUG... or --all-projects
+    /// and an explicit reopen choice.
     #[arg(
         long,
-        requires_all = ["preview", "profile", "projects"],
+        requires_all = ["preview", "profile"],
         conflicts_with_all = ["yes", "retry", "release"]
     )]
     preview_json: bool,
@@ -64,7 +65,7 @@ pub struct Options {
     #[arg(
         long,
         value_name = "TOKEN",
-        requires_all = ["yes", "profile", "projects"],
+        requires_all = ["yes", "profile"],
         conflicts_with_all = ["preview", "retry", "release"]
     )]
     expect_plan: Option<String>,
@@ -199,6 +200,11 @@ pub(crate) struct ProjectPlan {
     /// defaults only, no opening is verified or required when applied.
     #[serde(default)]
     pub(crate) unopened: bool,
+    /// Captured for an explicitly named closed project: defaults may be
+    /// updated while strictly preserving close intent (never opens or reopens
+    /// panes or Spaces).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) closed: bool,
     pub(crate) defaults: Vec<DefaultEdit>,
     pub(crate) items: Vec<Item>,
     pub(crate) result: String,
@@ -524,6 +530,7 @@ fn defaults_only_plan(
         dir: project.canonical_dir(),
         socket: String::new(),
         unopened: true,
+        closed: false,
         defaults: default_edits(config, &safety, &settings, profile, scope, &project.slug),
         items: Vec::new(),
         result: String::new(),
@@ -540,7 +547,7 @@ fn inspect(
     herdr: &Core,
     agents: &[Agent],
     panes: &[core::Pane],
-    plan_mode: SnapshotMode,
+    plan_mode: SnapshotMode<'_>,
     reopen: bool,
 ) -> Result<Option<ProjectPlan>> {
     let mut agents: Vec<_> = agents.iter().filter(|a| a.reporting()).cloned().collect();
@@ -718,6 +725,7 @@ fn inspect(
         dir: project.canonical_dir(),
         socket: core::session_key(&record.socket),
         unopened: false,
+        closed: false,
         defaults,
         items,
         result: String::new(),
@@ -788,15 +796,15 @@ fn managed_mode_conflict(args: &[String]) -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum SnapshotMode {
+enum SnapshotMode<'a> {
     Legacy { preview: bool },
     AppPreview,
-    AppConfirmed,
+    AppConfirmed { locked: &'a BTreeSet<String> },
 }
 
-impl SnapshotMode {
+impl SnapshotMode<'_> {
     fn is_app(self) -> bool {
-        matches!(self, Self::AppPreview | Self::AppConfirmed)
+        matches!(self, Self::AppPreview | Self::AppConfirmed { .. })
     }
 }
 
@@ -805,23 +813,18 @@ fn snapshot(
     config: &Config,
     profile: &Profile,
     scope: Scope,
-    only: &[String],
-    all_projects: bool,
+    slugs: &[String],
+    include_unopened: bool,
+    allow_closed_defaults: bool,
     reopen: bool,
-    mode: SnapshotMode,
+    mode: SnapshotMode<'_>,
 ) -> Result<Job> {
-    let include_unopened = all_projects || !only.is_empty();
-    let slugs = if only.is_empty() {
-        project::list_slugs(&ctx.root)
-    } else {
-        only.to_vec()
-    };
     let mut views = BTreeMap::new();
     let mut projects = Vec::new();
     let mut unavailable = BTreeSet::new();
     let mut closed_projects = Vec::new();
     for slug in slugs {
-        let project = Project::load(&ctx.root, &slug)?;
+        let project = Project::load(&ctx.root, slug)?;
         let gate = match mode {
             SnapshotMode::Legacy { preview: false } => {
                 project.try_terminal_transition(false).map(Some)
@@ -829,34 +832,58 @@ fn snapshot(
             SnapshotMode::Legacy { preview: true } | SnapshotMode::AppPreview => {
                 project.try_read_terminal_transition()
             }
-            // The caller holds the exclusive transition lock for this project.
-            SnapshotMode::AppConfirmed => Ok(None),
+            // The caller holds the exclusive transition lock for every slug in
+            // `locked`. Other slugs (e.g. skipped closed projects under
+            // --all-projects) are observed read-only so stale plans still fail.
+            SnapshotMode::AppConfirmed { locked } => {
+                if locked.contains(slug) {
+                    Ok(None)
+                } else {
+                    project.try_read_terminal_transition()
+                }
+            }
         };
         let _gate = match gate {
             Ok(gate) => gate,
             Err(error) => {
                 unavailable.insert(snapshot_error(
-                    mode, &slug, "cannot observe project transition", format_args!("{error:#}"),
+                    mode, slug, "cannot observe project transition", format_args!("{error:#}"),
                 ));
                 continue;
             }
         };
-        match crate::lifecycle::launch_paused(&project) {
-            Ok(false) => {}
-            Ok(true) => {
-                closed_projects.push(slug);
-                continue;
-            }
+        let closed = match crate::lifecycle::launch_paused(&project) {
+            Ok(closed) => closed,
             Err(error) => {
                 unavailable.insert(snapshot_error(
-                    mode, &slug, "could not verify project close intent",
+                    mode, slug, "could not verify project close intent",
                     format_args!("could not verify project close intent: {error:#}"),
                 ));
                 continue;
             }
+        };
+        if closed && !allow_closed_defaults {
+            closed_projects.push(slug.clone());
+            continue;
         }
         if mode.is_app() && paused(&project) {
             unavailable.insert(format!("{slug}: another profile switch has an unfinished transition here"));
+            continue;
+        }
+        if closed {
+            // Explicitly named closed projects can update saved defaults while
+            // preserving close intent and never inspecting or reopening panes.
+            match defaults_only_plan(ctx, config, profile, scope, &project) {
+                Ok(mut plan) => {
+                    plan.closed = true;
+                    projects.push(plan);
+                }
+                Err(err) => {
+                    unavailable.insert(snapshot_error(
+                        mode, slug, "cannot read saved defaults", format_args!("{err:#}"),
+                    ));
+                }
+            }
             continue;
         }
         let record = project.coordinator().unwrap_or_else(|| Coordinator {
@@ -878,7 +905,7 @@ fn snapshot(
                     Ok(None) => None,
                     Err(err) => {
                         unavailable.insert(snapshot_error(
-                            mode, &slug, "cannot read the project switch plan", format_args!("{err:#}"),
+                            mode, slug, "cannot read the project switch plan", format_args!("{err:#}"),
                         ));
                         continue;
                     }
@@ -893,7 +920,7 @@ fn snapshot(
                         Ok(plan) => projects.push(plan),
                         Err(err) => {
                             unavailable.insert(snapshot_error(
-                                mode, &slug, "cannot read saved defaults", format_args!("{err:#}"),
+                                mode, slug, "cannot read saved defaults", format_args!("{err:#}"),
                             ));
                         }
                     },
@@ -908,13 +935,13 @@ fn snapshot(
                     Ok(plan) => projects.push(plan),
                     Err(err) => {
                         unavailable.insert(snapshot_error(
-                            mode, &slug, "cannot read saved defaults", format_args!("{err:#}"),
+                            mode, slug, "cannot read saved defaults", format_args!("{err:#}"),
                         ));
                     }
                 }
             }
             Err(err) => {
-                unavailable.insert(snapshot_error(mode, &slug, "cannot list live panes", err));
+                unavailable.insert(snapshot_error(mode, slug, "cannot list live panes", err));
             }
         }
     }
@@ -934,7 +961,7 @@ fn snapshot(
 }
 
 fn snapshot_error(
-    mode: SnapshotMode,
+    mode: SnapshotMode<'_>,
     slug: &str,
     description: &str,
     error: impl std::fmt::Display,
@@ -952,7 +979,21 @@ fn retry_exclusions(ctx: &Ctx, job: &Job) -> BTreeMap<String, String> {
         .iter()
         .filter_map(|plan| {
             let project = Project::load(&ctx.root, &plan.slug).ok()?;
-            close_exclusion(&project).map(|reason| (plan.slug.clone(), reason))
+            if plan.closed {
+                match crate::lifecycle::launch_paused(&project) {
+                    Ok(true) => None,
+                    Ok(false) => Some((
+                        plan.slug.clone(),
+                        "project is no longer closed; create a new preview".into(),
+                    )),
+                    Err(error) => Some((
+                        plan.slug.clone(),
+                        format!("could not verify project close intent: {error:#}"),
+                    )),
+                }
+            } else {
+                close_exclusion(&project).map(|reason| (plan.slug.clone(), reason))
+            }
         })
         .collect()
 }
@@ -1739,7 +1780,7 @@ fn apply(
     profile: &Profile,
     old_jobs: &[Job],
     exclusions: &BTreeMap<String, String>,
-    mut confirmed: Option<ConfirmedProject>,
+    mut confirmed: Option<BTreeMap<String, ConfirmedProject>>,
 ) -> Result<bool> {
     if job.released {
         bail!("this plan was released; create a new preview for any further switches");
@@ -1747,8 +1788,9 @@ fn apply(
     let mut partial = !job.unavailable.is_empty();
     for p in 0..job.projects.len() {
         let plan = job.projects[p].clone();
-        let confirmed_here = confirmed.is_some();
-        let (project, _gate, record_lock) = match confirmed.take() {
+        let confirmed_project = confirmed.as_mut().and_then(|map| map.remove(&plan.slug));
+        let confirmed_here = confirmed_project.is_some();
+        let (project, _gate, record_lock) = match confirmed_project {
             Some(ConfirmedProject { project, transition, records }) => {
                 (project, transition, Some(records))
             }
@@ -1775,7 +1817,16 @@ fn apply(
             }
         };
         let pending = fs::read_to_string(marker(&project));
-        if let Some(reason) = close_exclusion(&project).or_else(|| exclusions.get(&plan.slug).cloned()) {
+        let close_block = if plan.closed {
+            match crate::lifecycle::launch_paused(&project) {
+                Ok(true) => exclusions.get(&plan.slug).cloned(),
+                Ok(false) => Some("project is no longer closed; create a new preview".into()),
+                Err(error) => Some(format!("could not verify project close intent: {error:#}")),
+            }
+        } else {
+            close_exclusion(&project).or_else(|| exclusions.get(&plan.slug).cloned())
+        };
+        if let Some(reason) = close_block {
             if pending.as_deref().ok() == Some(job.id.as_str()) {
                 for item in &mut job.projects[p].items {
                     if item.phase.in_transition() {
@@ -1901,7 +1952,7 @@ fn apply(
             }
         }
         save(ctx, job)?;
-        if job.reopen {
+        if job.reopen && !plan.closed {
             let work = plan.items.iter().any(|item| {
                 item.source_issue.is_empty()
                     && (item.phase == Phase::Pending || item.phase.in_transition())
@@ -2034,10 +2085,12 @@ pub(crate) fn retryable(job: &Job, exclusions: &BTreeMap<String, String>) -> boo
                 || plan.result.starts_with("defaults pending:")
                 || plan.result.contains("retry this plan")
                 || plan.result == "another profile switch has an unfinished transition here"
-                || (job.reopen && plan.items.iter().any(|item| {
-                    item.source_issue.is_empty()
-                        && (item.phase == Phase::Pending || item.phase.in_transition())
-                })))
+                || (job.reopen
+                    && !plan.closed
+                    && plan.items.iter().any(|item| {
+                        item.source_issue.is_empty()
+                            && (item.phase == Phase::Pending || item.phase.in_transition())
+                    })))
     })
 }
 
@@ -2074,6 +2127,7 @@ fn recorded_partial(job: &Job, exclusions: &BTreeMap<String, String>) -> bool {
             exclusions.contains_key(&plan.slug)
                 || !defaults_complete
                 || (job.reopen
+                    && !plan.closed
                     && plan.items.iter().any(|item| {
                         matches!(item.phase, Phase::Missing | Phase::Released)
                             || item.incomplete()
@@ -2093,7 +2147,7 @@ fn verify(ctx: &Ctx, id: &str) -> Result<()> {
     let mut changed = false;
     if job.reopen && !job.released {
         for plan in &mut job.projects {
-            if exclusions.contains_key(&plan.slug) {
+            if exclusions.contains_key(&plan.slug) || plan.closed {
                 continue;
             }
             let Ok(project) = Project::load(&ctx.root, &plan.slug) else {
@@ -2261,13 +2315,20 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
         };
         let profile = resolve_profile(ctx, &config, &profile_name)?;
         let explicit_selection = all_projects || !selected_projects.is_empty();
+        let slugs = if selected_projects.is_empty() {
+            project::list_slugs(&ctx.root)
+        } else {
+            selected_projects.clone()
+        };
+        let allow_closed_defaults = !all_projects && !selected_projects.is_empty();
         let mut job = snapshot(
             ctx,
             &config,
             &profile,
             scope,
-            &selected_projects,
-            all_projects,
+            &slugs,
+            explicit_selection,
+            allow_closed_defaults,
             options.reopen,
             SnapshotMode::Legacy { preview: options.preview },
         )?;
@@ -2282,7 +2343,9 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
     };
 
     // Step 3: Single-pass plan preview (never printed twice).
-    let show_reopen_targets = job.reopen || (!is_retry && interactive && !options.no_reopen);
+    let all_closed = !job.projects.is_empty() && job.projects.iter().all(|p| p.closed);
+    let show_reopen_targets = (job.reopen && !all_closed)
+        || (!is_retry && interactive && !options.no_reopen && !all_closed);
     show_with_exclusions(&job, &exclusions, show_reopen_targets, profile.on_request());
     if options.preview {
         return Ok(());
@@ -2320,8 +2383,13 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
             .iter()
             .filter(|p| !exclusions.contains_key(&p.slug))
             .count();
+        let closed_kept = job
+            .projects
+            .iter()
+            .filter(|p| p.closed && !exclusions.contains_key(&p.slug))
+            .count();
         let effective_reopen = if job.reopen { reopenable } else { 0 };
-        match switch_ui::confirm_apply(active_projects, effective_reopen)? {
+        match switch_ui::confirm_apply(active_projects, effective_reopen, closed_kept)? {
             Some(true) => {}
             _ => {
                 println!("已取消。");
@@ -2342,11 +2410,20 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
     execute(ctx, job, &profile, &exclusions, None)
 }
 
+fn resolve_app_slugs(ctx: &Ctx, options: &Options) -> Result<Vec<String>> {
+    if options.all_projects {
+        return Ok(project::list_slugs(&ctx.root));
+    }
+    validate_projects(ctx, &options.projects)?;
+    let normalized: BTreeSet<String> = options.projects.iter().cloned().collect();
+    Ok(normalized.into_iter().collect())
+}
+
 fn app_snapshot(
     ctx: &Ctx,
     options: &Options,
-    project: &Project,
-    mode: SnapshotMode,
+    resolved_slugs: &[String],
+    mode: SnapshotMode<'_>,
 ) -> Result<(Job, Profile, String)> {
     let config = profiles::load(&ctx.config_dir)
         .map_err(|_| anyhow::anyhow!("could not load model profile configuration"))?;
@@ -2357,25 +2434,34 @@ fn app_snapshot(
         &config,
         &profile,
         options.scope.unwrap_or(Scope::Both),
-        &options.projects,
-        false,
+        resolved_slugs,
+        true,
+        !options.all_projects,
         options.reopen,
         mode,
     )?;
     job.non_interactive = true;
 
-    // Job IDs are generated anew for each command. The token commits only to
-    // the request and what was observed, including pane identity and decisions.
-    let dir = project.canonical_dir();
-    #[cfg(unix)]
-    let dir = {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = fs::metadata(&dir)?;
-        (dir, metadata.dev(), metadata.ino())
-    };
+    // Job IDs are generated anew for each command. The token commits to the
+    // resolved target project set and directory identities, profile, scope,
+    // reopen choice, close intent, defaults edits, and live pane snapshot.
+    let mut project_identities = Vec::with_capacity(resolved_slugs.len());
+    for slug in resolved_slugs {
+        let project = Project::load(&ctx.root, slug)?;
+        let dir = project.canonical_dir();
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = fs::metadata(&dir)?;
+            (slug.clone(), dir, metadata.dev(), metadata.ino())
+        };
+        #[cfg(not(unix))]
+        let identity = (slug.clone(), dir);
+        project_identities.push(identity);
+    }
     let digest = hash((
-        &project.slug,
-        dir,
+        options.all_projects,
+        &project_identities,
         &job.profile,
         &job.fingerprint,
         profile.builtin,
@@ -2385,39 +2471,55 @@ fn app_snapshot(
         &job.unavailable,
         &job.closed_projects,
     ))?;
-    Ok((job, profile, format!("hp-plan-v1-{digest}")))
+    Ok((job, profile, format!("hp-plan-v2-{digest}")))
 }
 
 fn run_app(ctx: &Ctx, options: &Options) -> Result<()> {
-    let [slug] = options.projects.as_slice() else {
-        bail!("--preview-json and --expect-plan require exactly one --project");
-    };
+    if options.projects.is_empty() && !options.all_projects {
+        bail!("--preview-json and --expect-plan require --project <slug> or --all-projects");
+    }
     if !options.reopen && !options.no_reopen {
         bail!("--preview-json and --expect-plan require --reopen or --no-reopen");
     }
     let exclusions = BTreeMap::new();
-    let preview_project = || Project::load(&ctx.root, slug);
     let render = |job: &Job, profile: &Profile| {
+        let all_closed = !job.projects.is_empty() && job.projects.iter().all(|p| p.closed);
+        let has_closed = job.projects.iter().any(|p| p.closed);
         let mut text = switch_ui::render_plan_to_string(
-            job, &exclusions, job.reopen, profile.on_request(), switch_ui::Style::plain(),
+            job,
+            &exclusions,
+            job.reopen && !all_closed,
+            profile.on_request(),
+            switch_ui::Style::plain(),
         );
-        if job.reopen {
-            text.push_str("操作：更新默认配置并重开计划中的可重开窗格。\n");
+        if job.projects.is_empty() {
+            text.push_str("操作：当前没有可执行切换的项目。\n");
+        } else if job.reopen {
+            if all_closed {
+                text.push_str("操作：仅更新默认配置；已关闭项目已跳过重开并保持关闭状态。\n");
+            } else if has_closed {
+                text.push_str("操作：更新默认配置并重开计划中的可重开窗格；已关闭项目已跳过重开并保持关闭状态。\n");
+            } else {
+                text.push_str("操作：更新默认配置并重开计划中的可重开窗格。\n");
+            }
+        } else if has_closed {
+            text.push_str("操作：仅更新默认配置；已关闭项目保持关闭状态，不打开或重开任何窗格。\n");
         }
         text
     };
     if options.preview_json {
+        let resolved_slugs = resolve_app_slugs(ctx, options)?;
         let (job, profile, plan_token) =
-            app_snapshot(ctx, options, &preview_project()?, SnapshotMode::AppPreview)?;
+            app_snapshot(ctx, options, &resolved_slugs, SnapshotMode::AppPreview)?;
         println!("{}", serde_json::json!({ "plan_token": plan_token, "text": render(&job, &profile) }));
         return Ok(());
     }
 
     let stale = "profile switch plan changed; run --preview --preview-json and confirm again";
     let expected = options.expect_plan.as_deref().context("a plan token is required")?;
-    let project = preview_project().map_err(|_| anyhow::anyhow!(stale))?;
+    let preview_slugs = resolve_app_slugs(ctx, options).map_err(|_| anyhow::anyhow!(stale))?;
     // Reject an already-stale request before opening any write-side locks.
-    let (preview, _, token) = app_snapshot(ctx, options, &project, SnapshotMode::AppPreview)
+    let (preview, _, token) = app_snapshot(ctx, options, &preview_slugs, SnapshotMode::AppPreview)
         .map_err(|_| anyhow::anyhow!(stale))?;
     if token != expected {
         bail!("{stale}");
@@ -2427,18 +2529,43 @@ fn run_app(ctx: &Ctx, options: &Options) -> Result<()> {
     }
 
     let _lock = job_lock(ctx)?;
-    let transition = acquire_gate(&project)
-        .context("could not lock the project for confirmation; preview again")?;
-    let records = project.lock()
-        .context("could not lock the project records for confirmation; preview again")?;
-    let (job, profile, token) = app_snapshot(ctx, options, &project, SnapshotMode::AppConfirmed)
-        .map_err(|_| anyhow::anyhow!(stale))?;
-    if token != expected {
+    let confirmed_slugs = resolve_app_slugs(ctx, options).map_err(|_| anyhow::anyhow!(stale))?;
+    if confirmed_slugs != preview_slugs {
+        bail!("{stale}");
+    }
+    let mut confirmed = BTreeMap::new();
+    let mut locked = BTreeSet::new();
+    for plan in &preview.projects {
+        let project = Project::load(&ctx.root, &plan.slug).map_err(|_| anyhow::anyhow!(stale))?;
+        let transition = acquire_gate(&project)
+            .context("could not lock the project for confirmation; preview again")?;
+        let records = project
+            .lock()
+            .context("could not lock the project records for confirmation; preview again")?;
+        locked.insert(plan.slug.clone());
+        confirmed.insert(
+            plan.slug.clone(),
+            ConfirmedProject {
+                project,
+                transition,
+                records,
+            },
+        );
+    }
+    let (job, profile, token) = app_snapshot(
+        ctx,
+        options,
+        &confirmed_slugs,
+        SnapshotMode::AppConfirmed { locked: &locked },
+    )
+    .map_err(|_| anyhow::anyhow!(stale))?;
+    if token != expected
+        || (options.all_projects && project::list_slugs(&ctx.root) != confirmed_slugs)
+    {
         bail!("{stale}");
     }
 
     print!("{}", render(&job, &profile));
-    let confirmed = ConfirmedProject { project, transition, records };
     execute(ctx, job, &profile, &exclusions, Some(confirmed))
 }
 
@@ -2447,7 +2574,7 @@ fn execute(
     mut job: Job,
     profile: &Profile,
     exclusions: &BTreeMap<String, String>,
-    confirmed: Option<ConfirmedProject>,
+    confirmed: Option<BTreeMap<String, ConfirmedProject>>,
 ) -> Result<()> {
     let old_jobs: Vec<_> = archived(ctx)
         .into_iter()
