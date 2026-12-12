@@ -8,6 +8,7 @@ use anyhow::{Result, bail};
 
 use crate::core::{Core, Pane};
 use crate::paths::Ctx;
+use crate::profiles;
 use crate::project::{self, Project};
 use crate::thread::{self, Group};
 use crate::threads::{self, Row};
@@ -337,8 +338,37 @@ fn coordinator_waiting_since(root: &Path, socket: &str, agents: &[crate::core::A
     record.waiting().then_some(record.reported_at)
 }
 
-/// Structured JSON summary for `hp overview --json`: projects, threads,
-/// thread group counts, unhandled inbox items, and lanes. Read-only.
+/// A saved default and its display metadata from the profile registry.
+/// The allow-list governs launches, while this view describes the saved name
+/// even if a launch would be refused.
+fn model_profile_json(config: Option<&profiles::Config>, name: &str) -> serde_json::Value {
+    // PROJECT.md can be edited directly. Only expose strings shaped like
+    // profile names, including names absent from the registry.
+    let name = if profiles::validate_name(name).is_ok() { name } else { "" };
+    let mut value = serde_json::json!({ "profile": name });
+    if let Some(profile) = config.and_then(|config| config.get(name)) {
+        let entry = profile.entry;
+        value["harness"] = serde_json::json!(entry.agent);
+        // A model id may include a provider prefix. Exclude explicit paths
+        // and URLs even if they pass launch argument validation.
+        if !entry.model.is_empty()
+            && !entry.model.starts_with('/')
+            && !entry.model.starts_with("file:")
+            && !entry.model.contains("://")
+            && !entry.model.split('/').any(|part| matches!(part, "." | ".."))
+        {
+            value["model"] = serde_json::json!(entry.model);
+        }
+        if !entry.effort.is_empty() {
+            value["effort"] = serde_json::json!(entry.effort);
+        }
+    }
+    value
+}
+
+/// Structured JSON summary for `hp overview --json`: projects, saved model
+/// defaults, threads, thread group counts, unhandled inbox items, and lanes.
+/// Read-only.
 pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_json::Value> {
     json_value_with_replies(ctx, slugs, needs_you, None)
 }
@@ -351,6 +381,7 @@ fn json_value_with_replies(
 ) -> Result<serde_json::Value> {
     let mut sessions = threads::SessionCache::new();
     let mut projects_json = Vec::new();
+    let profile_config = profiles::load(&ctx.config_dir).ok();
     for slug in slugs {
         let project = Project::load(&ctx.root, slug)?;
         let view = sessions.for_project(ctx, &project);
@@ -450,10 +481,15 @@ fn json_value_with_replies(
             .collect();
 
         let memory = project::memory_stats(&project);
+        let settings = project.read_project_md().ok().map(|(settings, _)| settings);
+        let name = settings
+            .as_ref()
+            .map(|settings| project::display_name(&settings.name, slug))
+            .unwrap_or_else(|| project::humanize(slug));
 
         let mut entry = serde_json::json!({
             "slug": project.slug,
-            "name": project.display_name(),
+            "name": name,
             "folder": project.dir().to_string_lossy(),
             "lanes": lanes_json,
             "threads": threads_json,
@@ -468,6 +504,12 @@ fn json_value_with_replies(
                 "topic_bytes": memory.topic_bytes,
             },
         });
+        if let Some(settings) = settings {
+            entry["model_profiles"] = serde_json::json!({
+                "coordinator": model_profile_json(profile_config.as_ref(), &settings.coordinator_profile),
+                "thread": model_profile_json(profile_config.as_ref(), &settings.thread_profile),
+            });
+        }
         if let Some(replies) = replies.as_deref_mut() {
             let preview = view.and_then(|view| latest_coordinator_reply(ctx, &project, view, replies));
             entry["latest_coordinator_reply"] = serde_json::to_value(preview)?;
