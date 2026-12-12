@@ -14,6 +14,7 @@ pub const QUIET_SECS: i64 = 300;
 /// The token every report writes naming the project a pane belongs to. It is
 /// what tells one project's lanes from another's (`lanes::resolve`).
 pub const PROJECT_TOKEN: &str = "hp_project";
+pub(crate) const DISPLAY_TOKEN: &str = "hp_display";
 
 /// The `hp_role` value a coordinator's own pane carries (t-0225). A fresh tab
 /// shows a clean title (an arbitrary word), which no pattern can tell from a
@@ -23,6 +24,9 @@ pub const PROJECT_TOKEN: &str = "hp_project";
 /// The ticker rewrites it on every coordinator pane (`report_pane`), so panes
 /// opened before t-0225 claim it too within one tick.
 pub const COORDINATOR_ROLE: &str = "coordinator";
+
+/// Identifies a thread's shell while it is waiting for the agent to start.
+pub(crate) const THREAD_ROLE: &str = "thread";
 
 /// Marks `pane` as a coordinator's (`hp_role = coordinator`). Called by `open`
 /// inside the project lock, between the tab's creation and the record write —
@@ -297,7 +301,7 @@ pub fn report_pane(herdr: &Core, pane: &str, display: &str, slug: &str, lane: Op
     }
     let mut pairs: Vec<(String, String)> = vec![
         (PROJECT_TOKEN.into(), slug.to_string()),
-        ("hp_display".into(), display.to_string()),
+        (DISPLAY_TOKEN.into(), display.to_string()),
     ];
     if let Some(lane) = lane.filter(|lane| !lane.is_empty()) {
         pairs.push((crate::lanes::TOKEN.to_string(), lane.to_string()));
@@ -321,7 +325,7 @@ pub fn report_pane_unless(herdr: &Core, pane: &str, display: &str, slug: &str, l
     };
     let says = |key: &str, value: &str| tokens.get(key).is_some_and(|current| current == value);
     let same = says(PROJECT_TOKEN, slug)
-        && says("hp_display", display)
+        && says(DISPLAY_TOKEN, display)
         // A lane only matters when it is claimed: `report_pane` never clears one.
         && lane.is_none_or(|lane| says(crate::lanes::TOKEN, lane))
         && role.is_none_or(|role| says(crate::core::L_ROLE, role));
@@ -337,7 +341,7 @@ pub fn clear_pane(herdr: &Core, pane: &str) {
     if pane.is_empty() {
         return;
     }
-    let _ = herdr.clear_labels(pane, &[PROJECT_TOKEN, "hp_display", crate::lanes::TOKEN, crate::core::L_ROLE]);
+    let _ = herdr.clear_labels(pane, &[PROJECT_TOKEN, DISPLAY_TOKEN, crate::lanes::TOKEN, crate::core::L_ROLE]);
 }
 
 #[cfg(test)]

@@ -1340,6 +1340,12 @@ impl<'a> Core<'a> {
     /// thread's id (`labels::thread_tab_label`) — so the core label and the
     /// app's tab agree.
     pub fn workspace_create(&self, cwd: &Path, label: &str, tab_label: &str) -> Result<Created, CoreError> {
+        self.workspace_create_with_labels(cwd, label, tab_label, &[])
+    }
+
+    /// Adds the caller's labels to the first layout-label write. The app
+    /// publishes the layout before it returns the terminal address.
+    pub(crate) fn workspace_create_with_labels(&self, cwd: &Path, label: &str, tab_label: &str, labels: &[(&str, &str)]) -> Result<Created, CoreError> {
         let dir = cwd.to_string_lossy().into_owned();
         // A person who works in the Herdr app sees the project as a real Space
         // and shared `tb...` tab in herdr-core's layout document, with an
@@ -1350,15 +1356,14 @@ impl<'a> Core<'a> {
             && let Some(placed) = crate::app::space_new_with_tab(self.runner, label, &dir, tab_label)
         {
             view::forget();
-            self.label(
-                &placed.terminal,
-                &[
-                    (L_WS, placed.space.as_str()),
-                    (L_WS_LABEL, label),
-                    (L_TAB, placed.tab.as_str()),
-                    (L_TAB_LABEL, tab_label),
-                ],
-            )?;
+            let mut pairs = vec![
+                (L_WS, placed.space.as_str()),
+                (L_WS_LABEL, label),
+                (L_TAB, placed.tab.as_str()),
+                (L_TAB_LABEL, tab_label),
+            ];
+            pairs.extend_from_slice(labels);
+            self.label(&placed.terminal, &pairs)?;
             return Ok(Created {
                 workspace_id: placed.space,
                 tab_id: placed.tab,
@@ -1368,17 +1373,18 @@ impl<'a> Core<'a> {
         let ws = self.next_id("hpw", label)?;
         let tab = format!("{ws}-t");
         let name = self.next_name(label)?;
-        let argv: Vec<String> = Vec::new();
-        let term = self.start(
-            &name,
-            cwd,
-            &[(L_WS, ws.as_str()), (L_WS_LABEL, label), (L_TAB, tab.as_str()), (L_TAB_LABEL, tab_label)],
-            &argv,
-        )?;
+        let mut pairs = vec![(L_WS, ws.as_str()), (L_WS_LABEL, label), (L_TAB, tab.as_str()), (L_TAB_LABEL, tab_label)];
+        pairs.extend_from_slice(labels);
+        let term = self.start(&name, cwd, &pairs, &[])?;
         Ok(self.created(&term))
     }
 
     pub fn tab_create(&self, workspace: &str, cwd: &Path, label: &str) -> Result<Created, CoreError> {
+        self.tab_create_with_labels(workspace, cwd, label, &[])
+    }
+
+    /// Adds the caller's labels to the first layout-label write, as for a new Space.
+    pub(crate) fn tab_create_with_labels(&self, workspace: &str, cwd: &Path, label: &str, labels: &[(&str, &str)]) -> Result<Created, CoreError> {
         // The Space's own name, as the other terminals of it carry it: every
         // terminal has to say it, or `workspace_list` reads the Space under an
         // empty label as soon as it lists one of ours first (t-0062).
@@ -1404,6 +1410,7 @@ impl<'a> Core<'a> {
             if !ws_label.is_empty() {
                 pairs.push((L_WS_LABEL, ws_label.as_str()));
             }
+            pairs.extend_from_slice(labels);
             self.label(&placed.terminal, &pairs)?;
             return Ok(Created {
                 workspace_id: placed.space,
@@ -1413,12 +1420,9 @@ impl<'a> Core<'a> {
         }
         let tab = format!("{}-{}", workspace, suffix());
         let name = self.next_name(label)?;
-        let term = self.start(
-            &name,
-            cwd,
-            &[(L_WS, workspace), (L_WS_LABEL, &ws_label), (L_TAB, tab.as_str()), (L_TAB_LABEL, label)],
-            &Vec::new(),
-        )?;
+        let mut pairs = vec![(L_WS, workspace), (L_WS_LABEL, ws_label.as_str()), (L_TAB, tab.as_str()), (L_TAB_LABEL, label)];
+        pairs.extend_from_slice(labels);
+        let term = self.start(&name, cwd, &pairs, &[])?;
         Ok(self.created(&term))
     }
 
@@ -1454,6 +1458,7 @@ impl<'a> Core<'a> {
     /// Marks a pane as the one working in the worktree at `path`: the label the
     /// cleanup reads to know which worktree that pane, and not another one in the
     /// same Space, is standing in (`Core::worktree_remove`).
+    #[cfg(test)]
     pub fn worktree_mark(&self, pane: &str, path: &str) -> Result<(), CoreError> {
         self.label(pane, &[(L_WORKTREE, path)])
     }

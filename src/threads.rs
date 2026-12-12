@@ -401,20 +401,12 @@ fn place_and_brief(ctx: &Ctx, project: &Project, view: &SessionView, id: &str, r
             let folder = std::path::PathBuf::from(&path);
             // The worktree's own fields recorded with the placement, so a command
             // killed midway still leaves a record `thread restart` can act on.
-            let placed = place_thread(project, view, &record, &folder, |t| {
+            place_thread(project, view, &record, &folder, |t| {
                 t.origin = origin;
                 t.base = base;
                 t.branch = branch;
-                t.worktree_path = path.clone();
-            })?;
-            // Which worktree this pane stands in: what the cleanup reads to
-            // remove this one and no other in the same Space. Marked outside the
-            // placement's lock, which is safe: the record already names the pane,
-            // so nothing judges that Space empty in between.
-            if let Err(error) = view.herdr.worktree_mark(&placed.pane_id, &path) {
-                eprintln!("warning: could not mark pane {} as worktree {path} ({error})", placed.pane_id);
-            }
-            placed
+                t.worktree_path = path;
+            })?
         }
         Kind::Local | Kind::Checkout => place_tab(project, view, &record)?,
         Kind::Adopted => bail!("an adopted thread is not placed by the binary"),
@@ -567,11 +559,23 @@ fn thread_folder(project: &Project, record: &Thread) -> Result<std::path::PathBu
 fn place(project: &Project, view: &SessionView, record: &Thread, folder: &Path) -> Result<crate::core::Created> {
     let tab = crate::labels::thread_tab_label(&record.id);
     let label = crate::labels::threads_space_label(&project.display_name());
+    let display = crate::labels::thread_display(record);
+    // The sidebar reads layout and worker identity from separate sources. Put
+    // all hp labels on the shell together, before any record or agent setup.
+    let mut labels = vec![
+        (crate::labels::PROJECT_TOKEN, project.slug.as_str()),
+        (crate::labels::DISPLAY_TOKEN, display.as_str()),
+        (crate::core::L_ROLE, crate::labels::THREAD_ROLE),
+    ];
+    let cwd = folder.to_string_lossy();
+    if record.kind == Kind::Worktree {
+        labels.push((crate::core::L_WORKTREE, cwd.as_ref()));
+    }
     let listed = view.herdr.workspace_list().unwrap_or_default();
     if let Some(space) = threads_space(project, &listed, &view.panes, &view.agents, Some(record)) {
-        return Ok(view.herdr.tab_create(&space, folder, &tab)?);
+        return Ok(view.herdr.tab_create_with_labels(&space, folder, &tab, &labels)?);
     }
-    Ok(view.herdr.workspace_create(folder, &label, &tab)?)
+    Ok(view.herdr.workspace_create_with_labels(folder, &label, &tab, &labels)?)
 }
 
 /// Places a thread's tab and writes where it landed, all under the project
@@ -586,9 +590,7 @@ fn place_thread(project: &Project, view: &SessionView, record: &Thread, folder: 
     let _lock = project.lock()?;
     let created = place(project, view, record, folder)?;
     thread::update_locked(project, &record.id, before_finish)?;
-    let placed = finish_place(project, view, &record.id, &created, folder)?;
-    report_thread_tokens(&view.herdr, &placed, &project.slug);
-    Ok(placed)
+    finish_place(project, view, &record.id, &created, folder)
 }
 
 /// Records where a placement ended, so the ticker, a restart and a resolve all
@@ -763,10 +765,7 @@ pub fn restart(ctx: &Ctx, slug: &str, id: &str, profile: Option<&str>) -> Result
                     if !folder.is_dir() {
                         bail!("{}: its worktree {} is not there any more", record.id, folder.display());
                     }
-                    let placed = place_thread(&project, &view, &record, &folder, |_| {})?;
-                    if let Err(error) = view.herdr.worktree_mark(&placed.pane_id, &record.worktree_path) {
-                        eprintln!("warning: could not mark pane {} as worktree {} ({error})", placed.pane_id, record.worktree_path);
-                    }
+                    place_thread(&project, &view, &record, &folder, |_| {})?;
                 }
                 _ => {
                     place_tab(&project, &view, &record)?;
