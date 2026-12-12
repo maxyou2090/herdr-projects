@@ -35,7 +35,6 @@ impl Style {
         Self { color }
     }
 
-    #[cfg(test)]
     pub(crate) fn plain() -> Self {
         Self { color: false }
     }
@@ -563,6 +562,9 @@ fn friendly_issue(issue: &str) -> &str {
         "target Codex launch has an option without its value" => "Codex 启动选项缺少值",
         "target Codex launch overrides the managed interactive startup" => "Codex 启动选项覆盖了受管交互启动",
         "target Codex launch has a subcommand or startup prompt" => "Codex 启动参数包含子命令或首条提示",
+        "run the switch from a separate Shells pane" => "需从独立 Shells 窗格执行",
+        "running storage domain could not be verified" => "无法核实运行中的存储域",
+        "pane is showing a trust prompt" => "正在显示目录信任提示",
         other => other,
     }
 }
@@ -785,11 +787,7 @@ fn format_plan_item(
             style.warn(&format!("[{}]", friendly_issue(&item.source_issue)))
         );
     }
-    let same_running = item.origin.profile == job.profile
-        && item.origin.kind == job.kind
-        && item.origin.store.is_some()
-        && item.origin.store == item.target_store;
-    if same_running {
+    if item.already_on_target(&job.profile, &job.kind) {
         return format!("{}  {}", style.dim(current), style.dim("[已是目标配置]"));
     }
     let domain_note = if item.origin.kind == job.kind

@@ -603,6 +603,19 @@ impl Project {
         Ok(file)
     }
 
+    /// Observe a transition without creating a lock file on a fresh project.
+    pub(crate) fn try_read_terminal_transition(&self) -> Result<Option<File>> {
+        let file = match File::open(self.state_dir().join("terminal-transition.lock")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        file.try_lock_shared()
+            .with_context(|| format!("{}: another terminal transition is in progress", self.slug))?;
+        self.check_exists()?;
+        Ok(Some(file))
+    }
+
     fn lock_file(&self, name: &str) -> Result<File> {
         let path = self.state_dir().join(name);
         let file = File::options()
