@@ -322,6 +322,21 @@ pub fn needs_you_text(ctx: &Ctx, slugs: &[String]) -> Result<String> {
     Ok(out)
 }
 
+/// Whether this live coordinator reported `Waiting for you` in its own pane
+/// and is not working right now. The report is `hp report`'s, so it has to be
+/// bound to the same socket, pane and terminal: a record from before a restart,
+/// or one left behind by a closed lane, never counts. Only the boolean is
+/// published; the activity text itself stays on disk.
+fn coordinator_waiting(root: &Path, socket: &str, agents: &[crate::core::Agent], live: &crate::coordinator::LivePane) -> bool {
+    if live.pane_id.is_empty() || live.agent_status == "working" {
+        return false;
+    }
+    let Some(agent) = agents.iter().find(|a| a.pane_id == live.pane_id) else {
+        return false;
+    };
+    crate::progress::self_report(root, socket, &live.pane_id, &agent.terminal_id).is_some_and(|r| r.waiting())
+}
+
 /// Structured JSON summary for `hp overview --json`: projects, threads,
 /// thread group counts, unhandled inbox items, and lanes. Read-only.
 pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_json::Value> {
@@ -368,11 +383,11 @@ fn json_value_with_replies(
             reg.lanes
                 .iter()
                 .map(|lane| {
-                    let live_pane = live_coords
-                        .iter()
-                        .find(|c| c.lane == lane.id)
-                        .map(|c| c.pane_id.as_str())
-                        .unwrap_or("");
+                    let live = live_coords.iter().find(|c| c.lane == lane.id);
+                    let live_pane = live.map(|c| c.pane_id.as_str()).unwrap_or("");
+                    let waiting = live.is_some_and(|c| {
+                        view.is_some_and(|v| coordinator_waiting(&ctx.root, &v.socket, &v.agents, c))
+                    });
                     serde_json::json!({
                         "id": lane.id,
                         "name": lane.name,
@@ -380,6 +395,7 @@ fn json_value_with_replies(
                         "status": if lane.is_open() { "open" } else { "closed" },
                         "default": lane.id == reg.default,
                         "coordinator_pane": live_pane,
+                        "coordinator_waiting": waiting,
                     })
                 })
                 .collect()
