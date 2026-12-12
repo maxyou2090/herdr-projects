@@ -14,7 +14,7 @@ use inquire::{Confirm, InquireError, MultiSelect, Select};
 use crate::core::{self, Agent, Core};
 use crate::paths::Ctx;
 use crate::profile_switch::{
-    DefaultEdit, Item, Job, Phase, ProjectPlan, Scope, incomplete, source_can_exit,
+    DefaultEdit, Handoff, Item, Job, NativeResume, Phase, ProjectPlan, Scope, source_can_exit,
 };
 use crate::profiles::Profile;
 use crate::project::{self, Coordinator, Project};
@@ -761,10 +761,11 @@ fn format_plan_item(
         item.origin.profile.as_str()
     };
     if item.phase == Phase::Complete {
-        let status = if incomplete(&item.result) {
-            style.warn("[已重开·交接或续接未完整确认]")
+        let note = format!("[{}]", friendly_item_result(item));
+        let status = if item.incomplete() || item.native_resume() == NativeResume::Pending {
+            style.warn(&note)
         } else {
-            style.ok("[已就绪]")
+            style.ok(&note)
         };
         return format!("{}  {status}", style.accent(&job.profile));
     }
@@ -848,7 +849,12 @@ pub(crate) fn render_outcome_to_string(
     let mut target_panes = 0usize;
     let mut reopened_panes = 0usize;
     let mut already_on_target = 0usize;
-    let mut incomplete_reopens = 0usize;
+    let mut native_confirmed = 0usize;
+    let mut native_pending = 0usize;
+    let mut native_mismatch = 0usize;
+    let mut handoff_delivered = 0usize;
+    let mut handoff_pending = 0usize;
+    let mut can_verify = false;
     let mut skipped_panes = 0usize;
     let mut failed_panes = 0usize;
 
@@ -880,7 +886,18 @@ pub(crate) fn render_outcome_to_string(
                         already_on_target += 1;
                     } else {
                         reopened_panes += 1;
-                        incomplete_reopens += usize::from(incomplete(&item.result));
+                        match item.native_resume() {
+                            NativeResume::Confirmed => native_confirmed += 1,
+                            NativeResume::Pending => native_pending += 1,
+                            NativeResume::Mismatch => native_mismatch += 1,
+                            NativeResume::NotRequested => {}
+                        }
+                        match item.handoff_status() {
+                            Handoff::Delivered => handoff_delivered += 1,
+                            Handoff::Pending => handoff_pending += 1,
+                            Handoff::NotNeeded => {}
+                        }
+                        can_verify |= item.can_verify_resume(&job.kind);
                     }
                 }
                 out.push_str(&format_item_outcome(
@@ -900,9 +917,6 @@ pub(crate) fn render_outcome_to_string(
         summary.push_str(&format!(
             "，{reopened_panes}/{target_panes} 个窗格已重开"
         ));
-        if incomplete_reopens > 0 {
-            summary.push_str(&format!("，其中 {incomplete_reopens} 个交接或续接未完整确认"));
-        }
         if already_on_target > 0 {
             summary.push_str(&format!("，{already_on_target} 个已是目标配置"));
         }
@@ -914,19 +928,35 @@ pub(crate) fn render_outcome_to_string(
         }
     }
     summary.push('。');
-    if partial {
+    if native_confirmed + native_pending + native_mismatch > 0 {
+        summary.push_str(&format!(
+            "\n原生续接 {native_confirmed} 个已证实，{native_pending} 个待核实，{native_mismatch} 个不符。"
+        ));
+    }
+    if handoff_delivered + handoff_pending > 0 {
+        summary.push_str(&format!(
+            "\n交接 {handoff_delivered} 个已送达，{handoff_pending} 个未确认。"
+        ));
+    }
+    if partial || native_pending > 0 {
         out.push_str(&format!("{}\n", style.warn(&summary)));
-        if crate::profile_switch::retryable(job, exclusions) {
+        if partial && crate::profile_switch::retryable(job, exclusions) {
             out.push_str(&format!(
                 "继续尚未执行的切换步骤：{}\n",
                 style.accent(&format!("hp profile switch --retry {}", job.id))
             ));
         }
-        if incomplete_reopens > 0 {
-            out.push_str("已重开的会话请检查当前记录。重试切换不会补发交接。\n");
+        if handoff_pending > 0 {
+            out.push_str("交接未确认的窗格请检查当前记录。\n");
         }
     } else {
         out.push_str(&format!("{}\n", style.ok(&summary)));
+    }
+    if can_verify && !job.released {
+        out.push_str(&format!(
+            "复核原生续接证据（仅更新 journal）{}\n",
+            style.accent(&format!("hp profile switch --verify {}", job.id))
+        ));
     }
     out
 }
@@ -1050,26 +1080,16 @@ fn format_item_outcome(
 
     match item.phase {
         Phase::Complete => {
-            let note = friendly_item_result(&item.result);
-            if incomplete(&item.result) {
-                format!(
-                    "  {} {}  已切换为 {target_profile}（{note}）\n",
-                    style.warn("⊘"),
-                    pane_label
-                )
-            } else if note.is_empty() {
-                format!(
-                    "  {} {}  已切换为 {target_profile}\n",
-                    style.ok("✓"),
-                    pane_label
-                )
-            } else {
-                format!(
-                    "  {} {}  已切换为 {target_profile}（{note}）\n",
-                    style.ok("✓"),
-                    pane_label
-                )
+            let note = friendly_item_result(item);
+            if item.result == "already runs the target profile and storage domain" {
+                return format!("  {} {}  {note}\n", style.ok("✓"), pane_label);
             }
+            let mark = if item.incomplete() || item.native_resume() == NativeResume::Pending {
+                style.warn("⊘")
+            } else {
+                style.ok("✓")
+            };
+            format!("  {mark} {pane_label}  窗格已切换为 {target_profile}（{note}）\n")
         }
         Phase::Missing => {
             *skipped += 1;
@@ -1120,64 +1140,35 @@ fn friendly_skip_error(error: &str, item: &Item) -> Option<&'static str> {
     }
 }
 
-/// Convert internal `item.result` strings into clean, human-readable Chinese
-/// notes without exposing error-like messages such as
-/// `no compatible native session was saved` on normal cross-harness handoffs.
-fn friendly_item_result(raw: &str) -> String {
-    if raw.is_empty() {
-        return String::new();
+fn friendly_item_result(item: &Item) -> String {
+    let raw = &item.result;
+    if raw == "already runs the target profile and storage domain" {
+        return "已是目标配置，无需重开".into();
     }
-    if raw.contains("already runs the target profile and storage domain") {
-        return "已是目标配置，无需重开".to_string();
-    }
-    let mut notes = Vec::new();
-    if raw.contains("project closed during switch") {
-        notes.push("切换期间项目已关闭".to_string());
-    }
-    if raw.contains("native session rejected or replaced") {
-        notes.push("原会话不可复用，已开启新会话".to_string());
-    } else if raw.contains("native session observed") {
-        notes.push("已复用原会话".to_string());
-    } else if raw.contains("native session unconfirmed") || raw.contains("native reopen requested") {
-        notes.push("已请求续接，尚未确认会话 ID".to_string());
-    }
+
+    let native = match item.native_resume() {
+        NativeResume::Confirmed => "原生续接已证实",
+        NativeResume::Pending => "原生续接待核实",
+        NativeResume::Mismatch => "原生续接与目标会话不符",
+        NativeResume::NotRequested => "未请求原生续接",
+    };
+    let handoff = match item.handoff_status() {
+        Handoff::Delivered => "交接已送达",
+        Handoff::Pending => "交接未确认",
+        Handoff::NotNeeded => "交接不适用",
+    };
+
+    let mut notes = vec![native, handoff];
     if raw.contains("excerpt prepared") {
-        let status = if raw.contains("handoff turn started") {
+        notes.push(if item.handoff_status() == Handoff::Delivered {
             "交接包含对话摘录"
         } else {
             "已准备对话摘录"
-        };
-        notes.push(status.to_string());
-    } else if raw.contains("AGY did not report a valid conversation ID") {
-        notes.push("无法确认原 AGY 会话 ID，缺少历史摘录".to_string());
-    } else if raw.contains("AGY excerpt unavailable") || raw.contains("excerpt unavailable") {
-        notes.push("对话摘录不可用".to_string());
+        });
+    } else if raw.contains("excerpt unavailable") {
+        notes.push("对话摘录不可用");
     } else if raw.contains("no eligible conversation excerpt") {
-        notes.push("旧会话没有可交接的对话".to_string());
+        notes.push("旧会话没有可交接的对话");
     }
-    if raw.contains("handoff submission unconfirmed") {
-        notes.push("交接发送未确认，请检查窗格".to_string());
-    } else if raw.contains("handoff turn started") {
-        if raw.contains("excerpt unavailable") || raw.contains("no eligible conversation excerpt") {
-            notes.push("已发送项目上下文".to_string());
-        } else if notes.is_empty() {
-            notes.push("已开启新会话并发送交接".to_string());
-        } else {
-            notes.push("已发送交接".to_string());
-        }
-    }
-    if notes.is_empty() {
-        // Strip the noisy default reason when cross-harness handoff succeeded.
-        let cleaned = raw
-            .replace("no compatible native session was saved", "")
-            .trim_matches(|c: char| c == ';' || c.is_whitespace())
-            .to_string();
-        if cleaned.is_empty() {
-            "已开启新会话".to_string()
-        } else {
-            cleaned
-        }
-    } else {
-        notes.join("，")
-    }
+    notes.join("，")
 }

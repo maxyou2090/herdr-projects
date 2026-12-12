@@ -56,6 +56,16 @@ pub struct Options {
     /// Retry only the projects and pane instances in a previously confirmed plan.
     #[arg(long, value_name = "ID")]
     retry: Option<String>,
+    /// Check native resume evidence again. Only the switch journal can change.
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = [
+            "profile", "projects", "all_projects", "scope", "reopen",
+            "no_reopen", "preview", "yes", "retry", "release"
+        ]
+    )]
+    verify: Option<String>,
     /// End a pending switch and release its temporary freeze for manual recovery.
     #[arg(long, requires = "retry", conflicts_with = "preview")]
     release: bool,
@@ -141,6 +151,8 @@ pub(crate) struct Item {
     #[serde(default)]
     pub(crate) target_store: Option<history::Store>,
     pub(crate) phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_pid: Option<u32>,
     pub(crate) resume: Option<Origin>,
     pub(crate) target_id: String,
     #[serde(default)]
@@ -647,6 +659,7 @@ fn inspect(
             launch_fingerprint,
             target_store,
             phase: Phase::Pending,
+            target_pid: None,
             resume: None,
             target_id: String::new(),
             observed_target_id: String::new(),
@@ -1013,7 +1026,7 @@ fn owner_current(
     project: &Project,
     plan: &ProjectPlan,
     item: &Item,
-    target: &Profile,
+    target: &str,
 ) -> Result<()> {
     let current = project.coordinator().unwrap_or_else(|| Coordinator {
         socket: plan.socket.clone(),
@@ -1047,8 +1060,11 @@ fn owner_current(
     };
     if pane != item.pane
         || (!name.is_empty() && name != item.name)
-        || (profile != item.origin.profile
-            && !(item.phase.in_transition() && profile == target.name))
+        || match item.phase {
+            Phase::Complete => profile != target,
+            phase if phase.in_transition() => profile != item.origin.profile && profile != target,
+            _ => profile != item.origin.profile,
+        }
     {
         bail!("the owner’s recorded pane, name, or profile changed");
     }
@@ -1198,18 +1214,11 @@ fn record_target(
     plan: &ProjectPlan,
     item: &Item,
     profile: &Profile,
-    agent: &Agent,
     herdr: &Core,
 ) -> Result<()> {
     let _lock = project.lock()?;
-    owner_current(project, plan, item, profile)?;
-    let session_id = if !agent.session_id().is_empty() {
-        agent.session_id()
-    } else if profile.agent() == "pi" {
-        &item.target_id
-    } else {
-        ""
-    };
+    owner_current(project, plan, item, &profile.name)?;
+    let session_id = &item.observed_target_id;
     match &item.owner {
         Owner::Lane(id) => {
             if lanes::writes_default_record(project, id) {
@@ -1219,7 +1228,7 @@ fn record_target(
                     record.agent_name.clone_from(&item.name);
                     record.profile.clone_from(&profile.name);
                     record.agent = profile.agent().to_string();
-                    record.agent_session = session_id.into();
+                    record.agent_session.clone_from(session_id);
                     record.agent_session_kind = if session_id.is_empty() {
                         String::new()
                     } else {
@@ -1245,7 +1254,7 @@ fn record_target(
                 t.profile.clone_from(&profile.name);
                 t.agent_args.clear();
                 t.native_session = (!session_id.is_empty()).then(|| thread::NativeSession {
-                    id: session_id.into(),
+                    id: session_id.clone(),
                     kind: profile.agent().into(),
                     profile: profile.name.clone(),
                 });
@@ -1267,39 +1276,42 @@ fn save_item(ctx: &Ctx, job: &mut Job, p: usize, i: usize, item: &Item) -> Resul
     save(ctx, job)
 }
 
-fn ready_target(herdr: &Core, item: &Item, profile: &Profile) -> Result<Agent> {
+fn matches_target(item: &Item, kind: &str, agent: &Agent, fate: &core::TerminalFate) -> bool {
+    agent.terminal_id == item.terminal
+        && agent.name == item.name
+        && agent.agent == kind
+        && item.shell_pid.is_some()
+        && fate.pid == item.shell_pid
+        && fate.foreground_pid != item.source_pid
+        && item.target_pid.is_none_or(|pid| fate.foreground_pid == Some(pid))
+        && live_source(fate)
+        && fate.status_app == kind
+        && core::own_dir(&agent.cwd, &agent.foreground_cwd) == item.cwd
+}
+
+fn ready_target(herdr: &Core, item: &Item, profile: &Profile) -> Result<(Agent, u32)> {
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut since = None;
     loop {
-        let fate = herdr.terminal_fate(&item.pane)?;
-        let agent = herdr
-            .terminal_agent(&item.pane)?
-            .context("replacement pane disappeared")?;
-        if agent.terminal_id == item.terminal
-            && agent.name == item.name
-            && agent.agent == profile.agent()
-            && fate.pid == item.shell_pid
-            && fate.foreground_pid != item.source_pid
-            && live_source(&fate)
-            && fate.status_app == profile.agent()
-            && core::own_dir(&agent.cwd, &agent.foreground_cwd) == item.cwd
+        let terminal = herdr.fresh_terminal(&item.pane)?;
+        let fate = Core::term_to_fate(&terminal);
+        let agent = Core::term_to_agent(&terminal);
+        if let Some(pid) = fate.foreground_pid
+            && matches_target(item, profile.agent(), &agent, &fate)
+            && let Ok(screen) = herdr.agent_screen(&item.pane)
         {
-            if let Ok(screen) = herdr.agent_screen(&item.pane) {
-                if let Some(reason) = crate::trust_screen::detect(profile.agent(), &screen) {
-                    bail!("replacement is waiting at a startup dialog: {reason}");
-                }
-                if profile.agent() == "codex" && prompt_box::is_codex_update_prompt(&screen) {
-                    bail!("replacement is waiting at the Codex update prompt");
-                }
-                if agent.ready() && prompt_box::check(profile.agent(), &screen) == Draft::Empty {
-                    let (pid, settled) = since.get_or_insert_with(|| (fate.foreground_pid, Instant::now()));
-                    if *pid != fate.foreground_pid {
-                        since = Some((fate.foreground_pid, Instant::now()));
-                    } else if settled.elapsed() >= Duration::from_secs(1) {
-                        return Ok(agent);
-                    }
-                } else {
-                    since = None;
+            if let Some(reason) = crate::trust_screen::detect(profile.agent(), &screen) {
+                bail!("replacement is waiting at a startup dialog: {reason}");
+            }
+            if profile.agent() == "codex" && prompt_box::is_codex_update_prompt(&screen) {
+                bail!("replacement is waiting at the Codex update prompt");
+            }
+            if agent.ready() && prompt_box::check(profile.agent(), &screen) == Draft::Empty {
+                let (settled_pid, settled) = since.get_or_insert_with(|| (pid, Instant::now()));
+                if *settled_pid != pid {
+                    since = Some((pid, Instant::now()));
+                } else if settled.elapsed() >= Duration::from_secs(1) {
+                    return Ok((agent, pid));
                 }
             } else {
                 since = None;
@@ -1316,21 +1328,106 @@ fn ready_target(herdr: &Core, item: &Item, profile: &Profile) -> Result<Agent> {
     }
 }
 
-fn observe_target_session(herdr: &Core, item: &Item, profile: &Profile) -> Option<Agent> {
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    loop {
-        if let Ok(Some(agent)) = herdr.terminal_agent(&item.pane)
-            && agent.terminal_id == item.terminal
-            && agent.name == item.name
-            && agent.agent == profile.agent()
-            && !agent.session_id().is_empty()
+// Older journals predate target_pid. For a native Codex resume, bind the
+// current process to the saved launch via its exact flags and resume intent.
+// The argv never supplies the observed ID.
+fn matches_legacy_codex_launch(item: &Item, argv: &[String]) -> bool {
+    let executable = |arg: &str, name: &str| Path::new(arg).file_name().is_some_and(|p| p == name);
+    let flags = match argv {
+        [wrapper, program, flags @ ..]
+            if executable(wrapper, "hp-agent") && executable(program, "codex") =>
         {
-            return Some(agent);
+            flags
         }
-        if Instant::now() >= deadline {
+        [program, flags @ ..] if executable(program, "codex") => flags,
+        _ => return false,
+    };
+    matches!(flags, [base @ .., resume, id] if resume == "resume" && id == &item.target_id
+        && hash(base).is_ok_and(|fingerprint| fingerprint == item.launch_fingerprint))
+}
+
+fn observe_target_once(
+    ctx: &Ctx,
+    herdr: &Core,
+    item: &Item,
+    kind: &str,
+    deadline: Instant,
+) -> Option<(String, u32)> {
+    let fresh = || {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        if left.is_zero() {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        let term = herdr
+            .fresh_terminal_with_timeout(&item.pane, left.min(Duration::from_secs(1)))
+            .ok()?;
+        let agent = Core::term_to_agent(&term);
+        let fate = Core::term_to_fate(&term);
+        (matches_target(item, kind, &agent, &fate)
+            && term.foreground_working_dir() == Some(item.cwd.as_str()))
+            .then_some((agent, fate))
+    };
+    let (agent, fate) = fresh()?;
+    let pid = fate.foreground_pid?;
+    if item.target_pid.is_none()
+        && !(kind == "codex" && matches_legacy_codex_launch(item, &fate.foreground_args))
+    {
+        return None;
+    }
+    let id = if kind == "codex" {
+        let id = history::running_codex_id(
+            ctx,
+            item.target_store.as_ref()?,
+            &item.cwd,
+            pid,
+            &fate.foreground_args,
+            deadline,
+        )?;
+        let (_, current) = fresh()?;
+        if current.foreground_pid != Some(pid) || current.foreground_args != fate.foreground_args {
+            return None;
+        }
+        id
+    } else {
+        reported_source_id(&agent).to_owned()
+    };
+    (!id.is_empty()).then_some((id, pid))
+}
+
+fn remember_observation(item: &mut Item, id: String, pid: u32) {
+    item.target_pid = Some(pid);
+    item.observed_target_id = id;
+}
+
+fn note_native_resume(item: &mut Item) {
+    let note = match item.native_resume() {
+        NativeResume::Confirmed => "; native session observed",
+        NativeResume::Pending => "; native session unconfirmed",
+        NativeResume::Mismatch if item.result.contains("native session rejected") => return,
+        NativeResume::Mismatch => "; observed session differs from requested ID",
+        NativeResume::NotRequested => return,
+    };
+    if !item.result.contains(note) {
+        item.result = item
+            .result
+            .replace("; native session unconfirmed", "")
+            .replace("; native reopen requested", "");
+        item.result.push_str(note);
+    }
+}
+
+fn observe_target_session(ctx: &Ctx, herdr: &Core, item: &mut Item, kind: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Some((id, pid)) = observe_target_once(ctx, herdr, item, kind, deadline) {
+            remember_observation(item, id, pid);
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(350)));
     }
 }
 
@@ -1357,7 +1454,7 @@ fn replace(
     {
         bail!("run the switch from a separate Shells pane");
     }
-    owner_current(project, &plan, &item, profile)?;
+    owner_current(project, &plan, &item, &profile.name)?;
     let mut launch = authorised_args(ctx, project, &plan, &item, profile)?;
     if item.phase == Phase::Pending {
         let target_store = history::store(ctx, profile.agent(), &item.cwd, &launch);
@@ -1462,34 +1559,29 @@ fn replace(
                 Some(&item.cwd),
             )?;
         }
-        let agent = ready_target(&herdr, &item, profile)?;
-        let wrong_id = !item.target_id.is_empty()
-            && !agent.session_id().is_empty()
-            && agent.session_id() != item.target_id;
+        let (agent, pid) = ready_target(&herdr, &item, profile)?;
+        item.target_pid = Some(pid);
+        if profile.agent() != "codex" {
+            item.observed_target_id = reported_source_id(&agent).into();
+        } else if item.handoff.is_empty() && item.resume.is_some() {
+            // Detect a definite mismatch early enough to keep the existing fallback handoff.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            if let Some((id, pid)) = observe_target_once(ctx, &herdr, &item, profile.agent(), deadline) {
+                remember_observation(&mut item, id, pid);
+            }
+        }
         let agy_refused = profile.agent() == "agy"
             && item.resume.is_some()
             && herdr.agent_screen(&item.pane).is_ok_and(|screen| {
                 screen.contains(&format!("conversation {:?} not found", item.target_id))
             });
-        if profile.agent() == "pi" && !item.target_id.is_empty() && !wrong_id {
-            herdr.set_labels(
-                &item.pane,
-                &[(core::L_SESSION.into(), item.target_id.clone())],
-            )?;
+        if agy_refused {
+            item.result.push_str("; native session rejected or replaced");
         }
-        record_target(project, &plan, &item, profile, &agent, &herdr)?;
-        item.observed_target_id = if agent.session_id().is_empty() && profile.agent() == "pi" {
-            item.target_id.clone()
-        } else {
-            agent.session_id().into()
-        };
-        if wrong_id || agy_refused {
-            item.result
-                .push_str("; native session rejected or replaced");
-            if item.handoff.is_empty() {
-                prepare_handoff(ctx, project, &plan, &mut item)?;
-            }
+        if item.native_resume() == NativeResume::Mismatch && item.handoff.is_empty() {
+            prepare_handoff(ctx, project, &plan, &mut item)?;
         }
+        record_target(project, &plan, &item, profile, &herdr)?;
         item.phase = Phase::Started;
         save_item(ctx, job, p, i, &item)?;
     }
@@ -1501,18 +1593,13 @@ fn replace(
             .push_str("; handoff submission unconfirmed, inspect the pane and journal");
     } else if item.phase == Phase::Started {
         if !item.handoff.is_empty() {
-            let agent = ready_target(&herdr, &item, profile)?;
+            let (agent, pid) = ready_target(&herdr, &item, profile)?;
+            item.target_pid = Some(pid);
             item.phase = Phase::Sending;
             save_item(ctx, job, p, i, &item)?;
             match herdr.agent_prompt_confirmed_ready(&item.pane, &item.handoff, &agent.agent_status) {
                 Ok(()) => {
                     item.result.push_str("; handoff turn started");
-                    if item.observed_target_id.is_empty()
-                        && let Some(agent) = observe_target_session(&herdr, &item, profile)
-                    {
-                        item.observed_target_id = agent.session_id().into();
-                        let _ = record_target(project, &plan, &item, profile, &agent, &herdr);
-                    }
                 }
                 Err(error) => {
                     if core::refused_before_typing(&error) {
@@ -1527,18 +1614,19 @@ fn replace(
         }
         item.phase = Phase::Complete;
     }
-    if item.phase == Phase::Complete
-        && item.resume.is_some()
-        && !item.result.contains("native session rejected")
-        && !item.result.contains("native reopen requested")
+    // Commit the handoff outcome before optional evidence gathering. A crash
+    // during observation must leave no transition that can submit again.
+    note_native_resume(&mut item);
+    save_item(ctx, job, p, i, &item)?;
+    if item.observed_target_id.is_empty()
+        && (item.resume.is_some() || !item.handoff.is_empty())
+        && observe_target_session(ctx, &herdr, &mut item, profile.agent())
     {
-        item.result.push_str(if item.observed_target_id == item.target_id {
-            "; native session observed"
-        } else {
-            "; native session unconfirmed"
-        });
+        note_native_resume(&mut item);
+        save_item(ctx, job, p, i, &item)?;
+        let _ = record_target(project, &plan, &item, profile, &herdr);
     }
-    save_item(ctx, job, p, i, &item)
+    Ok(())
 }
 
 fn apply(
@@ -1711,7 +1799,7 @@ fn apply(
                     continue;
                 }
                 if item.phase == Phase::Complete {
-                    partial |= incomplete(&item.result);
+                    partial |= item.incomplete();
                     continue;
                 }
                 if let Err(error) = replace(ctx, &project, job, p, i, profile, old_jobs) {
@@ -1725,8 +1813,7 @@ fn apply(
                     partial = true;
                     save(ctx, job)?;
                 } else {
-                    let result = &job.projects[p].items[i].result;
-                    partial |= incomplete(result);
+                    partial |= job.projects[p].items[i].incomplete();
                 }
             }
         }
@@ -1742,14 +1829,62 @@ fn apply(
     Ok(partial)
 }
 
-pub(crate) fn incomplete(result: &str) -> bool {
-    [
-        "unconfirmed",
-        "excerpt unavailable",
-        "native session rejected",
-    ]
-    .iter()
-    .any(|condition| result.contains(condition))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeResume {
+    NotRequested,
+    Pending,
+    Confirmed,
+    Mismatch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Handoff {
+    NotNeeded,
+    Pending,
+    Delivered,
+}
+
+impl Item {
+    pub(crate) fn native_resume(&self) -> NativeResume {
+        if self.result.contains("native session rejected")
+            || (!self.target_id.is_empty() && !self.observed_target_id.is_empty()
+                && self.target_id != self.observed_target_id)
+        {
+            NativeResume::Mismatch
+        } else if self.resume.is_none() {
+            NativeResume::NotRequested
+        } else if !self.target_id.is_empty() && self.observed_target_id == self.target_id {
+            NativeResume::Confirmed
+        } else {
+            NativeResume::Pending
+        }
+    }
+
+    pub(crate) fn handoff_status(&self) -> Handoff {
+        if self.result.contains("handoff turn started") {
+            Handoff::Delivered
+        } else if !self.handoff.is_empty() || self.result.contains("handoff submission unconfirmed") {
+            Handoff::Pending
+        } else {
+            Handoff::NotNeeded
+        }
+    }
+
+    pub(crate) fn incomplete(&self) -> bool {
+        self.native_resume() == NativeResume::Mismatch
+            || self.handoff_status() == Handoff::Pending
+            || self.result.contains("excerpt unavailable")
+    }
+
+    pub(crate) fn can_verify_resume(&self, kind: &str) -> bool {
+        self.phase == Phase::Complete
+            && self.native_resume() == NativeResume::Pending
+            && self.resume.as_ref().is_some_and(|resume| {
+                resume.kind == kind && !self.target_id.is_empty() && resume.id == self.target_id
+            })
+            && (kind != "codex" || self.target_store.is_some())
+            && (self.target_pid.is_some() || kind == "codex")
+    }
 }
 
 pub(crate) fn retryable(job: &Job, exclusions: &BTreeMap<String, String>) -> bool {
@@ -1774,7 +1909,24 @@ fn report_if_no_retryable_steps(job: &Job, exclusions: &BTreeMap<String, String>
         return Ok(false);
     }
 
-    let partial = !job.unavailable.is_empty()
+    let partial = recorded_partial(job, exclusions);
+    switch_ui::render_outcome(job, exclusions, partial);
+    if partial {
+        bail!("this switch has incomplete entries and no retryable steps");
+    }
+    if !job
+        .projects
+        .iter()
+        .flat_map(|plan| &plan.items)
+        .any(|item| item.can_verify_resume(&job.kind))
+    {
+        println!("此切换没有待重试的步骤。");
+    }
+    Ok(true)
+}
+
+fn recorded_partial(job: &Job, exclusions: &BTreeMap<String, String>) -> bool {
+    !job.unavailable.is_empty()
         || job.projects.iter().any(|plan| {
             let defaults_complete = plan.result == "authorised project defaults applied"
                 || plan.result.starts_with("project defaults skipped:")
@@ -1784,17 +1936,61 @@ fn report_if_no_retryable_steps(job: &Job, exclusions: &BTreeMap<String, String>
                 || (job.reopen
                     && plan.items.iter().any(|item| {
                         matches!(item.phase, Phase::Missing | Phase::Released)
-                            || incomplete(&item.result)
+                            || item.incomplete()
+                            || !item.error.is_empty()
+                            || item.phase.in_transition()
+                            || item.phase == Phase::Pending && item.source_issue.is_empty()
                             || (!item.source_issue.is_empty()
                                 && item.source_issue != "role outside selected scope")
                     }))
-        });
-    switch_ui::render_outcome(job, exclusions, partial);
-    if partial {
-        bail!("this switch has incomplete entries and no retryable steps");
+        })
+}
+
+fn verify(ctx: &Ctx, id: &str) -> Result<()> {
+    let _lock = job_lock(ctx)?;
+    let mut job = load(ctx, id)?;
+    let exclusions = retry_exclusions(ctx, &job);
+    let mut changed = false;
+    if job.reopen && !job.released {
+        for plan in &mut job.projects {
+            if exclusions.contains_key(&plan.slug) {
+                continue;
+            }
+            let Ok(project) = Project::load(&ctx.root, &plan.slug) else {
+                continue;
+            };
+            if project.canonical_dir() != plan.dir {
+                continue;
+            }
+            let herdr = Core::new(ctx.env.hc_bin(), &plan.socket, ctx.runner);
+            // Keep the plan available to the owner check without cloning handoffs.
+            for i in 0..plan.items.len() {
+                let item = &plan.items[i];
+                if !item.can_verify_resume(&job.kind)
+                    || owner_current(&project, plan, item, &job.profile).is_err()
+                {
+                    continue;
+                }
+                let deadline = Instant::now() + Duration::from_secs(4);
+                if let Some((id, pid)) = observe_target_once(ctx, &herdr, item, &job.kind, deadline)
+                    && owner_current(&project, plan, item, &job.profile).is_ok()
+                {
+                    remember_observation(&mut plan.items[i], id, pid);
+                    note_native_resume(&mut plan.items[i]);
+                    changed = true;
+                }
+            }
+        }
     }
-    println!("此切换没有待重试的步骤。");
-    Ok(true)
+    if changed {
+        save(ctx, &job)?;
+    }
+    let partial = recorded_partial(&job, &exclusions);
+    switch_ui::render_outcome(&job, &exclusions, partial);
+    if partial {
+        bail!("the switch journal contains incomplete entries; review the results above");
+    }
+    Ok(())
 }
 
 fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
@@ -1835,6 +2031,9 @@ fn validate_projects(ctx: &Ctx, slugs: &[String]) -> Result<()> {
 }
 
 pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
+    if let Some(id) = &options.verify {
+        return verify(ctx, id);
+    }
     let interactive = !options.preview && !options.yes;
     if interactive {
         profiles::require_person()?;

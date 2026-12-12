@@ -518,12 +518,13 @@ impl Term {
         if self.cwd.is_empty() { self.last_cwd.clone().unwrap_or_default() } else { self.cwd.clone() }
     }
     fn foreground_cwd(&self) -> String {
+        self.foreground_working_dir().map(str::to_string).unwrap_or_else(|| self.cwd())
+    }
+    pub(crate) fn foreground_working_dir(&self) -> Option<&str> {
         self.foreground
             .as_ref()
             .and_then(|fg| fg.cwd.as_deref())
             .filter(|cwd| !cwd.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.cwd())
     }
 }
 
@@ -1014,7 +1015,13 @@ impl<'a> Core<'a> {
     }
 
     pub(crate) fn fresh_terminal(&self, address: &str) -> Result<Term, CoreError> {
-        let result = self.json(&["get", address], CALL_TIMEOUT)?;
+        self.fresh_terminal_with_timeout(address, CALL_TIMEOUT)
+    }
+
+    pub(crate) fn fresh_terminal_with_timeout(
+        &self, address: &str, timeout: Duration,
+    ) -> Result<Term, CoreError> {
+        let result = self.json(&["get", address], timeout)?;
         serde_json::from_value(result).map_err(|e| CoreError {
             code: "failed".into(),
             message: format!("`hc get {address}` reply changed: {e}"),
@@ -1492,9 +1499,12 @@ impl<'a> Core<'a> {
     /// does not know the id at all (it was removed, or belongs to another
     /// session); a finished one answers normally, which is the whole point.
     pub fn terminal_fate(&self, pane: &str) -> Result<TerminalFate, CoreError> {
-        let term = self.term(pane)?;
+        Ok(Self::term_to_fate(&self.term(pane)?))
+    }
+
+    pub(crate) fn term_to_fate(term: &Term) -> TerminalFate {
         let status = term.status.clone().unwrap_or_default();
-        Ok(TerminalFate {
+        TerminalFate {
             pane_id: term.pane_id(),
             address: term.address.clone(),
             state: term.state.clone(),
@@ -1511,7 +1521,7 @@ impl<'a> Core<'a> {
                 String::new()
             },
             labels: term.labels.clone(),
-        })
+        }
     }
 
     /// One pane as this binary sees panes, or an error when it is not live.

@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -150,6 +150,103 @@ pub(crate) fn running_store(ctx: &Ctx, kind: &str, cwd: &str, argv: &[String]) -
     store(ctx, kind, cwd, flags)
 }
 
+// Match the managed wrapper and a single direct child of the expected harness.
+fn harness_pid(ctx: &Ctx, kind: &str, pid: u32, argv: &[String], timeout: Duration) -> Option<u32> {
+    let executable = |arg: &str, name: &str| Path::new(arg).file_name().is_some_and(|p| p == name);
+    let (program, args) = argv.split_first()?;
+    if executable(program, kind) {
+        Some(pid)
+    } else if executable(program, "hp-agent") && executable(args.first()?, kind) {
+        let out = ctx
+            .runner
+            .run(&Cmd::new("ps", timeout).args(["-axo", "pid=,ppid=,comm="]))
+            .ok()?;
+        if !out.success() {
+            return None;
+        }
+        let mut children = out.stdout.lines().filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let child = fields.next()?.parse::<u32>().ok()?;
+            let parent = fields.next()?.parse::<u32>().ok()?;
+            (parent == pid && executable(fields.next()?, kind)).then_some(child)
+        });
+        let child = children.next()?;
+        if children.next().is_some() {
+            return None;
+        }
+        Some(child)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn running_codex_id(
+    ctx: &Ctx,
+    saved: &Store,
+    cwd: &str,
+    pid: u32,
+    argv: &[String],
+    deadline: Instant,
+) -> Option<String> {
+    let budget = || {
+        deadline.checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .map(|left| left.min(Duration::from_secs(2)))
+    };
+    let pid = harness_pid(ctx, "codex", pid, argv, budget()?)?;
+    let out = ctx
+        .runner
+        .run(&Cmd::new("lsof", budget()?).args(["-nP", "-a", "-p", &pid.to_string(), "-FafDin"]))
+        .ok()?;
+    if !out.success() {
+        return None;
+    }
+    let mut writable = false;
+    let mut device = None;
+    let mut inode = None;
+    let mut rollouts = Vec::new();
+    for line in out.stdout.lines() {
+        if line.starts_with('f') {
+            writable = false;
+            device = None;
+            inode = None;
+        } else if let Some(access) = line.strip_prefix('a') {
+            writable = matches!(access, "w" | "u");
+        } else if let Some(value) = line.strip_prefix('D') {
+            device = u64::from_str_radix(value.strip_prefix("0x").unwrap_or(value), 16).ok();
+        } else if let Some(value) = line.strip_prefix('i') {
+            inode = value.parse::<u64>().ok();
+        } else if writable && let Some(name) = line.strip_prefix('n') {
+            let path = Path::new(name);
+            let file = Path::new(name.strip_suffix(" (deleted)").unwrap_or(name));
+            if file.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+            {
+                rollouts.push((path, device?, inode?));
+            }
+        }
+    }
+    rollouts.sort_unstable();
+    rollouts.dedup();
+    let [(path, device, inode)] = rollouts.as_slice() else {
+        return None;
+    };
+    if !path.starts_with(&saved.path) || path.canonicalize().ok()? != *path {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.dev() != *device || meta.ino() != *inode {
+        return None;
+    }
+    let header = read_session_header(&file)?;
+    let id = header["payload"]["id"].as_str()?;
+    (crate::agents::is_uuid(id)
+        && path.file_name()?.to_str()?.ends_with(&format!("-{id}.jsonl"))
+        && session_header_matches(&header, Some(id), cwd, true))
+        .then(|| id.to_owned())
+}
+
 /// With quota failures there may be no tool invocation to publish hp_session.
 /// Read only a per-invocation log held open by the verified foreground AGY
 /// process (or its direct AGY child when hp-agent is the foreground wrapper).
@@ -162,32 +259,7 @@ pub(crate) fn running_agy_id(
     argv: &[String],
 ) -> Option<String> {
     let saved = saved?;
-    let executable = |arg: &str, name: &str| Path::new(arg).file_name().is_some_and(|p| p == name);
-    let (program, args) = argv.split_first()?;
-    let pid = if executable(program, "agy") {
-        pid
-    } else if executable(program, "hp-agent") && executable(args.first()?, "agy") {
-        let out = ctx
-            .runner
-            .run(&Cmd::new("ps", Duration::from_secs(2)).args(["-axo", "pid=,ppid=,comm="]))
-            .ok()?;
-        if !out.success() {
-            return None;
-        }
-        let mut children = out.stdout.lines().filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let child = fields.next()?.parse::<u32>().ok()?;
-            let parent = fields.next()?.parse::<u32>().ok()?;
-            (parent == pid && executable(fields.next()?, "agy")).then_some(child)
-        });
-        let child = children.next()?;
-        if children.next().is_some() {
-            return None;
-        }
-        child
-    } else {
-        return None;
-    };
+    let pid = harness_pid(ctx, "agy", pid, argv, Duration::from_secs(2))?;
     let out = ctx
         .runner
         .run(&Cmd::new("lsof", Duration::from_secs(2)).args([
@@ -467,18 +539,23 @@ impl ReplyPreviews {
 }
 
 fn open_reply_session(path: &Path, id: &str, cwd: &str, codex: bool) -> Option<fs::File> {
-    let mut file = fs::File::open(path).ok()?;
+    let file = fs::File::open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
+    let header = read_session_header(&file)?;
+    session_header_matches(&header, Some(id), cwd, codex).then_some(file)
+}
+
+fn read_session_header(file: &fs::File) -> Option<Value> {
     let mut header = Vec::new();
-    BufReader::new(file.by_ref().take(SESSION_HEADER_BYTES))
-        .read_until(b'\n', &mut header).ok()?;
+    BufReader::new(file.take(SESSION_HEADER_BYTES))
+        .read_until(b'\n', &mut header)
+        .ok()?;
     if !header.ends_with(b"\n") {
         return None;
     }
-    let header = serde_json::from_slice(&header).ok()?;
-    session_header_matches(&header, Some(id), cwd, codex).then_some(file)
+    serde_json::from_slice(&header).ok()
 }
 
 const REPLY_TAIL_BYTES: u64 = 2 * 1024 * 1024;
