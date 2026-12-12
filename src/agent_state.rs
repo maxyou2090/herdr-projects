@@ -17,7 +17,8 @@
 //!   screen whose input box is not empty (a transcript quoting the dialog sits
 //!   above an empty box, so a quote never counts), on two reads in a row.
 //! - **`working`** needs the screen to have changed since the previous read,
-//!   and a layout this binary can read.
+//!   and a layout this binary can read. For Codex, use transcript changes
+//!   between empty composers or the live turn timer.
 //! - **`idle`** needs an empty input box and three unchanged reads. A turn that
 //!   is running either prints output or redraws its own timer, so silence at an
 //!   empty prompt is a finished turn.
@@ -70,6 +71,22 @@ fn codex_activity_screen(plain: String) -> String {
     }
     rows[at] = "› Ask Codex to do anything";
     rows.join("\n")
+}
+
+/// The transcript above an empty composer. Codex redraws the draft, hints and
+/// rate-limit banner independently of the turn.
+fn codex_transcript(plain: &str) -> String {
+    let rows: Vec<_> = plain.lines().collect();
+    let at = rows.iter().rposition(|line| line.trim_start().starts_with('›')).unwrap_or(rows.len());
+    let transcript = rows[..at].join("\n");
+    let transcript = transcript.trim_end();
+    let (above, last) = transcript.rsplit_once('\n').unwrap_or(("", transcript));
+    let last = last.trim_start();
+    if last.starts_with("⚠ ") && last.contains(" limit: ") && last.ends_with(" · /status") {
+        above.trim().to_string()
+    } else {
+        transcript.trim_start().to_string()
+    }
 }
 
 fn codex_welcome_only(plain: &str) -> bool {
@@ -134,8 +151,8 @@ impl State {
 #[derive(Debug, Clone)]
 pub struct Watcher {
     kind: String,
-    /// The previous screen's text, styling dropped: the activity test.
-    last: String,
+    /// The previous screen's text, or Codex's last transcript at an empty composer.
+    last: Option<String>,
     reads: u32,
     quiet: u32,
     blocked: u32,
@@ -146,7 +163,7 @@ impl Watcher {
     /// A watcher for an agent of `kind`, started as `idle` — what the wrapper
     /// reports at start, before any turn.
     pub fn new(kind: &str) -> Self {
-        Watcher { kind: kind.to_string(), last: String::new(), reads: 0, quiet: 0, blocked: 0, state: State::Idle }
+        Watcher { kind: kind.to_string(), last: None, reads: 0, quiet: 0, blocked: 0, state: State::Idle }
     }
 
     /// The state this watcher last reported.
@@ -162,8 +179,22 @@ impl Watcher {
         let plain = prompt_box::plain(screen);
         let codex = self.kind == "codex";
         let plain = if codex { codex_activity_screen(plain) } else { plain };
-        let changed = !self.last.is_empty() && plain != self.last;
-        self.last = plain;
+        let draft = prompt_box::check(&self.kind, if codex { &plain } else { screen });
+        let running = codex && codex_turn_running(&plain);
+        let welcome = codex && codex_welcome_only(&plain);
+        // Keep the last empty-composer transcript through drafts and frames
+        // without a readable composer. Clearing a draft can restore that same
+        // transcript, while submitting it adds a new entry above the composer.
+        let activity_screen = if codex {
+            (draft == Draft::Empty).then(|| codex_transcript(&plain))
+        } else {
+            Some(plain)
+        };
+        let changed = activity_screen.is_some_and(|current| {
+            let changed = self.last.as_ref().is_some_and(|last| (codex || !last.is_empty()) && *last != current);
+            self.last = Some(current);
+            changed
+        });
         self.reads += 1;
 
         if trust_screen::detect(&self.kind, screen).is_some() {
@@ -180,17 +211,12 @@ impl Watcher {
         // A layout this binary cannot read (a scrolled view, an unknown kind, a
         // dialog it has no phrase for) says nothing about the turn. During
         // startup, only Codex's explicit running indicator bypasses warmup.
-        let draft = prompt_box::check(&self.kind, if codex { &self.last } else { screen });
-        let running = codex && codex_turn_running(&self.last);
         if !running && (self.reads <= WARMUP_READS || draft == Draft::Unknown) {
             self.quiet = 0;
             return None;
         }
 
-        // Pasting a draft redraws the Codex composer before the submit key
-        // arrives. That redraw must not confirm the handoff.
-        let activity = changed && (!codex || draft == Draft::Empty && !codex_welcome_only(&self.last));
-        if running || activity {
+        if running || (changed && !welcome) {
             self.quiet = 0;
             if self.state == State::Working {
                 return None;
