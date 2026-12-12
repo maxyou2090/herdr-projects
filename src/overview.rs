@@ -325,6 +325,15 @@ pub fn needs_you_text(ctx: &Ctx, slugs: &[String]) -> Result<String> {
 /// Structured JSON summary for `hp overview --json`: projects, threads,
 /// thread group counts, unhandled inbox items, and lanes. Read-only.
 pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_json::Value> {
+    json_value_with_replies(ctx, slugs, needs_you, None)
+}
+
+fn json_value_with_replies(
+    ctx: &Ctx,
+    slugs: &[String],
+    needs_you: bool,
+    mut replies: Option<&mut crate::switch_history::ReplyPreviews>,
+) -> Result<serde_json::Value> {
     let mut sessions = threads::SessionCache::new();
     let mut projects_json = Vec::new();
     for slug in slugs {
@@ -420,7 +429,7 @@ pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_
 
         let memory = project::memory_stats(&project);
 
-        projects_json.push(serde_json::json!({
+        let mut entry = serde_json::json!({
             "slug": project.slug,
             "name": project.display_name(),
             "folder": project.dir().to_string_lossy(),
@@ -436,15 +445,61 @@ pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_
                 "topic_files": memory.topic_files,
                 "topic_bytes": memory.topic_bytes,
             },
-        }));
+        });
+        if let Some(replies) = replies.as_deref_mut() {
+            let preview = view.and_then(|view| latest_coordinator_reply(ctx, &project, view, replies));
+            entry["latest_coordinator_reply"] = serde_json::to_value(preview)?;
+        }
+        projects_json.push(entry);
     }
     Ok(serde_json::json!({ "projects": projects_json }))
 }
 
-pub fn run(ctx: &Ctx, slug: Option<&str>, all: bool, wait: bool, needs_you: bool, json: bool) -> Result<()> {
+fn latest_coordinator_reply(
+    ctx: &Ctx,
+    project: &Project,
+    view: &threads::SessionView<'_>,
+    replies: &mut crate::switch_history::ReplyPreviews,
+) -> Option<crate::switch_history::ReplyPreview> {
+    let cwd = project.canonical_dir();
+    let cwd = cwd.to_str()?;
+    view.agents
+        .iter()
+        .filter(|agent| {
+            matches!(agent.agent.as_str(), "codex" | "pi")
+                && agent.reporting()
+                && agent.foreground_cwd == cwd
+                && !agent.session_id().is_empty()
+                && agent.tokens.get(crate::labels::PROJECT_TOKEN) == Some(&project.slug)
+                && agent.tokens.get(crate::core::L_ROLE).map(String::as_str) == Some(crate::labels::COORDINATOR_ROLE)
+        })
+        .filter_map(|agent| {
+            let fate = view.herdr.terminal_fate(&agent.pane_id).ok()?;
+            if !fate.live()
+                || fate.address != agent.terminal_id
+                || fate.status_app != agent.agent
+                || fate.labels.get(crate::core::L_SESSION).map(String::as_str) != Some(agent.session_id())
+            {
+                return None;
+            }
+            replies.latest(ctx, &fate.status_app, agent.session_id(), cwd, &fate.foreground_args)
+        })
+        .max_by_key(|reply| reply.at)
+}
+
+pub fn run(ctx: &Ctx, slug: Option<&str>, all: bool, wait: bool, needs_you: bool, json: bool, reply_previews: bool) -> Result<()> {
     let slugs = chosen_slugs(ctx, slug, all, needs_you, !json)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&json_value(ctx, &slugs, needs_you)?)?);
+        let value = if reply_previews {
+            let mut replies = crate::switch_history::ReplyPreviews::default();
+            crate::core::view::begin();
+            let value = json_value_with_replies(ctx, &slugs, needs_you, Some(&mut replies));
+            crate::core::view::end();
+            value?
+        } else {
+            json_value(ctx, &slugs, needs_you)?
+        };
+        println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
     if slugs.is_empty() {

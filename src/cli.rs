@@ -144,6 +144,9 @@ enum Command {
         /// Machine-readable JSON summary of projects, lanes, threads, and unhandled inbox items (read only)
         #[arg(long, conflicts_with = "wait")]
         json: bool,
+        /// Include a short preview of the latest completed reply from each project's live Codex or Pi coordinators
+        #[arg(long, requires = "json")]
+        reply_previews: bool,
         /// Wait for Enter before exiting (only when on a terminal; for a person running it by hand)
         #[arg(long, conflicts_with = "json")]
         wait: bool,
@@ -1182,7 +1185,7 @@ pub fn run() -> Result<()> {
             coordinator::context(&ctx, &slug, &coordinator::ContextOptions { peek, full, sections })
         }
         Command::Assignable { slug, check } => crate::assign::run(&ctx, &slug, check.as_deref()),
-        Command::Overview { slug, all, needs_you, json, wait } => overview::run(&ctx, slug.as_deref(), all, wait, needs_you, json),
+        Command::Overview { slug, all, needs_you, json, wait, reply_previews } => overview::run(&ctx, slug.as_deref(), all, wait, needs_you, json, reply_previews),
         Command::Inbox { command } => match command {
             InboxCommand::List { slug, lane, all_lanes, done, json } => {
                 let project = Project::load(&ctx.root, &slug)?;

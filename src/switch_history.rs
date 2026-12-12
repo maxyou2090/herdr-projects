@@ -1,8 +1,8 @@
-//! Local session evidence for profile switching. The AGY search index exports
+//! Local session evidence for profile switching and reply previews. The AGY search index exports
 //! text only. Its native trajectory and Pi's native JSONL remain with their CLIs.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -343,8 +343,46 @@ fn session_file(root: &Path, id: &str, cwd: &str, codex: bool) -> Result<PathBuf
         bail!("no native session ID was reported");
     }
     let supplied = Path::new(id);
-    let mut folders = vec![(root.to_path_buf(), if codex { 3 } else { 0 })];
+    let underscore_suffix = format!("_{id}.jsonl");
+    let dash_suffix = format!("-{id}.jsonl");
     let mut found = None;
+    visit_session_files(root, codex, |path| {
+        let matches_path = supplied.is_absolute() && supplied == path;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if !matches_path
+            && !name.ends_with(&underscore_suffix)
+            && !(codex && name.ends_with(&dash_suffix))
+        {
+            return Ok(());
+        }
+        let Some(header) = json_prefix(&path, SESSION_HEADER_BYTES, true) else {
+            return Ok(());
+        };
+        if session_header_matches(&header, (!matches_path).then_some(id), cwd, codex)
+            && found.replace(path).is_some()
+        {
+            bail!("more than one native session file matched the recorded ID");
+        }
+        Ok(())
+    })?;
+    found.context("no native session file matches the recorded ID and working directory")
+}
+
+const SESSION_HEADER_BYTES: u64 = 256 * 1024;
+
+fn session_header_matches(header: &Value, id: Option<&str>, cwd: &str, codex: bool) -> bool {
+    let (typ, data) = if codex { ("session_meta", &header["payload"]) } else { ("session", header) };
+    header["type"] == typ
+        && id.is_none_or(|id| data["id"] == id)
+        && data["cwd"].as_str().is_some_and(|path| same_dir(Path::new(path), Path::new(cwd)))
+}
+
+fn visit_session_files(
+    root: &Path,
+    codex: bool,
+    mut visit: impl FnMut(PathBuf) -> Result<()>,
+) -> Result<()> {
+    let mut folders = vec![(root.to_path_buf(), if codex { 3 } else { 0 })];
     while let Some((dir, depth)) = folders.pop() {
         for entry in fs::read_dir(dir)?.filter_map(|e| e.ok()) {
             let ty = entry.file_type()?;
@@ -352,40 +390,189 @@ fn session_file(root: &Path, id: &str, cwd: &str, codex: bool) -> Result<PathBuf
             if ty.is_dir() && depth > 0 {
                 folders.push((path, depth - 1));
             } else if ty.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
-                let matches_path = supplied.is_absolute() && supplied == path;
-                if !matches_path
-                    && !entry
-                        .file_name()
-                        .to_string_lossy()
-                        .ends_with(&format!("_{id}.jsonl"))
-                    && !(codex
-                        && entry
-                            .file_name()
-                            .to_string_lossy()
-                            .ends_with(&format!("-{id}.jsonl")))
-                {
-                    continue;
-                }
-                let Some(header) = json_prefix(&path, 256 * 1024, true) else {
-                    continue;
-                };
-                let data = if codex { &header["payload"] } else { &header };
-                let typ = if codex { "session_meta" } else { "session" };
-                if header["type"] != typ
-                    || (!matches_path && data["id"] != id)
-                    || !data["cwd"]
-                        .as_str()
-                        .is_some_and(|p| same_dir(Path::new(p), Path::new(cwd)))
-                {
-                    continue;
-                }
-                if found.replace(path).is_some() {
-                    bail!("more than one native session file matched the recorded ID");
-                }
+                visit(path)?;
             }
         }
     }
-    found.context("no native session file matches the recorded ID and working directory")
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub(crate) struct ReplyPreview {
+    text: String,
+    pub at: i64,
+}
+
+type SessionPaths = HashMap<String, Vec<PathBuf>>;
+
+/// The date tree is scanned once per Codex store and overview invocation,
+/// regardless of how many projects or lanes are visible.
+#[derive(Default)]
+pub(crate) struct ReplyPreviews {
+    codex_paths: HashMap<PathBuf, Option<SessionPaths>>,
+}
+
+fn codex_session_paths(root: &Path) -> Result<SessionPaths> {
+    let mut paths = SessionPaths::new();
+    visit_session_files(root, true, |path| {
+        let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+        if let Some((prefix, id)) = stem.split_at_checked(stem.len().saturating_sub(36))
+            && prefix.ends_with(['-', '_'])
+            && crate::agents::is_uuid(id)
+        {
+            paths.entry(id.to_owned()).or_default().push(path);
+        }
+        Ok(())
+    })?;
+    Ok(paths)
+}
+
+impl ReplyPreviews {
+    pub(crate) fn latest(
+        &mut self,
+        ctx: &Ctx,
+        kind: &str,
+        id: &str,
+        cwd: &str,
+        argv: &[String],
+    ) -> Option<ReplyPreview> {
+        let store = running_store(ctx, kind, cwd, argv)?;
+        match kind {
+            "codex" if crate::agents::is_uuid(id) => {
+                let paths = self.codex_paths.entry(store.path)
+                    .or_insert_with_key(|root| codex_session_paths(root).ok())
+                    .as_ref()?.get(id)?;
+                let mut matches = paths.iter().filter_map(|path| open_reply_session(path, id, cwd, true));
+                let file = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                let bytes = reply_tail(file)?;
+                codex_reply(&bytes, cwd)
+            }
+            "pi" => {
+                let session = setting(argv, "--session");
+                let selector = session.as_deref().filter(|path| path.is_absolute())
+                    .map_or(Some(id), Path::to_str)?;
+                if id.is_empty() || id.contains(['/', '\\']) || argv.iter().any(|arg| arg == "--no-session") {
+                    return None;
+                }
+                let path = session_file(&store.path, selector, cwd, false).ok()?;
+                let bytes = reply_tail(open_reply_session(&path, id, cwd, false)?)?;
+                pi_reply(&bytes)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn open_reply_session(path: &Path, id: &str, cwd: &str, codex: bool) -> Option<fs::File> {
+    let mut file = fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut header = Vec::new();
+    BufReader::new(file.by_ref().take(SESSION_HEADER_BYTES))
+        .read_until(b'\n', &mut header).ok()?;
+    if !header.ends_with(b"\n") {
+        return None;
+    }
+    let header = serde_json::from_slice(&header).ok()?;
+    session_header_matches(&header, Some(id), cwd, codex).then_some(file)
+}
+
+const REPLY_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+const REPLY_CHARS: usize = 120;
+
+fn reply_tail(mut file: fs::File) -> Option<Vec<u8>> {
+    let end = file.metadata().ok()?.len();
+    let start = end.saturating_sub(REPLY_TAIL_BYTES);
+    // Inspect the byte before the window to distinguish a whole first line
+    // from the rest of a record whose beginning is outside the window.
+    file.seek(SeekFrom::Start(start.saturating_sub(1))).ok()?;
+    let mut bytes = Vec::new();
+    file.take(end - start.saturating_sub(1)).read_to_end(&mut bytes).ok()?;
+    let first = if start == 0 { 0 } else { bytes.iter().position(|&byte| byte == b'\n')? + 1 };
+    let last = bytes.iter().rposition(|&byte| byte == b'\n')? + 1;
+    bytes.truncate(last);
+    bytes.drain(..first);
+    Some(bytes)
+}
+
+fn reply_lines(bytes: &[u8]) -> impl DoubleEndedIterator<Item = &str> {
+    bytes.split(|&byte| byte == b'\n').filter_map(|line| std::str::from_utf8(line).ok())
+}
+
+fn reply_preview(record: &Value, text: &str) -> Option<ReplyPreview> {
+    let at = record["timestamp"].as_str()?.parse::<jiff::Timestamp>().ok()?.as_millisecond();
+    let text = text
+        .split(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
+        .find_map(|line| {
+            let line: String = line.chars()
+                .map(|c| if c == '\t' { ' ' } else { c })
+                .filter(|c| !c.is_control())
+                .skip_while(|c| c.is_whitespace())
+                .take(REPLY_CHARS + 1)
+                .collect();
+            if line.is_empty() {
+                return None;
+            }
+            let text = if line.chars().count() > REPLY_CHARS {
+                let prefix: String = line.chars().take(REPLY_CHARS - 1).collect();
+                format!("{}…", prefix.trim_end())
+            } else {
+                line.trim_end().to_owned()
+            };
+            Some(text)
+        })?;
+    Some(ReplyPreview { text, at })
+}
+
+fn codex_reply(bytes: &[u8], cwd: &str) -> Option<ReplyPreview> {
+    let mut contexts = HashMap::new();
+    let mut latest = None;
+    for line in reply_lines(bytes) {
+        if !line.contains("\"turn_context\"") && !line.contains("\"task_complete\"") {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let payload = &record["payload"];
+        let Some(turn) = payload["turn_id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if record["type"] == "turn_context" {
+            let same_workspace = payload["cwd"].as_str()
+                .is_some_and(|path| same_dir(Path::new(path), Path::new(cwd)));
+            contexts.insert(turn.to_owned(), same_workspace);
+        } else if record["type"] == "event_msg"
+            && payload["type"] == "task_complete"
+            && contexts.get(turn) == Some(&true)
+            && let Some(text) = payload["last_agent_message"].as_str()
+            && let Some(preview) = reply_preview(&record, text)
+        {
+            latest = Some(preview);
+        }
+    }
+    latest
+}
+
+fn pi_reply(bytes: &[u8]) -> Option<ReplyPreview> {
+    reply_lines(bytes).rev().find_map(|line| {
+        if !line.contains("\"stopReason\"") {
+            return None;
+        }
+        let record = serde_json::from_str::<Value>(line).ok()?;
+        let message = &record["message"];
+        if record["type"] != "message" || message["role"] != "assistant" || message["stopReason"] != "stop" {
+            return None;
+        }
+        message["content"].as_array()?.iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .find_map(|text| reply_preview(&record, text))
+    })
 }
 
 fn query(ctx: &Ctx, db: &Path, sql: &str) -> Result<Vec<Value>> {
