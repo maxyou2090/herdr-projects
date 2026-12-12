@@ -849,7 +849,7 @@ enum ProfileCommand {
     List {
         #[arg(long, value_name = "SLUG")]
         project: Option<String>,
-        /// Only the names, one per line
+        /// Only configured profile names (excluding built-in bare harnesses), one per line
         #[arg(long, conflicts_with = "project")]
         names: bool,
     },
@@ -1497,8 +1497,8 @@ pub fn run() -> Result<()> {
             if let ProfileCommand::List { project, names } = command {
                 if names {
                     let config = crate::profiles::load(&ctx.config_dir)?;
-                    for p in config.listed(&crate::profiles::detect(ctx.env)) {
-                        println!("{}", p.name);
+                    for name in config.configured_names() {
+                        println!("{name}");
                     }
                     return Ok(());
                 }
