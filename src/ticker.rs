@@ -2286,7 +2286,7 @@ fn launch_pass(
                 panes.iter().find(|p| p.pane_id == t.pane_id && !p.cwd.is_empty()).map(|p| Path::new(p.cwd.as_str()))
             };
             let mut args = safety.launch_args(&kind, &args, launch_cwd);
-            if !coordinator::names_a_session(&args) {
+            if !coordinator::blocks_session_args(&kind, &args) {
                 if let Some(session) = t.native_session.as_ref().filter(|session| session.matches(&kind, &t.profile)) {
                     args.extend(crate::agents::resume_args(&kind, &session.id).unwrap_or_default());
                 } else {

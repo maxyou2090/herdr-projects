@@ -679,9 +679,7 @@ fn launch_conflict(kind: &str, args: &[String]) -> Option<&'static str> {
                 None => (arg.as_str(), None),
             };
             match flag {
-                "--model" | "-m" | "--config" | "-c" | "--profile" | "-p"
-                | "--sandbox" | "-s" | "--ask-for-approval" | "-a" | "--add-dir"
-                | "--local-provider" | "--enable" | "--disable" => {
+                _ if crate::agents::codex_option_takes_value(flag) => {
                     let value = inline.or_else(|| {
                         iter.next_if(|value| !value.starts_with('-')).map(String::as_str)
                     });

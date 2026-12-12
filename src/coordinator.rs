@@ -956,7 +956,7 @@ fn recorded_kind(config: &crate::profiles::Config, record: &Coordinator) -> Stri
 /// `--continue`, `--resume` and `--no-session`). In those cases hp keeps its
 /// hands off and behaves as it did before (t-0082).
 fn fresh_session(kind: &str, base_args: &[String], resuming: bool) -> Option<(String, Vec<String>)> {
-    if resuming || names_a_session(base_args) {
+    if resuming || blocks_session_args(kind, base_args) {
         return None;
     }
     let id = crate::agents::session_id();
@@ -977,6 +977,39 @@ pub(crate) fn names_a_session(args: &[String]) -> bool {
             || arg.starts_with("--resume=")
             || arg.starts_with("--conversation=")
     })
+}
+
+/// Whether hp should leave the launch arguments alone when selecting a session.
+pub(crate) fn blocks_session_args(kind: &str, args: &[String]) -> bool {
+    if kind != "codex" {
+        return names_a_session(args);
+    }
+
+    let mut args = args.iter().peekable();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), false), |(flag, _)| (flag, true));
+        match flag {
+            "--" | "-" | "--help" | "-h" | "--version" | "-V" => return true,
+            _ if crate::agents::codex_option_takes_value(flag)
+                || matches!(flag, "--cd" | "-C" | "--remote" | "--remote-auth-token-env" | "--env") =>
+            {
+                if !inline && args.next_if(|value| !value.starts_with('-')).is_none() {
+                    return true;
+                }
+            }
+            _ if flag == "--image" || flag.starts_with("-i") => {
+                while args.next_if(|value| !value.starts_with('-')).is_some() {}
+                if args.peek().is_none() {
+                    return true; // A trailing --image would consume the appended command.
+                }
+            }
+            // Codex already has a subcommand (e.g. resume, fork, or exec
+            // resume) or an initial prompt. Preserve that invocation.
+            _ if !arg.starts_with('-') => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The arguments for the start that follows a resume that failed: a fresh
@@ -1615,7 +1648,7 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
         .as_ref()
         .filter(|r| {
             !options.new
-                && !names_a_session(&base_args)
+                && !blocks_session_args(&kind, &base_args)
                 && recorded_kind(&config, r) == kind
                 && recorded_profile(r) == profile.name
                 && (r.agent_session_kind.is_empty() || r.agent_session_kind == kind)
