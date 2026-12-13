@@ -372,6 +372,85 @@ fn coordinator_waiting_since(
     record.waiting().then_some(record.reported_at)
 }
 
+/// Model profile metadata resolved for a lane or thread entry in `hp overview --json`.
+#[derive(Debug, Default, serde::Serialize)]
+struct ResolvedProfile {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    profile: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    harness: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    model: String,
+}
+
+impl ResolvedProfile {
+    fn insert_into(&self, target: &mut serde_json::Value) {
+        if let Some(obj) = target.as_object_mut() {
+            if !self.profile.is_empty() {
+                obj.insert("profile".to_string(), serde_json::json!(self.profile));
+            }
+            if !self.harness.is_empty() {
+                obj.insert("harness".to_string(), serde_json::json!(self.harness));
+            }
+            if !self.model.is_empty() {
+                obj.insert("model".to_string(), serde_json::json!(self.model));
+            }
+        }
+    }
+}
+
+/// A model id may include a provider prefix. Exclude explicit paths
+/// and URLs even if they pass launch argument validation.
+fn valid_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && !model.starts_with('/')
+        && !model.starts_with("file:")
+        && !model.contains("://")
+        && !model.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+/// Resolve a profile name (with an optional fallback harness kind) against
+/// `profiles::Config` into canonical `(profile, harness, model)` metadata.
+fn resolve_profile_meta(
+    config: Option<&profiles::Config>,
+    profile_name: &str,
+    fallback_harness: &str,
+) -> ResolvedProfile {
+    let name = if profiles::validate_name(profile_name).is_ok() { profile_name } else { "" };
+    let fallback = crate::agents::canonical_kind(fallback_harness);
+    if name.is_empty() {
+        return ResolvedProfile {
+            profile: String::new(),
+            harness: fallback.to_string(),
+            model: String::new(),
+        };
+    }
+    if let Some(profile) = config.and_then(|c| c.get(name)) {
+        let entry = profile.entry;
+        let harness = if !entry.agent.is_empty() {
+            crate::agents::canonical_kind(&entry.agent).to_string()
+        } else {
+            fallback.to_string()
+        };
+        let model = if valid_model_id(&entry.model) { entry.model } else { String::new() };
+        return ResolvedProfile {
+            profile: name.to_string(),
+            harness,
+            model,
+        };
+    }
+    let harness = if crate::agents::is_kind(name) {
+        crate::agents::canonical_kind(name).to_string()
+    } else {
+        fallback.to_string()
+    };
+    ResolvedProfile {
+        profile: name.to_string(),
+        harness,
+        model: String::new(),
+    }
+}
+
 /// A saved default and its display metadata from the profile registry.
 /// The allow-list governs launches, while this view describes the saved name
 /// even if a launch would be refused.
@@ -383,14 +462,7 @@ fn model_profile_json(config: Option<&profiles::Config>, name: &str) -> serde_js
     if let Some(profile) = config.and_then(|config| config.get(name)) {
         let entry = profile.entry;
         value["harness"] = serde_json::json!(entry.agent);
-        // A model id may include a provider prefix. Exclude explicit paths
-        // and URLs even if they pass launch argument validation.
-        if !entry.model.is_empty()
-            && !entry.model.starts_with('/')
-            && !entry.model.starts_with("file:")
-            && !entry.model.contains("://")
-            && !entry.model.split('/').any(|part| matches!(part, "." | ".."))
-        {
+        if valid_model_id(&entry.model) {
             value["model"] = serde_json::json!(entry.model);
         }
         if !entry.effort.is_empty() {
@@ -443,11 +515,23 @@ fn json_value_with_replies(
             entry.2 += 1;
         }
 
+        let settings = project.read_project_md().ok().map(|(settings, _)| settings);
+        let default_coordinator_profile = settings
+            .as_ref()
+            .map(|s| s.coordinator_profile.as_str())
+            .unwrap_or("");
+        let default_thread_profile = settings
+            .as_ref()
+            .map(|s| s.thread_profile.as_str())
+            .unwrap_or("");
+
         let live_coords = crate::coordinator::live(&project);
         let lanes_json: Vec<serde_json::Value> = if let Some(reg) = crate::lanes::Registry::load(&project) {
+            let shared_coord: Option<project::Coordinator> = project::read_json(&project.coordinator_path());
             reg.lanes
                 .iter()
                 .map(|lane| {
+                    let is_default = lane.id == reg.default;
                     let live = live_coords.iter().find(|c| c.lane == lane.id);
                     let live_agent = view.and_then(|v| live_coordinator_agent(&v.agents, &project.slug, &lane.id, live));
                     let live_pane = live
@@ -458,15 +542,41 @@ fn json_value_with_replies(
                     let waiting_since = view.and_then(|v| {
                         coordinator_waiting_since(&ctx.root, &v.socket, &v.agents, &project.slug, &lane.id, live)
                     });
+                    let lane_profile_name = if !lane.profile.is_empty() {
+                        lane.profile.as_str()
+                    } else if !default_coordinator_profile.is_empty() {
+                        default_coordinator_profile
+                    } else if is_default {
+                        shared_coord.as_ref().map(|c| c.profile.as_str()).unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    let lane_fallback_harness = live_agent
+                        .map(|a| a.agent.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| live.map(|c| c.agent.as_str()).filter(|s| !s.is_empty()))
+                        .or_else(|| (!lane.agent_session_kind.is_empty()).then_some(lane.agent_session_kind.as_str()))
+                        .or_else(|| {
+                            is_default
+                                .then(|| shared_coord.as_ref().map(|c| c.agent.as_str()).filter(|s| !s.is_empty()))
+                                .flatten()
+                        })
+                        .unwrap_or("");
+                    let profile_meta = resolve_profile_meta(
+                        profile_config.as_ref(),
+                        lane_profile_name,
+                        lane_fallback_harness,
+                    );
                     let mut lane_json = serde_json::json!({
                         "id": lane.id,
                         "name": lane.name,
                         "label": lane.label,
                         "status": if lane.is_open() { "open" } else { "closed" },
-                        "default": lane.id == reg.default,
+                        "default": is_default,
                         "coordinator_pane": live_pane,
                         "coordinator_waiting": waiting_since.is_some(),
                     });
+                    profile_meta.insert_into(&mut lane_json);
                     // The key is omitted rather than null when the coordinator
                     // is not waiting, so a consumer reads its presence alone.
                     if let Some(since) = waiting_since {
@@ -483,7 +593,19 @@ fn json_value_with_replies(
             .iter()
             .map(|row| {
                 let t = &row.thread;
-                serde_json::json!({
+                let thread_profile_name = if !t.profile.is_empty() {
+                    t.profile.as_str()
+                } else if !t.agent.is_empty() {
+                    crate::agents::canonical_kind(&t.agent)
+                } else {
+                    default_thread_profile
+                };
+                let profile_meta = resolve_profile_meta(
+                    profile_config.as_ref(),
+                    thread_profile_name,
+                    &t.agent,
+                );
+                let mut thread_json = serde_json::json!({
                     "id": t.id,
                     "title": t.title,
                     "group": row.group.token(),
@@ -494,7 +616,9 @@ fn json_value_with_replies(
                     "kind": t.kind,
                     "pane_id": t.pane_id,
                     "queued": t.is_queued(),
-                })
+                });
+                profile_meta.insert_into(&mut thread_json);
+                thread_json
             })
             .collect();
 
@@ -520,7 +644,6 @@ fn json_value_with_replies(
             .collect();
 
         let memory = project::memory_stats(&project);
-        let settings = project.read_project_md().ok().map(|(settings, _)| settings);
         let name = settings
             .as_ref()
             .map(|settings| project::display_name(&settings.name, slug))
