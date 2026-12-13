@@ -32,6 +32,9 @@ pub const REGISTERED_PANE_MISSING: &str = "registered-pane-missing";
 /// An agent that has said `working` for a long time while neither its state
 /// nor its report moved.
 pub const WORKING_BUT_STALE: &str = "working-but-stale";
+/// An open thread whose pull request is already `MERGED` and that has been
+/// sitting idle/done unresolved for longer than [`MERGED_UNRESOLVED_SECS`].
+pub const MERGED_BUT_UNRESOLVED: &str = "merged-but-unresolved";
 /// The project's coordinator record names a terminal core has finished, and no
 /// live agent of the project took its place.
 pub const COORDINATOR_TERMINAL_FINISHED: &str = "coordinator-terminal-finished";
@@ -72,6 +75,10 @@ pub const COORDINATOR_LONG_TURN_SECS: i64 = 10 * 60;
 /// incident (22.5 h and 9.8M tokens in a loop).
 pub const WORKING_STALE_SECS: i64 = 3 * crate::steps::RE_NUDGE_EVERY_SECS;
 
+/// How long an open thread whose pull request is already `MERGED` may sit
+/// idle/done without being resolved before the audit flags it.
+pub const MERGED_UNRESOLVED_SECS: i64 = 2 * 3600;
+
 /// What one run found.
 #[derive(Debug, Default)]
 pub struct Findings {
@@ -82,9 +89,9 @@ pub struct Findings {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// One of [`RESOLVED_BUT_RUNNING`], [`REGISTERED_PANE_MISSING`],
-    /// [`WORKING_BUT_STALE`], [`COORDINATOR_TERMINAL_FINISHED`],
-    /// [`COORDINATOR_LABELS_MISSING`], [`COORDINATOR_LONG_TURN`]: stable, so a
-    /// sweep can grep for it.
+    /// [`WORKING_BUT_STALE`], [`MERGED_BUT_UNRESOLVED`],
+    /// [`COORDINATOR_TERMINAL_FINISHED`], [`COORDINATOR_LABELS_MISSING`],
+    /// [`COORDINATOR_LONG_TURN`]: stable, so a sweep can grep for it.
     pub kind: &'static str,
     /// The thread this is about, empty for a finding about the project's
     /// coordinator.
@@ -114,6 +121,7 @@ impl Finding {
         match self.kind {
             RESOLVED_BUT_RUNNING => "still running after it was resolved",
             REGISTERED_PANE_MISSING => "pane gone and it cannot restart itself",
+            MERGED_BUT_UNRESOLVED => "PR is merged but thread is still unresolved",
             COORDINATOR_TERMINAL_FINISHED => "its coordinator's terminal is gone",
             COORDINATOR_LABELS_MISSING => "its coordinator's pane carries no `hp_agent` label",
             COORDINATOR_LONG_TURN => "its coordinator's turn has run long",
@@ -130,7 +138,7 @@ impl Finding {
 pub fn findings_with(project: &Project, socket: &str, now: jiff::Timestamp, agents: &[Agent], panes: &[Pane], hc: &Core) -> Findings {
     let mut found = Vec::new();
     for t in thread::list(project) {
-        found.extend(thread_findings(&t, agents, panes, now, &project.root, socket, hc));
+        found.extend(thread_findings(project, &t, agents, panes, now, socket, hc));
     }
     found.extend(coordinator_findings(project, agents, hc, now));
     Findings { found }
@@ -245,13 +253,13 @@ fn long_turn_finding(project: &Project, pane: &str, lane: String, agents: &[Agen
     }]
 }
 
-/// The three checks for one thread, against this session's lists. `hc` answers
+/// The checks for one thread, against this session's lists. `hc` answers
 /// the one question the lists cannot — whether a terminal still runs a program
 /// at all — and is asked only for a resolved thread whose pane is open while no
 /// agent of it reports a state.
-fn thread_findings(t: &Thread, agents: &[Agent], panes: &[Pane], now: jiff::Timestamp, root: &std::path::Path, socket: &str, hc: &Core) -> Vec<Finding> {
+fn thread_findings(project: &Project, t: &Thread, agents: &[Agent], panes: &[Pane], now: jiff::Timestamp, socket: &str, hc: &Core) -> Vec<Finding> {
     let mut found = Vec::new();
-    let live = thread::live_with_report(t, agents, panes, now, root, socket);
+    let live = thread::live_with_report(t, agents, panes, now, &project.root, socket);
     match t.status {
         Status::Resolved => {
             // "Still running" means a program that *reports* a state, never the
@@ -326,6 +334,42 @@ fn thread_findings(t: &Thread, agents: &[Agent], panes: &[Pane], now: jiff::Time
                     });
                 }
             }
+            // An open thread whose PR is already MERGED and that is no longer
+            // actively working should be resolved rather than left sitting open.
+            if t.status == Status::Open && t.pr_state.eq_ignore_ascii_case("merged") {
+                let actively_working = live.agent_state.as_deref() == Some("working")
+                    || live.self_working()
+                    || t.prompt_pending
+                    || thread::group(t, &live, now) == thread::Group::Working;
+                if !actively_working {
+                    let self_reported = live
+                        .self_report
+                        .as_ref()
+                        .and_then(|r| jiff::Timestamp::from_second(r.reported_at).ok());
+                    let merged_seen = crate::steps::load_state(project)
+                        .merged_seen
+                        .get(&t.id)
+                        .and_then(|s| s.parse::<jiff::Timestamp>().ok());
+                    if let Some(since) = [newest_activity(t), self_reported, merged_seen].into_iter().flatten().max() {
+                        let idle = now.as_second() - since.as_second();
+                        if idle >= MERGED_UNRESOLVED_SECS {
+                            let pr_label = format_pr_label(&t.pr);
+                            found.push(Finding {
+                                kind: MERGED_BUT_UNRESOLVED,
+                                thread: t.id.clone(),
+                                lane: String::new(),
+                                detail: format!(
+                                    "has {pr_label} already MERGED (thread {}) and has been sitting unresolved for {} (since {since}); resolve it with `hp thread resolve {} {}` rather than keeping merged threads open as reminders",
+                                    t.id,
+                                    duration_text(idle),
+                                    project.slug,
+                                    t.id,
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
         }
         Status::Failed => {}
     }
@@ -344,6 +388,20 @@ pub fn findings(ctx: &Ctx, project: &Project) -> Result<Vec<Finding>> {
         )
     })?;
     Ok(findings_with(project, &view.socket, jiff::Timestamp::now(), &view.agents, &view.panes, &view.herdr).found)
+}
+
+fn format_pr_label(pr_url: &str) -> String {
+    let trimmed = pr_url.trim();
+    if trimmed.is_empty() {
+        return "its PR".to_string();
+    }
+    if let Some((_, num)) = trimmed.rsplit_once("/pull/")
+        && !num.is_empty()
+        && num.chars().all(|c| c.is_ascii_digit())
+    {
+        return format!("PR #{num} ({trimmed})");
+    }
+    format!("PR {trimmed}")
 }
 
 /// The newest moment the agent is known to have done anything: the record's
