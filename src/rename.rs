@@ -596,6 +596,7 @@ fn advance(ctx: &Ctx, pending: &Pending) -> Result<Option<Next>> {
             lane: None,
             lane_name: None,
             background: false,
+            fresh_on_reuse: false,
         };
         match crate::coordinator::open(ctx, to, &options) {
             Ok(()) => reopened = project.coordinator().filter(|c| !c.pane_id.is_empty()),

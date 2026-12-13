@@ -1265,7 +1265,10 @@ impl Live {
 
     /// The agent reported progress under 100% within the activity TTL.
     pub fn self_working(&self) -> bool {
-        self.self_report.as_ref().is_some_and(|r| !r.done() && !r.waiting()) && self.report_age_secs < (crate::progress::ACTIVITY_TTL_MS / 1000) as i64
+        self.self_report
+            .as_ref()
+            .is_some_and(|r| !r.done() && !r.waiting() && !r.activity.trim().eq_ignore_ascii_case("idle"))
+            && self.report_age_secs < (crate::progress::ACTIVITY_TTL_MS / 1000) as i64
     }
 }
 

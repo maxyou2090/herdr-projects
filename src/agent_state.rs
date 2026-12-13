@@ -59,18 +59,22 @@ fn codex_activity_screen(plain: String) -> String {
     let Some(at) = rows.iter().rposition(|line| line.trim_start().starts_with('›')) else {
         return plain;
     };
-    let composer: String = rows[at].chars().filter(|&ch| !codex_sparkle(ch)).collect();
-    if composer.trim_start().strip_prefix('›').is_none_or(|text| text.trim() != "Ask Codex to do anything") {
-        return plain;
-    }
     let end = (at + 2).min(rows.len());
     for row in &mut rows[at.saturating_sub(1)..end] {
         if row.chars().all(|ch| ch.is_whitespace() || codex_sparkle(ch)) {
             *row = "";
         }
     }
-    rows[at] = "› Ask Codex to do anything";
+    let composer: String = rows[at].chars().filter(|&ch| !codex_sparkle(ch)).collect();
+    if composer.trim_start().strip_prefix('›').is_some_and(|text| text.trim() == "Ask Codex to do anything") {
+        rows[at] = "› Ask Codex to do anything";
+    }
     rows.join("\n")
+}
+
+fn is_codex_rate_limit_banner(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("⚠ ") && trimmed.contains(" limit: ") && trimmed.ends_with(" · /status")
 }
 
 /// The transcript above an empty composer. Codex redraws the draft, hints and
@@ -81,12 +85,18 @@ fn codex_transcript(plain: &str) -> String {
     let transcript = rows[..at].join("\n");
     let transcript = transcript.trim_end();
     let (above, last) = transcript.rsplit_once('\n').unwrap_or(("", transcript));
-    let last = last.trim_start();
-    if last.starts_with("⚠ ") && last.contains(" limit: ") && last.ends_with(" · /status") {
-        above.trim().to_string()
-    } else {
-        transcript.trim_start().to_string()
+    if is_codex_rate_limit_banner(last) {
+        return above.trim().to_string();
     }
+    if !above.is_empty() {
+        let (above2, prev) = above.rsplit_once('\n').unwrap_or(("", above));
+        let spaced = format!("{} {}", prev.trim(), last.trim());
+        let joined = format!("{}{}", prev.trim_end(), last.trim_start());
+        if is_codex_rate_limit_banner(&spaced) || is_codex_rate_limit_banner(&joined) {
+            return above2.trim().to_string();
+        }
+    }
+    transcript.trim_start().to_string()
 }
 
 fn codex_welcome_only(plain: &str) -> bool {
@@ -106,6 +116,17 @@ fn codex_welcome_only(plain: &str) -> bool {
     false
 }
 
+fn has_codex_elapsed_timer(text: &str) -> bool {
+    let Some((head, _)) = text.split_once(" • esc to interrupt)") else {
+        return false;
+    };
+    head.rsplit_once('(').is_some_and(|(_, elapsed)| {
+        elapsed.ends_with('s')
+            && elapsed.bytes().any(|ch| ch.is_ascii_digit())
+            && elapsed.bytes().all(|ch| ch.is_ascii_digit() || matches!(ch, b's' | b'm' | b'h' | b' '))
+    })
+}
+
 /// Codex draws this elapsed-time indicator in the live region immediately
 /// above the composer. A startup redraw alone has no such indicator.
 fn codex_turn_running(plain: &str) -> bool {
@@ -113,15 +134,16 @@ fn codex_turn_running(plain: &str) -> bool {
     if !lines.any(|line| line.trim_start().starts_with('›')) {
         return false;
     }
-    lines.take(6).take_while(|line| !line.trim_start().starts_with('›')).any(|line| {
-        let Some((head, _)) = line.trim_start().split_once(" • esc to interrupt)") else {
-            return false;
-        };
-        head.rsplit_once('(').is_some_and(|(_, elapsed)| {
-            elapsed.ends_with('s')
-                && elapsed.bytes().any(|ch| ch.is_ascii_digit())
-                && elapsed.bytes().all(|ch| ch.is_ascii_digit() || matches!(ch, b's' | b'm' | b'h' | b' '))
-        })
+    let mut above: Vec<&str> = lines.take(12).take_while(|line| !line.trim_start().starts_with('›')).collect();
+    above.reverse();
+    if above.iter().any(|line| has_codex_elapsed_timer(line.trim_start())) {
+        return true;
+    }
+    // Handle a wrapped timer indicator split across two adjacent lines.
+    above.windows(2).any(|pair| {
+        let spaced = format!("{} {}", pair[0].trim(), pair[1].trim());
+        let joined = format!("{}{}", pair[0].trim_end(), pair[1].trim_start());
+        has_codex_elapsed_timer(&spaced) || has_codex_elapsed_timer(&joined)
     })
 }
 

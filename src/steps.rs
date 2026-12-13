@@ -139,6 +139,16 @@ pub const CODEX_UPDATE_DISMISS_COOLDOWN_SECS: i64 = 60;
 /// Timeout for each TCP attempt in [`default_connectivity_probe`].
 const NET_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Last background `auto_open` target recorded for a lane so repeated idle-shell
+/// reuse on the same pane/session falls back to a fresh session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoOpenAttempt {
+    #[serde(default)]
+    pub pane_id: String,
+    #[serde(default)]
+    pub agent_session: String,
+}
+
 /// `.state/ticker.json`: what the ticker compared against last time.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
@@ -195,6 +205,12 @@ pub struct State {
     /// later loss is news again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub coordinator_lost: BTreeMap<String, String>,
+    /// lane id -> the `(pane_id, agent_session)` last attempted by background
+    /// `auto_open`. When a lane remains offline on a later tick with the same
+    /// pane back at an idle shell and the same saved session, `auto_open` falls
+    /// back to a fresh session instead of looping on the dead session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub auto_open_attempts: BTreeMap<String, AutoOpenAttempt>,
     pub session_item_written: bool,
     /// thread id -> the retry-failure line last reported from its pane.
     pub error_seen: BTreeMap<String, String>,
@@ -3750,10 +3766,31 @@ pub fn routines_for_lanes_with(
     now: &jiff::Zoned,
     cached_threads: Option<&[Thread]>,
 ) -> Vec<anyhow::Error> {
-    routines_for_lanes_with_auto_open(project, state, online_lanes, project_md_error, now, cached_threads, |_, _| {
+    routines_for_lanes_with_auto_open(project, state, online_lanes, project_md_error, now, cached_threads, |_, _, _| {
         anyhow::bail!("auto_open unavailable in this context")
     })
     .0
+}
+
+fn lane_recorded_session(project: &Project, lane_id: &str) -> (String, String) {
+    if crate::lanes::split_in_use(project) {
+        let reg = crate::lanes::Registry::for_project(project);
+        if let Some(lane) = reg.get(lane_id) {
+            if !lane.pane_id.is_empty() || !lane.agent_session.is_empty() {
+                return (lane.pane_id.clone(), lane.agent_session.clone());
+            }
+            if reg.is_default(lane_id)
+                && let Some(c) = project.coordinator()
+            {
+                return (c.pane_id, c.agent_session);
+            }
+        }
+        return (String::new(), String::new());
+    }
+    project
+        .coordinator()
+        .map(|c| (c.pane_id, c.agent_session))
+        .unwrap_or_default()
 }
 
 pub fn routines_for_lanes_with_auto_open<F>(
@@ -3766,12 +3803,13 @@ pub fn routines_for_lanes_with_auto_open<F>(
     mut auto_open: F,
 ) -> (Vec<anyhow::Error>, Vec<String>)
 where
-    F: FnMut(&str, &str) -> anyhow::Result<()>,
+    F: FnMut(&str, &str, bool) -> anyhow::Result<()>,
 {
     let mut errors = Vec::new();
     let mut notes = Vec::new();
     let mut effective_online = online_lanes.clone();
     let mut failed_open_lanes: BTreeSet<String> = BTreeSet::new();
+    state.auto_open_attempts.retain(|lane, _| !online_lanes.contains(lane));
     let (routines, broken) = routine::load_all(project);
 
     let mut problems: Vec<(String, String, String)> = broken.into_iter().map(|b| (b.file, b.hash, b.error)).collect();
@@ -3925,9 +3963,25 @@ where
                     entry.no_coordinator += 1;
                     continue;
                 }
-                match auto_open(effective_lane, &r.name) {
+                let (prev_pane, prev_session) = lane_recorded_session(project, effective_lane);
+                let fresh_on_reuse = state.auto_open_attempts.get(effective_lane).is_some_and(|attempt| {
+                    !attempt.pane_id.is_empty()
+                        && !attempt.agent_session.is_empty()
+                        && attempt.pane_id == prev_pane
+                        && attempt.agent_session == prev_session
+                });
+                match auto_open(effective_lane, &r.name, fresh_on_reuse) {
                     Ok(()) => {
                         effective_online.insert(effective_lane.to_string());
+                        let (new_pane, new_session) = lane_recorded_session(project, effective_lane);
+                        if fresh_on_reuse || new_pane.is_empty() || new_session.is_empty() {
+                            state.auto_open_attempts.remove(effective_lane);
+                        } else {
+                            state.auto_open_attempts.insert(
+                                effective_lane.to_string(),
+                                AutoOpenAttempt { pane_id: new_pane, agent_session: new_session },
+                            );
+                        }
                         notes.push(format!("routine `{}`: auto-opened lane `{effective_lane}` in background", r.name));
                     }
                     Err(error) => {
@@ -3964,6 +4018,7 @@ where
     if let Some(reg) = &registry {
         let open_ids: BTreeSet<String> = reg.open_lanes().into_iter().map(|l| l.id.clone()).collect();
         routine::prune_closed_lane_states(&mut state.routines, &open_ids);
+        state.auto_open_attempts.retain(|lane, _| open_ids.contains(lane));
     }
     (errors, notes)
 }
