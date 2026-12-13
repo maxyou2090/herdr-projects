@@ -75,26 +75,51 @@ fn space_conflicts(space: &str, slug: &str, panes: &[Pane]) -> bool {
     })
 }
 
+fn canonical_or_raw(path: &str) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| Path::new(path).to_path_buf())
+}
+
 /// Prefer the recorded home, then a home still claimed by one of this project's
 /// coordinators. A record can point into another project after an in-place
 /// launch from there. Check the Space name and its panes before using that id.
 fn home_space(ctx: &Ctx, project: &Project, label: &str, record: Option<&Coordinator>, panes: &[Pane]) -> Option<String> {
     let recorded = record.map(|record| record.workspace_id.as_str()).unwrap_or_default();
-    let claimed = panes.iter().filter(|pane| {
-        pane.tokens.get(crate::labels::PROJECT_TOKEN) == Some(&project.slug)
-            && (pane.tokens.contains_key(crate::lanes::TOKEN)
-                || pane.tokens.get(crate::core::L_ROLE).is_some_and(|role| role == crate::labels::COORDINATOR_ROLE))
-    });
+    let claimed: Vec<&Pane> = panes
+        .iter()
+        .filter(|pane| {
+            pane.tokens.get(crate::labels::PROJECT_TOKEN) == Some(&project.slug)
+                && (pane.tokens.contains_key(crate::lanes::TOKEN)
+                    || pane.tokens.get(crate::core::L_ROLE).is_some_and(|role| role == crate::labels::COORDINATOR_ROLE))
+        })
+        .collect();
     let app_view = panes.iter().any(|pane| crate::core::is_app_space(pane_space(pane))) || crate::core::is_app_space(recorded);
     let app_view = app_view.then(|| crate::app::ls(ctx.runner)).flatten();
+    let home = record
+        .filter(|record| !record.cwd.is_empty())
+        .map(|record| canonical_or_raw(&record.cwd))
+        .unwrap_or_else(|| project.canonical_dir());
     std::iter::once(recorded)
-        .chain(claimed.map(pane_space))
+        .chain(claimed.iter().map(|pane| pane_space(pane)))
         .find(|space| {
             if space.is_empty() || space_conflicts(space, &project.slug, panes) {
                 return false;
             }
-            if let Some(name) = app_view.as_ref().and_then(|view| crate::app::space_name_in(view, space)) {
-                return name == label && name != crate::shell::SHELLS_SPACE_NAME;
+            if let Some(view) = app_view.as_ref()
+                && crate::core::is_app_space(space)
+            {
+                let Some((name, folder)) = crate::app::space_info_in(view, space) else {
+                    return false;
+                };
+                if name == crate::shell::SHELLS_SPACE_NAME {
+                    return false;
+                }
+                if name == label {
+                    return true;
+                }
+                if !folder.is_empty() {
+                    return canonical_or_raw(&folder) == home;
+                }
+                return claimed.iter().any(|pane| pane_space(pane) == *space);
             }
             let mut in_space = panes.iter().filter(|pane| pane_space(pane) == *space);
             if let Some(name) = in_space.clone().find_map(|pane| pane.tokens.get(crate::core::L_WS_LABEL).filter(|name| !name.is_empty())) {
@@ -150,7 +175,7 @@ pub(crate) fn keep_running_names(
     if crate::core::is_app_space(space) && !current.cwd.is_empty() {
         let home = recorded
             .filter(|record| !record.cwd.is_empty())
-            .map(|record| Path::new(&record.cwd).to_path_buf())
+            .map(|record| canonical_or_raw(&record.cwd))
             .unwrap_or_else(|| project.canonical_dir());
         // Core's cwd is the terminal's launch directory. Old run_here could
         // run the agent in the project home and record this Space as its own
@@ -158,7 +183,7 @@ pub(crate) fn keep_running_names(
         if !Path::new(&current.cwd).starts_with(&home) {
             let can_name = recorded.is_some_and(|record| record.workspace_id == space)
                 && herdr.app_shown(space, &current.terminal_id).is_some_and(|shown| {
-                    Path::new(&shown.space_folder) == home.as_path()
+                    (!shown.space_folder.is_empty() && canonical_or_raw(&shown.space_folder) == home)
                         || (shown.space_folder.is_empty() && shown.space == project.display_name())
                 });
             if !can_name {
@@ -270,7 +295,10 @@ fn pane_in_project(record: &Coordinator, pane: &Pane) -> bool {
 /// itself is open when any pane of the project is in it, thread or not, because
 /// that is what "the project's Space is open" means.
 fn pane_is_coordinator(record: &Coordinator, pane: &Pane) -> bool {
-    if pane.tokens.get(crate::core::L_ROLE).map(String::as_str) == Some("shell") {
+    if matches!(
+        pane.tokens.get(crate::core::L_ROLE).map(String::as_str),
+        Some("shell") | Some(crate::labels::THREAD_ROLE)
+    ) {
         return false;
     }
     let Some(slug) = recorded_slug(record) else {
@@ -920,6 +948,10 @@ pub struct OpenOptions {
     /// `ticker::start` and interactive output, and launches the agent without
     /// blocking for startup readiness.
     pub background: bool,
+    /// When `background` reuses the previously recorded idle-shell pane for the
+    /// same saved session after an earlier auto-open attempt, skip resume and
+    /// fall back to a fresh session.
+    pub fresh_on_reuse: bool,
 }
 
 /// The terminal `open` runs in, when the coordinator can start right there:
@@ -997,12 +1029,8 @@ pub(crate) fn blocks_session_args(kind: &str, args: &[String]) -> bool {
                     return true;
                 }
             }
-            _ if flag == "--image" || flag.starts_with("-i") => {
-                while args.next_if(|value| !value.starts_with('-')).is_some() {}
-                if args.peek().is_none() {
-                    return true; // A trailing --image would consume the appended command.
-                }
-            }
+            "--image" if inline => {}
+            _ if flag == "--image" || flag.starts_with("-i") => return true,
             // Codex already has a subcommand (e.g. resume, fork, or exec
             // resume) or an initial prompt. Preserve that invocation.
             _ if !arg.starts_with('-') || names_a_session(std::slice::from_ref(arg)) => return true,
@@ -1644,10 +1672,11 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
     // another harness. When the profile or `coordinator_agent_args` already
     // passes a session flag (`--continue`, `--conversation`, etc.), skip
     // appending resume args so the harness does not receive duplicate flags.
+    let skip_resume = options.new || (options.background && options.fresh_on_reuse && reusable.is_some());
     let resume = previous
         .as_ref()
         .filter(|r| {
-            !options.new
+            !skip_resume
                 && !blocks_session_args(&kind, &base_args)
                 && recorded_kind(&config, r) == kind
                 && recorded_profile(r) == profile.name
@@ -1821,26 +1850,46 @@ fn run_here(ctx: &Ctx, herdr: &Core, project: &Project, run: HereRun<'_>, transi
         let cmd = crate::runner::Cmd::new(crate::profiles::executable(kind), Duration::ZERO).args(args.iter().cloned()).cwd(&record.cwd).env("PWD", &record.cwd);
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let mut detected = false;
+        let mut resumed = false;
         let mut lock = Some(launch_lock);
         let mut startup = Ok(());
         let code = ctx.runner.run_foreground(&cmd, &mut || {
-            if let Some(lock) = lock.take() {
-                let resumed = crate::lifecycle::resume_launches(project, &lock);
-                drop(lock);
-                startup = resumed.and_then(|()| ticker::start(ctx));
-            }
-            if let Ok(_transition) = project.try_terminal_transition(false) {
-                if crate::lifecycle::require_launch_enabled(project).is_err() {
+            let adopted = if lock.is_some() {
+                adopt_here(herdr, project, record, run.lane_id)
+            } else if let Ok(_transition) = project.try_terminal_transition(false) {
+                if crate::lifecycle::require_no_profile_switch(project).is_err() {
                     return true;
                 }
-                detected = detected || adopt_here(herdr, project, record, run.lane_id);
+                adopt_here(herdr, project, record, run.lane_id)
+            } else {
+                false
+            };
+            detected = detected || adopted;
+            if detected && !resumed {
+                if let Some(lock) = lock.take() {
+                    let result = crate::lifecycle::resume_launches(project, &lock);
+                    drop(lock);
+                    startup = result.and_then(|()| ticker::start(ctx));
+                    resumed = true;
+                }
+            } else if std::time::Instant::now() >= deadline {
+                // Do not hold the exclusive transition lock past startup detection.
+                drop(lock.take());
             }
             detected || std::time::Instant::now() >= deadline
         })?;
-        if let Some(lock) = lock.take() {
-            crate::lifecycle::resume_launches(project, &lock)?;
-            drop(lock);
-            ticker::start(ctx)?;
+        if (detected || code == Some(0)) && !resumed {
+            if let Some(lock) = lock.take() {
+                crate::lifecycle::resume_launches(project, &lock)?;
+                drop(lock);
+                ticker::start(ctx)?;
+            } else if let Ok(lock) = project.terminal_transition() {
+                crate::lifecycle::resume_launches(project, &lock)?;
+                drop(lock);
+                ticker::start(ctx)?;
+            }
+        } else {
+            drop(lock.take());
         }
         startup?;
         Ok((code, detected))
@@ -1853,7 +1902,7 @@ fn run_here(ctx: &Ctx, herdr: &Core, project: &Project, run: HereRun<'_>, transi
         println!("resuming session {} failed; starting a fresh {kind}", record.agent_session);
         let (minted, retry_args) = fresh_retry(kind, run.base_args);
         let lock = project.terminal_transition()?;
-        crate::lifecycle::require_launch_enabled(project)?;
+        crate::lifecycle::require_no_profile_switch(project)?;
         if !herdr.fresh_terminal(&terminal).is_ok_and(|terminal| terminal.live()) {
             bail!("the foreground coordinator terminal {terminal} is gone");
         }

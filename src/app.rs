@@ -325,8 +325,16 @@ pub fn find_space_by_name(runner: &dyn Runner, name: &str) -> Option<String> {
 
 /// [`space_name`] over a view already read.
 pub fn space_name_in(view: &serde_json::Value, space: &str) -> Option<String> {
+    space_info_in(view, space).map(|(name, _)| name)
+}
+
+/// The displayed name and folder of a Space in a view already read (`herdr-app ls`).
+pub fn space_info_in(view: &serde_json::Value, space: &str) -> Option<(String, String)> {
     let found = view["spaces"].as_array()?.iter().find(|s| s["id"] == space)?;
-    Some(found["name"].as_str().unwrap_or_default().to_string())
+    Some((
+        found["name"].as_str().unwrap_or_default().to_string(),
+        found["folder"].as_str().unwrap_or_default().to_string(),
+    ))
 }
 
 /// [`shown`] over a view already read (`herdr-app ls`).

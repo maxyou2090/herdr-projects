@@ -323,18 +323,52 @@ pub fn needs_you_text(ctx: &Ctx, slugs: &[String]) -> Result<String> {
     Ok(out)
 }
 
+fn live_coordinator_agent<'a>(
+    agents: &'a [crate::core::Agent],
+    slug: &str,
+    lane_id: &str,
+    live: Option<&crate::coordinator::LivePane>,
+) -> Option<&'a crate::core::Agent> {
+    if let Some(pane_id) = live.map(|c| c.pane_id.as_str()).filter(|id| !id.is_empty())
+        && let Some(agent) = agents.iter().find(|a| a.pane_id == pane_id)
+    {
+        return Some(agent);
+    }
+    agents
+        .iter()
+        .filter(|a| {
+            a.tokens.get(crate::labels::PROJECT_TOKEN).map(String::as_str) == Some(slug)
+                && a.tokens.get(crate::lanes::TOKEN).map(String::as_str) == Some(lane_id)
+                && !matches!(
+                    a.tokens.get(crate::core::L_ROLE).map(String::as_str),
+                    Some("shell") | Some(crate::labels::THREAD_ROLE)
+                )
+        })
+        .max_by_key(|a| a.state_change_seq)
+}
+
 /// When this live coordinator last reported `Waiting for you` in its own pane
 /// and is not working right now: the progress record's `reported_at`, in epoch
 /// seconds. The report is `hp report`'s, so it has to be bound to the same
 /// socket, pane and terminal: a record from before a restart, or one left
 /// behind by a closed lane, never counts. Only the timestamp is published; the
 /// activity text itself stays on disk.
-fn coordinator_waiting_since(root: &Path, socket: &str, agents: &[crate::core::Agent], live: &crate::coordinator::LivePane) -> Option<i64> {
-    if live.pane_id.is_empty() || live.agent_status == "working" {
+fn coordinator_waiting_since(
+    root: &Path,
+    socket: &str,
+    agents: &[crate::core::Agent],
+    slug: &str,
+    lane_id: &str,
+    live: Option<&crate::coordinator::LivePane>,
+) -> Option<i64> {
+    let agent = live_coordinator_agent(agents, slug, lane_id, live)?;
+    if agent.agent_status == "working" {
         return None;
     }
-    let agent = agents.iter().find(|a| a.pane_id == live.pane_id)?;
-    let record = crate::progress::self_report(root, socket, &live.pane_id, &agent.terminal_id)?;
+    if agent.agent_status.is_empty() && live.is_some_and(|c| c.pane_id == agent.pane_id && c.agent_status == "working") {
+        return None;
+    }
+    let record = crate::progress::self_report(root, socket, &agent.pane_id, &agent.terminal_id)?;
     record.waiting().then_some(record.reported_at)
 }
 
@@ -415,9 +449,14 @@ fn json_value_with_replies(
                 .iter()
                 .map(|lane| {
                     let live = live_coords.iter().find(|c| c.lane == lane.id);
-                    let live_pane = live.map(|c| c.pane_id.as_str()).unwrap_or("");
-                    let waiting_since = live.and_then(|c| {
-                        view.and_then(|v| coordinator_waiting_since(&ctx.root, &v.socket, &v.agents, c))
+                    let live_agent = view.and_then(|v| live_coordinator_agent(&v.agents, &project.slug, &lane.id, live));
+                    let live_pane = live
+                        .map(|c| c.pane_id.as_str())
+                        .filter(|id| !id.is_empty())
+                        .or_else(|| live_agent.map(|a| a.pane_id.as_str()))
+                        .unwrap_or("");
+                    let waiting_since = view.and_then(|v| {
+                        coordinator_waiting_since(&ctx.root, &v.socket, &v.agents, &project.slug, &lane.id, live)
                     });
                     let mut lane_json = serde_json::json!({
                         "id": lane.id,

@@ -1160,6 +1160,7 @@ pub fn run() -> Result<()> {
                     lane,
                     lane_name,
                     background: false,
+                    fresh_on_reuse: false,
                 },
             )
         }

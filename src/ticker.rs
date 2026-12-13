@@ -1617,6 +1617,7 @@ fn auto_open_lane_in_background(
     project: &Project,
     session_socket: Option<&str>,
     lane_id: &str,
+    fresh_on_reuse: bool,
 ) -> Result<()> {
     let lane_opt = if crate::lanes::split_in_use(project) {
         let reg = crate::lanes::Registry::for_project(project);
@@ -1646,6 +1647,7 @@ fn auto_open_lane_in_background(
             session: crate::paths::SessionFlags { session },
             lane: lane_opt,
             background: true,
+            fresh_on_reuse,
             ..Default::default()
         },
     )
@@ -1708,7 +1710,9 @@ fn routine_pass_for_lanes_with_open(
         problem,
         &zoned,
         cached_threads,
-        |lane_id, _routine_name| auto_open_lane_in_background(ctx, project, session_socket, lane_id),
+        |lane_id, _routine_name, fresh_on_reuse| {
+            auto_open_lane_in_background(ctx, project, session_socket, lane_id, fresh_on_reuse)
+        },
     );
     for note in notes {
         log.line(&format!("{}: {note}", project.slug));

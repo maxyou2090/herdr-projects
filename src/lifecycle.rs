@@ -233,9 +233,6 @@ fn close_inner(ctx: &Ctx, slug: &str, flags: &SessionFlags, result: &mut CloseRe
     result.session = bound.unwrap_or(session.socket);
     project::write_json(&project.state_dir().join("launch-intent.json"), &LaunchIntent { paused: true, session: result.session.clone() })?;
     result.paused = true;
-    // Clear any stale switch freeze now that the project is explicitly paused
-    // under the exclusive terminal transition lock, preventing a close+switch deadlock.
-    clear_profile_switch_pending(&project)?;
 
     let core = Core::new(ctx.env.hc_bin(), &result.session, ctx.runner);
     let ownership = Ownership::new(&project);
@@ -278,6 +275,11 @@ fn close_inner(ctx: &Ctx, slug: &str, flags: &SessionFlags, result: &mut CloseRe
         inventory = core.close_inventory().context("could not refresh project terminals")?;
     }
     result.verified = true;
+    if result.remaining.is_empty() && result.failures.is_empty() {
+        // Clear any stale switch freeze once close succeeds with no panes remaining
+        // under the exclusive terminal transition lock, preventing a close+switch deadlock.
+        clear_profile_switch_pending(&project)?;
+    }
     Ok(())
 }
 
