@@ -399,6 +399,17 @@ pub(crate) fn running_agy_id(
     Some(id)
 }
 
+/// AGY migrated OAuth tokens from plaintext `antigravity-oauth-token` to OS
+/// keyring unified auth, leaving `~/.gemini/antigravity-unified-session` as a
+/// marker file. Accept `account: None` only when that unified session marker
+/// is present and no legacy plaintext token file exists.
+fn agy_unified_session(store_path: &Path) -> bool {
+    !store_path.join("antigravity-oauth-token").exists()
+        && store_path
+            .parent()
+            .is_some_and(|dir| dir.join("antigravity-unified-session").is_file())
+}
+
 pub(crate) fn native(
     ctx: &Ctx,
     origin: &Origin,
@@ -415,7 +426,7 @@ pub(crate) fn native(
     }
     match origin.kind.as_str() {
         "agy" => {
-            if current.account.is_none() {
+            if current.account.is_none() && !agy_unified_session(&current.path) {
                 bail!("the current AGY login could not be compared with the saved login");
             }
             agy_summary(ctx, origin, cwd)?;
@@ -852,7 +863,7 @@ fn verified_agy_store(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<PathBuf> 
         .store
         .as_ref()
         .context("the AGY local storage domain is unavailable")?;
-    if saved.account.is_none() {
+    if saved.account.is_none() && !agy_unified_session(&saved.path) {
         bail!("the saved AGY login could not be verified");
     }
     if store(ctx, "agy", cwd, &[]).as_ref() != Some(saved) {
