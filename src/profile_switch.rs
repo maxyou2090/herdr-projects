@@ -210,6 +210,40 @@ pub(crate) struct ProjectPlan {
     pub(crate) result: String,
 }
 
+impl ProjectPlan {
+    /// True when every scoped default in this project already equals `profile`.
+    pub(crate) fn defaults_already_match(&self, profile: &str) -> bool {
+        self.defaults.iter().all(|e| e.before == profile)
+    }
+
+    /// True when this project has any in-scope live pane that is not already
+    /// running the target profile and storage domain (including panes with
+    /// source issues that must be surfaced to the caller).
+    pub(crate) fn has_pane_work(&self, profile: &str, kind: &str) -> bool {
+        self.items.iter().any(|item| {
+            if item.source_issue == "role outside selected scope" {
+                return false;
+            }
+            if !item.source_issue.is_empty() {
+                return true;
+            }
+            !item.already_on_target(profile, kind)
+        })
+    }
+
+    /// True when this project is a complete no-op for the target profile:
+    /// all scoped defaults already match, and either reopening is not active
+    /// (closed, unopened, or reopen disabled) or every in-scope live pane is
+    /// already running the target profile and storage domain.
+    pub(crate) fn is_noop(&self, profile: &str, kind: &str, consider_reopen: bool) -> bool {
+        self.defaults_already_match(profile)
+            && (!consider_reopen
+                || self.closed
+                || self.unopened
+                || !self.has_pane_work(profile, kind))
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Job {
     pub(crate) id: String,
@@ -222,6 +256,8 @@ pub(crate) struct Job {
     pub(crate) unavailable: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) closed_projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) already_on_target_projects: Vec<String>,
     #[serde(default)]
     pub(crate) released: bool,
     /// Applied from `--yes` instead of a person's confirmation; kept out of
@@ -646,13 +682,21 @@ fn inspect(
                     &project.slug,
                 );
                 let target_args = args(ctx, project, config, profile, role, &cwd)?;
-                let issue = if !live_source(&fate)
-                    || fate.status_app != origin.kind
-                    || name.is_empty()
-                    || agent.terminal_id.is_empty()
-                    || cwd.is_empty()
-                {
+                let target_store = history::store(ctx, profile.agent(), &cwd, &target_args);
+                let live_verified = live_source(&fate)
+                    && fate.status_app == origin.kind
+                    && !name.is_empty()
+                    && !agent.terminal_id.is_empty()
+                    && !cwd.is_empty();
+                let same_target = live_verified
+                    && origin.profile == profile.name
+                    && origin.kind == profile.agent()
+                    && origin.store.is_some()
+                    && origin.store == target_store;
+                let issue = if !live_verified {
                     "pane has no verified running managed process"
+                } else if same_target {
+                    ""
                 } else if permitted.is_err() {
                     "target profile is outside the role’s allow-list"
                 } else if exit_command(&origin.kind).is_none() {
@@ -662,11 +706,7 @@ fn inspect(
                 } else {
                     launch_conflict(profile.agent(), &target_args).unwrap_or("")
                 };
-                (
-                    hash(&target_args)?,
-                    history::store(ctx, profile.agent(), &cwd, &target_args),
-                    issue.to_string(),
-                )
+                (hash(&target_args)?, target_store, issue.to_string())
             }
             Some(role) if !scope.includes(role) => {
                 (String::new(), None, "role outside selected scope".into())
@@ -679,17 +719,19 @@ fn inspect(
         });
         if plan_mode.is_app() && source_issue.is_empty() {
             let same_profile = origin.profile == profile.name && origin.kind == profile.agent();
-            source_issue = if agent.terminal_id == ctx.env.this_terminal().unwrap_or("")
+            let same_target =
+                same_profile && origin.store.is_some() && origin.store == target_store;
+            source_issue = if same_target {
+                String::new()
+            } else if same_profile && origin.store.is_none() {
+                "running storage domain could not be verified".into()
+            } else if agent.terminal_id == ctx.env.this_terminal().unwrap_or("")
                 && core::same_session(&record.socket, ctx.env.this_session())
             {
                 "run the switch from a separate Shells pane".into()
-            } else if same_profile && origin.store.is_none() {
-                "running storage domain could not be verified".into()
-            } else if !(same_profile && origin.store == target_store)
-                && screen.as_deref().is_some_and(|screen| {
-                    crate::trust_screen::detect(&agent.agent, screen).is_some()
-                })
-            {
+            } else if screen.as_deref().is_some_and(|screen| {
+                crate::trust_screen::detect(&agent.agent, screen).is_some()
+            }) {
                 "pane is showing a trust prompt".into()
             } else {
                 String::new()
@@ -817,12 +859,21 @@ fn snapshot(
     include_unopened: bool,
     allow_closed_defaults: bool,
     reopen: bool,
+    consider_reopen: bool,
     mode: SnapshotMode<'_>,
 ) -> Result<Job> {
     let mut views = BTreeMap::new();
     let mut projects = Vec::new();
     let mut unavailable = BTreeSet::new();
     let mut closed_projects = Vec::new();
+    let mut already_on_target_projects = Vec::new();
+    let mut record_plan = |plan: ProjectPlan| {
+        if plan.is_noop(&profile.name, profile.agent(), consider_reopen) {
+            already_on_target_projects.push(plan.slug);
+        } else {
+            projects.push(plan);
+        }
+    };
     for slug in slugs {
         let project = Project::load(&ctx.root, slug)?;
         let gate = match mode {
@@ -876,7 +927,7 @@ fn snapshot(
             match defaults_only_plan(ctx, config, profile, scope, &project) {
                 Ok(mut plan) => {
                     plan.closed = true;
-                    projects.push(plan);
+                    record_plan(plan);
                 }
                 Err(err) => {
                     unavailable.insert(snapshot_error(
@@ -911,13 +962,13 @@ fn snapshot(
                     }
                 };
                 match plan {
-                    Some(plan) => projects.push(plan),
+                    Some(plan) => record_plan(plan),
                     // An unopened project still holds saved defaults; cover it
                     // for --all-projects and for explicitly named --project selections.
                     None if include_unopened => match defaults_only_plan(
                         ctx, config, profile, scope, &project,
                     ) {
-                        Ok(plan) => projects.push(plan),
+                        Ok(plan) => record_plan(plan),
                         Err(err) => {
                             unavailable.insert(snapshot_error(
                                 mode, slug, "cannot read saved defaults", format_args!("{err:#}"),
@@ -932,7 +983,7 @@ fn snapshot(
                     continue;
                 }
                 match defaults_only_plan(ctx, config, profile, scope, &project) {
-                    Ok(plan) => projects.push(plan),
+                    Ok(plan) => record_plan(plan),
                     Err(err) => {
                         unavailable.insert(snapshot_error(
                             mode, slug, "cannot read saved defaults", format_args!("{err:#}"),
@@ -955,6 +1006,7 @@ fn snapshot(
         projects,
         unavailable: unavailable.into_iter().collect(),
         closed_projects,
+        already_on_target_projects,
         released: false,
         non_interactive: false,
     })
@@ -1129,7 +1181,7 @@ fn write_defaults(
     project: &Project,
     profile: &Profile,
     _lock: ProjectLock,
-) -> Result<()> {
+) -> Result<bool> {
     let config = profiles::load(&ctx.config_dir)?;
     if config.get(&profile.name).as_ref() != Some(profile) {
         bail!("target profile changed since confirmation");
@@ -1158,7 +1210,7 @@ fn write_defaults(
     if changed {
         project::write_atomic(&project.project_md(), text.as_bytes())?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn owner_current(
@@ -1919,7 +1971,7 @@ fn apply(
             write_defaults(ctx, &plan, &project, profile, lock)
         })();
         match defaults {
-            Ok(()) => {
+            Ok(changed) => {
                 // A decision shown at preview and confirmed (an allow-list
                 // that does not name the target) is an expected exclusion,
                 // not an incomplete switch, but it must never be reported as
@@ -1927,19 +1979,28 @@ fn apply(
                 let skipped: Vec<&str> = plan
                     .defaults
                     .iter()
-                    .filter(|e| !e.allowed())
+                    .filter(|e| !e.allowed() && e.before != profile.name)
                     .map(|e| e.key.trim_end_matches("_profile"))
                     .collect();
                 job.projects[p].result = if skipped.is_empty() {
-                    "authorised project defaults applied".into()
+                    if !changed && plan.defaults_already_match(&profile.name) {
+                        "project defaults already match target profile".into()
+                    } else {
+                        "authorised project defaults applied".into()
+                    }
                 } else {
                     let reason = plan
                         .defaults
                         .iter()
-                        .find(|e| !e.allowed())
+                        .find(|e| !e.allowed() && e.before != profile.name)
                         .map(|e| e.decision.as_str())
                         .unwrap_or_default();
-                    if skipped.len() == plan.defaults.len() {
+                    let changed_any = changed
+                        || plan
+                            .defaults
+                            .iter()
+                            .any(|e| e.allowed() && e.before != profile.name);
+                    if !changed_any {
                         format!("project defaults skipped: {} ({reason})", skipped.join(", "))
                     } else {
                         format!("project defaults partly applied; skipped: {} ({reason})", skipped.join(", "))
@@ -1955,6 +2016,8 @@ fn apply(
         if job.reopen && !plan.closed {
             let work = plan.items.iter().any(|item| {
                 item.source_issue.is_empty()
+                    && !(item.phase == Phase::Pending
+                        && item.already_on_target(&profile.name, profile.agent()))
                     && (item.phase == Phase::Pending || item.phase.in_transition())
             });
             if work && !paused(&project) {
@@ -1972,6 +2035,15 @@ fn apply(
                 }
                 if item.phase == Phase::Complete {
                     partial |= item.incomplete();
+                    continue;
+                }
+                if item.phase == Phase::Pending
+                    && item.already_on_target(&profile.name, profile.agent())
+                {
+                    let mut done = item.clone();
+                    done.phase = Phase::Complete;
+                    done.result = "already runs the target profile and storage domain".into();
+                    save_item(ctx, job, p, i, &done)?;
                     continue;
                 }
                 // Do not expand the displayed reopen set if a blocked pane
@@ -2089,6 +2161,8 @@ pub(crate) fn retryable(job: &Job, exclusions: &BTreeMap<String, String>) -> boo
                     && !plan.closed
                     && plan.items.iter().any(|item| {
                         item.source_issue.is_empty()
+                            && !(item.phase == Phase::Pending
+                                && item.already_on_target(&job.profile, &job.kind))
                             && (item.phase == Phase::Pending || item.phase.in_transition())
                     })))
     })
@@ -2122,6 +2196,7 @@ fn recorded_partial(job: &Job, exclusions: &BTreeMap<String, String>) -> bool {
     !job.unavailable.is_empty()
         || job.projects.iter().any(|plan| {
             let defaults_complete = plan.result == "authorised project defaults applied"
+                || plan.result == "project defaults already match target profile"
                 || plan.result.starts_with("project defaults skipped:")
                 || plan.result.starts_with("project defaults partly applied; skipped:");
             exclusions.contains_key(&plan.slug)
@@ -2321,6 +2396,7 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
             selected_projects.clone()
         };
         let allow_closed_defaults = !all_projects && !selected_projects.is_empty();
+        let consider_reopen = options.reopen || (interactive && !options.no_reopen);
         let mut job = snapshot(
             ctx,
             &config,
@@ -2330,6 +2406,7 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
             explicit_selection,
             allow_closed_defaults,
             options.reopen,
+            consider_reopen,
             SnapshotMode::Legacy { preview: options.preview },
         )?;
         job.non_interactive = options.yes;
@@ -2354,6 +2431,10 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
         return Ok(());
     }
     if job.projects.is_empty() {
+        if !job.already_on_target_projects.is_empty() && job.unavailable.is_empty() {
+            switch_ui::render_outcome(&job, &exclusions, false);
+            return Ok(());
+        }
         if explicit_selection {
             bail!("no eligible projects in this selection");
         }
@@ -2371,6 +2452,24 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
                 println!("已取消。");
                 return Ok(());
             }
+        }
+    }
+
+    // If reopening is off on a new plan (e.g. user declined reopen or no panes
+    // were immediately reopenable), prune projects whose defaults already match.
+    if !is_retry && !job.reopen {
+        let mut remaining = Vec::with_capacity(job.projects.len());
+        for plan in job.projects {
+            if plan.is_noop(&job.profile, &job.kind, false) {
+                job.already_on_target_projects.push(plan.slug);
+            } else {
+                remaining.push(plan);
+            }
+        }
+        job.projects = remaining;
+        if job.projects.is_empty() && job.unavailable.is_empty() {
+            switch_ui::render_outcome(&job, &exclusions, false);
+            return Ok(());
         }
     }
 
@@ -2438,13 +2537,15 @@ fn app_snapshot(
         true,
         !options.all_projects,
         options.reopen,
+        options.reopen,
         mode,
     )?;
     job.non_interactive = true;
 
     // Job IDs are generated anew for each command. The token commits to the
     // resolved target project set and directory identities, profile, scope,
-    // reopen choice, close intent, defaults edits, and live pane snapshot.
+    // reopen choice, close intent, defaults edits, skipped no-op projects,
+    // and live pane snapshot.
     let mut project_identities = Vec::with_capacity(resolved_slugs.len());
     for slug in resolved_slugs {
         let project = Project::load(&ctx.root, slug)?;
@@ -2470,8 +2571,9 @@ fn app_snapshot(
         &job.projects,
         &job.unavailable,
         &job.closed_projects,
+        &job.already_on_target_projects,
     ))?;
-    Ok((job, profile, format!("hp-plan-v2-{digest}")))
+    Ok((job, profile, format!("hp-plan-v3-{digest}")))
 }
 
 fn run_app(ctx: &Ctx, options: &Options) -> Result<()> {
@@ -2493,7 +2595,11 @@ fn run_app(ctx: &Ctx, options: &Options) -> Result<()> {
             switch_ui::Style::plain(),
         );
         if job.projects.is_empty() {
-            text.push_str("操作：当前没有可执行切换的项目。\n");
+            if !job.already_on_target_projects.is_empty() && job.unavailable.is_empty() {
+                text.push_str("操作：所有目标项目均已是目标配置，无需修改配置或重开窗格。\n");
+            } else {
+                text.push_str("操作：当前没有可执行切换的项目。\n");
+            }
         } else if job.reopen {
             if all_closed {
                 text.push_str("操作：仅更新默认配置；已关闭项目已跳过重开并保持关闭状态。\n");
@@ -2511,7 +2617,65 @@ fn run_app(ctx: &Ctx, options: &Options) -> Result<()> {
         let resolved_slugs = resolve_app_slugs(ctx, options)?;
         let (job, profile, plan_token) =
             app_snapshot(ctx, options, &resolved_slugs, SnapshotMode::AppPreview)?;
-        println!("{}", serde_json::json!({ "plan_token": plan_token, "text": render(&job, &profile) }));
+        let projects: Vec<_> = job
+            .projects
+            .iter()
+            .map(|plan| {
+                let defaults_to_update: Vec<&str> = plan
+                    .defaults
+                    .iter()
+                    .filter(|e| e.allowed() && e.before != job.profile)
+                    .map(|e| e.key.as_str())
+                    .collect();
+                let panes_to_reopen = if job.reopen && !plan.closed {
+                    plan.items
+                        .iter()
+                        .filter(|item| {
+                            item.source_issue.is_empty()
+                                && !item.already_on_target(&job.profile, &job.kind)
+                                && source_can_exit(&item.state)
+                                && item.draft == "Empty"
+                        })
+                        .count()
+                } else {
+                    0
+                };
+                let panes_already_on_target = if job.reopen && !plan.closed {
+                    plan.items
+                        .iter()
+                        .filter(|item| {
+                            item.source_issue.is_empty()
+                                && item.already_on_target(&job.profile, &job.kind)
+                        })
+                        .count()
+                } else {
+                    0
+                };
+                serde_json::json!({
+                    "slug": plan.slug,
+                    "closed": plan.closed,
+                    "unopened": plan.unopened,
+                    "defaults_to_update": defaults_to_update,
+                    "panes_to_reopen": panes_to_reopen,
+                    "panes_already_on_target": panes_already_on_target,
+                })
+            })
+            .collect();
+        let noop = job.projects.is_empty()
+            && job.unavailable.is_empty()
+            && !job.already_on_target_projects.is_empty();
+        println!(
+            "{}",
+            serde_json::json!({
+                "plan_token": plan_token,
+                "text": render(&job, &profile),
+                "projects": projects,
+                "skipped_already_on_target": job.already_on_target_projects,
+                "skipped_closed": job.closed_projects,
+                "unavailable": job.unavailable,
+                "noop": noop,
+            })
+        );
         return Ok(());
     }
 
@@ -2524,7 +2688,10 @@ fn run_app(ctx: &Ctx, options: &Options) -> Result<()> {
     if token != expected {
         bail!("{stale}");
     }
-    if preview.projects.is_empty() {
+    let all_noop = preview.projects.is_empty()
+        && preview.unavailable.is_empty()
+        && !preview.already_on_target_projects.is_empty();
+    if preview.projects.is_empty() && !all_noop {
         bail!("no eligible projects in this selection; review the JSON preview");
     }
 
@@ -2566,6 +2733,10 @@ fn run_app(ctx: &Ctx, options: &Options) -> Result<()> {
     }
 
     print!("{}", render(&job, &profile));
+    if all_noop {
+        switch_ui::render_outcome(&job, &exclusions, false);
+        return Ok(());
+    }
     execute(ctx, job, &profile, &exclusions, Some(confirmed))
 }
 
