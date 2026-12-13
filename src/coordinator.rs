@@ -1988,9 +1988,9 @@ pub fn keep_names(herdr: &Core, project: &Project, pane: &str) -> (String, Strin
 
 /// [`keep_names`] for a known lane id (or `None` for a pre-lane project).
 /// Refreshes `hp_tab_label` and the app's tab title to the lane handle alone
-/// (the default line's id `c-1`, a person-named lane's word, an automatic
-/// lane's `coordinator<N>` — never the project's display name, t-0235) only
-/// when they differ.
+/// (the default or automatic lane's id `c-1`/`c-2`/..., or a person-named
+/// lane's word — never the project's display name, t-0235/t-0339) only when
+/// they differ.
 pub fn keep_names_for_lane(herdr: &Core, project: &Project, pane: &str, lane_id: Option<&str>) -> (String, String) {
     if pane.is_empty() {
         return (String::new(), String::new());
@@ -3343,7 +3343,7 @@ mod tests {
         keep_names_for_lane(&herdr, &project, &t2.address, Some("c-2"));
         keep_names_for_lane(&herdr, &project, &t3.address, Some("c-3"));
         assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t1.address)], "c-1", "the default lane's tab is its id, not `Law`");
-        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t2.address)], "coordinator2");
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t2.address)], "c-2");
         assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t3.address)], "fixbug");
 
         let before = app.calls.borrow().len();

@@ -1076,17 +1076,18 @@ mod tests {
 
         let view = crate::app::ls(&app).unwrap();
         let notes = coordinator_name_notes(&herdr, &project, &view, None);
-        // t2 needs no rename: its legacy `coordinator2` name is what an extra
-        // automatic lane reads as now, so only t1 and t3 are flagged.
-        assert_eq!(notes.len(), 2, "the legacy tabs that differ should be flagged: {notes:?}");
+        // All three legacy tabs (`coordinator`, `coordinator2`, `coordinator`)
+        // differ from the current titles (`c-1`, `c-2`, `fixbug`).
+        assert_eq!(notes.len(), 3, "all legacy tabs that differ should be flagged: {notes:?}");
         assert!(notes.iter().any(|n| n.contains("`c-1`")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("`c-2`")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("`fixbug`")), "{notes:?}");
 
         let fixed = sync_coordinator_names(&herdr, &project, Some(&view), None, true, &app);
-        assert_eq!(fixed.len(), 2, "{fixed:?}");
+        assert_eq!(fixed.len(), 3, "{fixed:?}");
         assert!(fixed.iter().all(|(ok, msg)| *ok == Some(true) && msg.starts_with("fixed:")), "{fixed:?}");
         assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t1.address)], "c-1", "the default lane's tab is its id, not `Law` (t-0235)");
-        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t2.address)], "coordinator2", "an automatic lane's title is its handle, already right");
+        assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t2.address)], "c-2", "an automatic lane's title is its id, matching c-1 (t-0339)");
         assert_eq!(app.tab_names.borrow()[&format!("apptab-{}", t3.address)], "fixbug");
 
         let refreshed_view = crate::app::ls(&app).unwrap();
