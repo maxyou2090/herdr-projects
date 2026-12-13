@@ -2263,13 +2263,14 @@ impl Item {
     }
 
     pub(crate) fn native_resume(&self) -> NativeResume {
-        if self.result.contains("native session rejected")
-            || (!self.target_id.is_empty() && !self.observed_target_id.is_empty()
+        if self.resume.is_none() {
+            NativeResume::NotRequested
+        } else if self.result.contains("native session rejected")
+            || (!self.target_id.is_empty()
+                && !self.observed_target_id.is_empty()
                 && self.target_id != self.observed_target_id)
         {
             NativeResume::Mismatch
-        } else if self.resume.is_none() {
-            NativeResume::NotRequested
         } else if !self.target_id.is_empty() && self.observed_target_id == self.target_id {
             NativeResume::Confirmed
         } else {
@@ -2290,7 +2291,6 @@ impl Item {
     pub(crate) fn incomplete(&self) -> bool {
         self.native_resume() == NativeResume::Mismatch
             || self.handoff_status() == Handoff::Pending
-            || self.result.contains("excerpt unavailable")
     }
 
     pub(crate) fn can_verify_resume(&self, kind: &str) -> bool {
