@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -111,12 +112,21 @@ pub(crate) fn store(ctx: &Ctx, kind: &str, cwd: &str, args: &[String]) -> Option
     })
 }
 
+fn is_executable(arg: &str, name: &str) -> bool {
+    Path::new(arg).file_name().is_some_and(|part| part == name)
+}
+
+fn is_script_runtime(arg: &str) -> bool {
+    matches!(
+        Path::new(arg).file_name().and_then(|part| part.to_str()),
+        Some("node" | "bun" | "deno")
+    )
+}
+
 pub(crate) fn running_store(ctx: &Ctx, kind: &str, cwd: &str, argv: &[String]) -> Option<Store> {
     if kind == "agy" {
         return store(ctx, kind, cwd, &[]);
     }
-    let is_executable =
-        |arg: &str, name: &str| Path::new(arg).file_name().is_some_and(|part| part == name);
     let (program, args) = argv.split_first()?;
     let expected = crate::profiles::executable(kind);
     let flags = if is_executable(program, "hp-agent") {
@@ -127,6 +137,12 @@ pub(crate) fn running_store(ctx: &Ctx, kind: &str, cwd: &str, argv: &[String]) -
         flags
     } else if is_executable(program, expected) {
         args
+    } else if is_script_runtime(program) {
+        let (script, flags) = args.split_first()?;
+        if !is_executable(script, expected) {
+            return None;
+        }
+        flags
     } else {
         return None;
     };
@@ -152,11 +168,11 @@ pub(crate) fn running_store(ctx: &Ctx, kind: &str, cwd: &str, argv: &[String]) -
 
 // Match the managed wrapper and a single direct child of the expected harness.
 fn harness_pid(ctx: &Ctx, kind: &str, pid: u32, argv: &[String], timeout: Duration) -> Option<u32> {
-    let executable = |arg: &str, name: &str| Path::new(arg).file_name().is_some_and(|p| p == name);
+    let expected = crate::profiles::executable(kind);
     let (program, args) = argv.split_first()?;
-    if executable(program, kind) {
+    if is_executable(program, expected) {
         Some(pid)
-    } else if executable(program, "hp-agent") && executable(args.first()?, kind) {
+    } else if is_executable(program, "hp-agent") && is_executable(args.first()?, expected) {
         let out = ctx
             .runner
             .run(&Cmd::new("ps", timeout).args(["-axo", "pid=,ppid=,comm="]))
@@ -165,10 +181,14 @@ fn harness_pid(ctx: &Ctx, kind: &str, pid: u32, argv: &[String], timeout: Durati
             return None;
         }
         let mut children = out.stdout.lines().filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let child = fields.next()?.parse::<u32>().ok()?;
-            let parent = fields.next()?.parse::<u32>().ok()?;
-            (parent == pid && executable(fields.next()?, kind)).then_some(child)
+            let rest = line.trim_start();
+            let (child_str, rest) = rest.split_once(char::is_whitespace)?;
+            let rest = rest.trim_start();
+            let (parent_str, rest) = rest.split_once(char::is_whitespace)?;
+            let comm = rest.trim();
+            let child = child_str.parse::<u32>().ok()?;
+            let parent = parent_str.parse::<u32>().ok()?;
+            (parent == pid && !comm.is_empty() && is_executable(comm, expected)).then_some(child)
         });
         let child = children.next()?;
         if children.next().is_some() {
@@ -356,15 +376,20 @@ pub(crate) fn running_agy_id(
     if file.metadata().ok()?.ino() != *inode {
         return None;
     }
-    let workspace = format!(
-        "Creating CLI server backend: product=antigravity workspaceDirs=[{cwd}] appDataDir={} ",
-        saved.path.display()
-    );
-    let reader = BufReader::new(file.take(meta.len()));
+    let backend_prefix = "Creating CLI server backend: product=antigravity workspaceDirs=[";
+    let app_data_suffix = format!("] appDataDir={} ", saved.path.display());
+    let mut reader = BufReader::new(file.take(meta.len()));
+    let mut buf = Vec::new();
     let mut backend = false;
     let mut id = None;
-    for line in reader.lines() {
-        let line = line.ok()?;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches(['\r', '\n']);
         let Some((header, message)) = line.split_once("] ") else {
             continue;
         };
@@ -372,7 +397,11 @@ pub(crate) fn running_agy_id(
             continue;
         }
         if message.starts_with("Creating CLI server backend:") {
-            if backend || !message.starts_with(&workspace) {
+            let matched = message
+                .strip_prefix(backend_prefix)
+                .and_then(|rest| rest.split_once(&app_data_suffix))
+                .is_some_and(|(workspace_dir, _)| same_dir(Path::new(workspace_dir), Path::new(cwd)));
+            if backend || !matched {
                 return None;
             }
             backend = true;
@@ -476,11 +505,16 @@ fn session_file(root: &Path, id: &str, cwd: &str, codex: bool) -> Result<PathBuf
         bail!("no native session ID was reported");
     }
     let supplied = Path::new(id);
+    let supplied_canonical = supplied.is_absolute().then(|| supplied.canonicalize().ok()).flatten();
     let underscore_suffix = format!("_{id}.jsonl");
     let dash_suffix = format!("-{id}.jsonl");
     let mut found = None;
     visit_session_files(root, codex, |path| {
-        let matches_path = supplied.is_absolute() && supplied == path;
+        let matches_path = supplied.is_absolute()
+            && (supplied == path
+                || supplied_canonical
+                    .as_ref()
+                    .is_some_and(|canon| canon == &path || path.canonicalize().ok().as_ref() == Some(canon)));
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         if !matches_path
             && !name.ends_with(&underscore_suffix)
@@ -686,7 +720,7 @@ fn codex_reply(bytes: &[u8], cwd: &str) -> Option<ReplyPreview> {
             contexts.insert(turn.to_owned(), same_workspace);
         } else if record["type"] == "event_msg"
             && payload["type"] == "task_complete"
-            && contexts.get(turn) == Some(&true)
+            && contexts.get(turn).copied().unwrap_or(true)
             && let Some(text) = payload["last_agent_message"].as_str()
             && let Some(preview) = reply_preview(&record, text)
         {
@@ -753,7 +787,8 @@ fn query(ctx: &Ctx, db: &Path, sql: &str) -> Result<Vec<Value>> {
     // Use it only while the main file is stable and there are no WAL frames
     // to lose. An active WAL must be read through ordinary SQLite locking.
     if !out.success()
-        && out.stderr.contains("unable to open database file")
+        && (out.stderr.contains("unable to open database file")
+            || out.stderr.contains("readonly database"))
         && let Some(before) = checkpointed(db)
     {
         out = read(&immutable_uri(db))?;
@@ -774,7 +809,7 @@ fn query(ctx: &Ctx, db: &Path, sql: &str) -> Result<Vec<Value>> {
     serde_json::from_str(&out.stdout).context("the SQLite reader returned an unexpected format")
 }
 
-fn checkpointed(db: &Path) -> Option<(u64, std::time::SystemTime)> {
+fn checkpointed(db: &Path) -> Option<(u64, u64, u64, std::time::SystemTime)> {
     let mut wal = db.as_os_str().to_os_string();
     wal.push("-wal");
     match fs::metadata(wal) {
@@ -783,12 +818,12 @@ fn checkpointed(db: &Path) -> Option<(u64, std::time::SystemTime)> {
         _ => return None,
     }
     let meta = fs::metadata(db).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+    Some((meta.dev(), meta.ino(), meta.len(), meta.modified().ok()?))
 }
 
 fn immutable_uri(db: &Path) -> String {
     let mut uri = String::from("file:");
-    for byte in db.to_string_lossy().bytes() {
+    for &byte in db.as_os_str().as_bytes() {
         if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
             uri.push(char::from(byte));
         } else {
@@ -799,7 +834,7 @@ fn immutable_uri(db: &Path) -> String {
     uri
 }
 
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     a.is_absolute()
         && b.is_absolute()
         && (a == b
@@ -997,6 +1032,9 @@ impl TurnCollector {
             return;
         }
         let bounded = bound_text(trimmed, MAX_TURN_CHARS);
+        if bounded.is_empty() {
+            return;
+        }
         if self
             .turns
             .back()
@@ -1068,6 +1106,25 @@ fn extract_content_blocks(value: &Value, allowed_types: &[&str]) -> String {
     parts.join("\n")
 }
 
+const EXCERPT_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+
+fn excerpt_tail(mut file: fs::File) -> Result<Vec<u8>> {
+    let end = file.metadata()?.len();
+    let start = end.saturating_sub(EXCERPT_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+    let mut bytes = Vec::new();
+    file.take(end - start.saturating_sub(1))
+        .read_to_end(&mut bytes)?;
+    if start > 0 {
+        if let Some(pos) = bytes.iter().position(|&b| b == b'\n') {
+            bytes.drain(..pos + 1);
+        } else {
+            bytes.clear();
+        }
+    }
+    Ok(bytes)
+}
+
 fn pi_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<String> {
     let root = origin
         .store
@@ -1076,16 +1133,16 @@ fn pi_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<String> {
         .or_else(|| store(ctx, "pi", cwd, &[]).map(|s| s.path))
         .context("the Pi session storage directory is unavailable")?;
     let path = session_file(&root, &origin.id, cwd, false)?;
-    let reader = BufReader::new(fs::File::open(&path).context("could not open Pi session file")?);
+    let bytes = excerpt_tail(fs::File::open(&path).context("could not open Pi session file")?)?;
     let mut turns = TurnCollector::new();
-    for line in reader.lines() {
-        let Ok(line) = line else {
-            continue;
-        };
-        if line.trim().is_empty() {
+    for line in reply_lines(&bytes) {
+        if line.trim().is_empty()
+            || !line.contains("\"message\"")
+            || (!line.contains("\"user\"") && !line.contains("\"assistant\""))
+        {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         if val["type"] != "message" {
@@ -1111,17 +1168,16 @@ fn codex_excerpt(ctx: &Ctx, origin: &Origin, cwd: &str) -> Result<String> {
         .or_else(|| store(ctx, "codex", cwd, &[]).map(|s| s.path))
         .context("the Codex session storage directory is unavailable")?;
     let path = session_file(&root, &origin.id, cwd, true)?;
-    let reader =
-        BufReader::new(fs::File::open(&path).context("could not open Codex session file")?);
+    let bytes = excerpt_tail(fs::File::open(&path).context("could not open Codex session file")?)?;
     let mut turns = TurnCollector::new();
-    for line in reader.lines() {
-        let Ok(line) = line else {
-            continue;
-        };
-        if line.trim().is_empty() {
+    for line in reply_lines(&bytes) {
+        if line.trim().is_empty()
+            || !line.contains("\"response_item\"")
+            || (!line.contains("\"user\"") && !line.contains("\"assistant\""))
+        {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         if val["type"] != "response_item" {
@@ -1174,16 +1230,17 @@ fn push_agy_step(turns: &mut TurnCollector, role: &'static str, text: &str, brie
 }
 
 fn agy_transcript_excerpt(path: &Path, brief: Option<&str>) -> Result<String> {
-    let reader =
-        BufReader::new(fs::File::open(path).context("could not open AGY transcript")?);
+    let bytes = excerpt_tail(fs::File::open(path).context("could not open AGY transcript")?)?;
     let mut turns = TurnCollector::new();
     turns.skip_assistant_reply = true;
-    for line in reader.lines() {
-        let line = line.context("could not read an AGY transcript line")?;
-        if line.trim().is_empty() {
+    for raw in bytes.split(|&byte| byte == b'\n') {
+        let line = std::str::from_utf8(raw).context("could not read an AGY transcript line")?;
+        if line.trim().is_empty()
+            || (!line.contains("\"USER_INPUT\"") && !line.contains("\"PLANNER_RESPONSE\""))
+        {
             continue;
         }
-        let val: Value = serde_json::from_str(&line).context("invalid AGY transcript line")?;
+        let val: Value = serde_json::from_str(line).context("invalid AGY transcript line")?;
         match val["type"].as_str() {
             Some("USER_INPUT") => {
                 let text = extract_content_blocks(&val["content"], &["text", "input_text"]);

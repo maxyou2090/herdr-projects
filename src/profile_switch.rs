@@ -343,16 +343,9 @@ fn hash(value: impl Serialize) -> Result<String> {
     Ok(thread::sha256_hex(&serde_json::to_vec(&value)?))
 }
 
-fn resolve_profile(ctx: &Ctx, config: &Config, name: &str) -> Result<Profile> {
-    let mut listed = config.listed(&profiles::detect(ctx.env));
-    if let Some(p) = config.get(name)
-        && !listed.iter().any(|existing| existing.name == p.name)
-    {
-        listed.push(p);
-    }
-    listed
-        .into_iter()
-        .find(|p| p.name == name)
+fn resolve_profile(config: &Config, name: &str) -> Result<Profile> {
+    config
+        .get(name)
         .context("choose an existing profile from the current configuration")
 }
 
@@ -585,7 +578,7 @@ fn inspect(
     agents: &[Agent],
     panes: &[core::Pane],
     plan_mode: SnapshotMode<'_>,
-    reopen: bool,
+    consider_reopen: bool,
 ) -> Result<Option<ProjectPlan>> {
     let mut agents: Vec<_> = agents.iter().filter(|a| a.reporting()).cloned().collect();
     let registry = lanes::Registry::for_project(project);
@@ -617,7 +610,7 @@ fn inspect(
     {
         return Ok(None);
     }
-    if plan_mode.is_app() && !reopen {
+    if !consider_reopen {
         let mut plan = defaults_only_plan(ctx, config, profile, scope, project)?;
         plan.unopened = false;
         plan.socket = core::session_key(&record.socket);
@@ -951,7 +944,7 @@ fn snapshot(
             Ok(Some((agents, panes))) => {
                 let plan = match inspect(
                     ctx, config, profile, scope, &project, &record, &herdr, agents, panes, mode,
-                    reopen,
+                    consider_reopen,
                 ) {
                     Ok(Some(plan)) => Some(plan),
                     Ok(None) => None,
@@ -1485,7 +1478,10 @@ fn matches_target(item: &Item, kind: &str, agent: &Agent, fate: &core::TerminalF
         && item.target_pid.is_none_or(|pid| fate.foreground_pid == Some(pid))
         && live_source(fate)
         && fate.status_app == kind
-        && core::own_dir(&agent.cwd, &agent.foreground_cwd) == item.cwd
+        && history::same_dir(
+            Path::new(core::own_dir(&agent.cwd, &agent.foreground_cwd)),
+            Path::new(&item.cwd),
+        )
 }
 
 fn ready_target(herdr: &Core, item: &Item, profile: &Profile) -> Result<(Agent, u32)> {
@@ -1563,7 +1559,9 @@ fn observe_target_once(
         let agent = Core::term_to_agent(&term);
         let fate = Core::term_to_fate(&term);
         (matches_target(item, kind, &agent, &fate)
-            && term.foreground_working_dir() == Some(item.cwd.as_str()))
+            && term
+                .foreground_working_dir()
+                .is_some_and(|dir| history::same_dir(Path::new(dir), Path::new(&item.cwd))))
             .then_some((agent, fate))
     };
     let (agent, fate) = fresh()?;
@@ -1906,6 +1904,13 @@ fn clear_pending_if_idle(project: &Project, plan: &ProjectPlan) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefaultsOutcome {
+    Skipped,
+    Applied,
+    Failed,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_project_defaults(
     ctx: &Ctx,
@@ -1916,7 +1921,7 @@ fn apply_project_defaults(
     exclusions: &BTreeMap<String, String>,
     confirmed_here: bool,
     partial: &mut bool,
-) -> Result<bool> {
+) -> Result<DefaultsOutcome> {
     let plan = job.projects[p].clone();
     let pending = fs::read_to_string(marker(project));
     let close_block = if plan.closed {
@@ -1941,14 +1946,14 @@ fn apply_project_defaults(
         job.projects[p].result = reason;
         *partial = true;
         save(ctx, job)?;
-        return Ok(false);
+        return Ok(DefaultsOutcome::Skipped);
     }
     if paused(project) && pending.as_deref().ok() != Some(job.id.as_str()) {
         job.projects[p].result =
             "another profile switch has an unfinished transition here".into();
         *partial = true;
         save(ctx, job)?;
-        return Ok(false);
+        return Ok(DefaultsOutcome::Skipped);
     }
     // Recheck physical opening after acquiring the gate. No recovery action
     // may create a workspace or a pane if the project was closed meanwhile.
@@ -2010,14 +2015,14 @@ fn apply_project_defaults(
             }
             *partial = true;
             save(ctx, job)?;
-            return Ok(false);
+            return Ok(DefaultsOutcome::Skipped);
         }
     }
     let defaults = (|| {
         let lock = project.lock()?;
         write_defaults(ctx, &plan, project, profile, lock)
     })();
-    match defaults {
+    let outcome = match defaults {
         Ok(changed) => {
             // A decision shown at preview and confirmed (an allow-list
             // that does not name the target) is an expected exclusion,
@@ -2056,14 +2061,16 @@ fn apply_project_defaults(
                     )
                 }
             };
+            DefaultsOutcome::Applied
         }
         Err(error) => {
             job.projects[p].result = format!("defaults pending: {error:#}");
             *partial = true;
+            DefaultsOutcome::Failed
         }
-    }
+    };
     save(ctx, job)?;
-    Ok(true)
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2075,6 +2082,7 @@ fn apply_project_reopen(
     profile: &Profile,
     old_jobs: &[Job],
     confirmed_here: bool,
+    only_in_transition: bool,
     partial: &mut bool,
 ) -> Result<()> {
     let plan = job.projects[p].clone();
@@ -2083,7 +2091,8 @@ fn apply_project_reopen(
         item.source_issue.is_empty()
             && !(item.phase == Phase::Pending
                 && item.already_on_target(&profile.name, profile.agent()))
-            && (item.phase == Phase::Pending || item.phase.in_transition())
+            && ((!only_in_transition && item.phase == Phase::Pending)
+                || item.phase.in_transition())
     });
     if work && !paused(project) {
         project::write_atomic(&marker(project), job.id.as_bytes())?;
@@ -2100,6 +2109,10 @@ fn apply_project_reopen(
         }
         if item.phase == Phase::Complete {
             *partial |= item.incomplete();
+            continue;
+        }
+        if only_in_transition && item.phase == Phase::Pending {
+            *partial = true;
             continue;
         }
         if item.phase == Phase::Pending
@@ -2172,7 +2185,7 @@ fn apply(
                     None => continue,
                 },
             };
-            if apply_project_defaults(
+            let outcome = apply_project_defaults(
                 ctx,
                 job,
                 p,
@@ -2181,16 +2194,24 @@ fn apply(
                 exclusions,
                 confirmed_here,
                 &mut partial,
-            )? {
+            )?;
+            if outcome != DefaultsOutcome::Skipped {
+                let only_in_transition = outcome == DefaultsOutcome::Failed;
                 if job.reopen && !plan.closed {
-                    reopen_queue.push((p, project, transition, confirmed_here));
+                    reopen_queue.push((
+                        p,
+                        project,
+                        transition,
+                        confirmed_here,
+                        only_in_transition,
+                    ));
                 } else {
                     clear_pending_if_idle(&project, &job.projects[p])?;
                 }
             }
         }
         drop(confirmed);
-        for (p, project, _transition, confirmed_here) in reopen_queue {
+        for (p, project, _transition, confirmed_here, only_in_transition) in reopen_queue {
             apply_project_reopen(
                 ctx,
                 job,
@@ -2199,6 +2220,7 @@ fn apply(
                 profile,
                 old_jobs,
                 confirmed_here,
+                only_in_transition,
                 &mut partial,
             )?;
             clear_pending_if_idle(&project, &job.projects[p])?;
@@ -2211,7 +2233,7 @@ fn apply(
             else {
                 continue;
             };
-            if apply_project_defaults(
+            let outcome = apply_project_defaults(
                 ctx,
                 job,
                 p,
@@ -2220,7 +2242,9 @@ fn apply(
                 exclusions,
                 false,
                 &mut partial,
-            )? {
+            )?;
+            if outcome != DefaultsOutcome::Skipped {
+                let only_in_transition = outcome == DefaultsOutcome::Failed;
                 if job.reopen && !plan.closed {
                     apply_project_reopen(
                         ctx,
@@ -2230,6 +2254,7 @@ fn apply(
                         profile,
                         old_jobs,
                         false,
+                        only_in_transition,
                         &mut partial,
                     )?;
                 }
@@ -2347,15 +2372,18 @@ fn report_if_no_retryable_steps(job: &Job, exclusions: &BTreeMap<String, String>
     Ok(true)
 }
 
+fn defaults_complete(result: &str) -> bool {
+    result == "authorised project defaults applied"
+        || result == "project defaults already match target profile"
+        || result.starts_with("project defaults skipped:")
+        || result.starts_with("project defaults partly applied; skipped:")
+}
+
 fn recorded_partial(job: &Job, exclusions: &BTreeMap<String, String>) -> bool {
     !job.unavailable.is_empty()
         || job.projects.iter().any(|plan| {
-            let defaults_complete = plan.result == "authorised project defaults applied"
-                || plan.result == "project defaults already match target profile"
-                || plan.result.starts_with("project defaults skipped:")
-                || plan.result.starts_with("project defaults partly applied; skipped:");
             exclusions.contains_key(&plan.slug)
-                || !defaults_complete
+                || !defaults_complete(&plan.result)
                 || (job.reopen
                     && !plan.closed
                     && plan.items.iter().any(|item| {
@@ -2543,7 +2571,7 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
                 chosen
             }
         };
-        let profile = resolve_profile(ctx, &config, &profile_name)?;
+        let profile = resolve_profile(&config, &profile_name)?;
         let explicit_selection = all_projects || !selected_projects.is_empty();
         let slugs = if selected_projects.is_empty() {
             project::list_slugs(&ctx.root)
@@ -2682,7 +2710,7 @@ fn app_snapshot(
     let config = profiles::load(&ctx.config_dir)
         .map_err(|_| anyhow::anyhow!("could not load model profile configuration"))?;
     let name = options.profile.as_deref().context("a target profile is required")?;
-    let profile = resolve_profile(ctx, &config, name)?;
+    let profile = resolve_profile(&config, name)?;
     let mut job = snapshot(
         ctx,
         &config,
@@ -2898,10 +2926,14 @@ fn execute(
     exclusions: &BTreeMap<String, String>,
     confirmed: Option<BTreeMap<String, ConfirmedProject>>,
 ) -> Result<()> {
-    let old_jobs: Vec<_> = archived(ctx)
-        .into_iter()
-        .filter(|old| old.id != job.id)
-        .collect();
+    let old_jobs: Vec<_> = if job.reopen {
+        archived(ctx)
+            .into_iter()
+            .filter(|old| old.id != job.id)
+            .collect()
+    } else {
+        Vec::new()
+    };
     save(ctx, &job)?;
 
     // Step 6: Execute and render compact outcome (never reprinting the plan).
@@ -2931,29 +2963,49 @@ fn release(ctx: &Ctx, id: &str, yes: bool) -> Result<()> {
     }
     let _lock = job_lock(ctx)?;
     job = load(ctx, id)?;
-    job.released = true;
     job.non_interactive |= yes;
     save(ctx, &job)?;
+    let mut errors = Vec::new();
     for p in 0..job.projects.len() {
         let plan = &job.projects[p];
         let project = Project::load(&ctx.root, &plan.slug)
             .ok()
             .filter(|pr| pr.canonical_dir() == plan.dir);
-        let _gate = project.as_ref().map(|pr| acquire_gate(pr)).transpose()?;
+        let _gate = match project.as_ref().map(acquire_gate).transpose() {
+            Ok(gate) => gate,
+            Err(error) => {
+                errors.push(format!("{}: {error:#}", plan.slug));
+                continue;
+            }
+        };
+        let mut released_any_item = false;
         for item in &mut job.projects[p].items {
             if item.phase == Phase::Pending || item.phase.in_transition() {
                 item.phase = Phase::Released;
                 item.result.push_str("; left for manual recovery");
+                released_any_item = true;
             }
         }
-        job.projects[p].result = "plan released for manual recovery".into();
+        if released_any_item || !defaults_complete(&job.projects[p].result) {
+            job.projects[p].result = "plan released for manual recovery".into();
+        }
         save(ctx, &job)?;
         if let Some(project) = &project
             && fs::read_to_string(marker(project)).as_deref().ok() == Some(id)
+            && let Err(error) = crate::lifecycle::clear_profile_switch_pending(project)
         {
-            crate::lifecycle::clear_profile_switch_pending(project)?;
+            errors.push(format!("{}: {error:#}", job.projects[p].slug));
         }
     }
+    if !errors.is_empty() {
+        switch_ui::render_outcome(&job, &exclusions, true);
+        bail!(
+            "could not release all projects ({}); retry release",
+            errors.join("; ")
+        );
+    }
+    job.released = true;
+    save(ctx, &job)?;
     switch_ui::render_outcome(&job, &exclusions, false);
     Ok(())
 }
