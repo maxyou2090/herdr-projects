@@ -204,6 +204,11 @@ enum Command {
         #[command(subcommand)]
         command: ProfileCommand,
     },
+    /// Manage live agent sessions (for example reloading idle sessions after an account switch)
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
     /// Safety settings
     Safety {
         #[command(subcommand)]
@@ -842,6 +847,15 @@ struct ProfileFields {
 }
 
 #[derive(Subcommand)]
+enum SessionCommand {
+    /// Gracefully restart idle open panes for a harness and resume their existing conversations
+    Reload(crate::session_reload::Options),
+    /// Internal detached worker for safely reloading the caller's own pane last
+    #[command(hide = true)]
+    ReloadSelf(crate::session_reload::ReloadSelfOptions),
+}
+
+#[derive(Subcommand)]
 enum ProfileCommand {
     /// Preview and confirm a profile change in currently open projects
     Switch(crate::profile_switch::Options),
@@ -1081,6 +1095,7 @@ fn should_sync_agy_session(command: &Command) -> bool {
             | Command::OpenFile { .. }
             | Command::OpenUrl { .. }
             | Command::Profile { command: ProfileCommand::Switch(_) }
+            | Command::Session { .. }
     )
 }
 
@@ -1486,6 +1501,10 @@ pub fn run() -> Result<()> {
         Command::Rename { slug, new_slug, name, dry_run, session } => {
             crate::rename::cli(&ctx, &crate::rename::Args { from: &slug, to: &new_slug, name: name.as_deref(), dry_run, by_ticker: false }, &session.into())
         }
+        Command::Session { command } => match command {
+            SessionCommand::Reload(options) => crate::session_reload::run(&ctx, options),
+            SessionCommand::ReloadSelf(options) => crate::session_reload::run_self(&ctx, options),
+        },
         Command::Profile { command } => {
             if let ProfileCommand::Switch(options) = command {
                 return crate::profile_switch::run(&ctx, options);
