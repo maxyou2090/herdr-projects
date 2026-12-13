@@ -247,6 +247,56 @@ pub(crate) fn running_codex_id(
         .then(|| id.to_owned())
 }
 
+/// Pi reads `--session <path>` synchronously on startup (failing if invalid)
+/// and does not hold the JSONL file open or publish `hp_session` until a bash
+/// tool runs `hp`. Confirm the live Pi process and verify the exact session
+/// file header inside the target store.
+pub(crate) fn running_pi_id(
+    ctx: &Ctx,
+    saved: &Store,
+    cwd: &str,
+    pid: u32,
+    argv: &[String],
+    deadline: Instant,
+) -> Option<String> {
+    let budget = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .map(|left| left.min(Duration::from_secs(2)))
+    };
+    let _pi_pid = harness_pid(ctx, "pi", pid, argv, budget()?)?;
+    let is_executable =
+        |arg: &str, name: &str| Path::new(arg).file_name().is_some_and(|part| part == name);
+    let (program, args) = argv.split_first()?;
+    let expected = crate::profiles::executable("pi");
+    let flags = if is_executable(program, "hp-agent") {
+        let (child, flags) = args.split_first()?;
+        if !is_executable(child, expected) {
+            return None;
+        }
+        flags
+    } else if is_executable(program, expected) {
+        args
+    } else {
+        return None;
+    };
+    if flags.iter().any(|arg| arg == "--no-session") {
+        return None;
+    }
+    let session = setting(flags, "--session").filter(|p| p.is_absolute() && p.is_file())?;
+    let canonical = session.canonicalize().ok()?;
+    if !canonical.starts_with(&saved.path) {
+        return None;
+    }
+    let header = json_prefix(&canonical, SESSION_HEADER_BYTES, true)?;
+    let id = header["id"].as_str()?;
+    if id.is_empty() || id.contains(['/', '\\']) {
+        return None;
+    }
+    session_header_matches(&header, Some(id), cwd, false).then(|| id.to_owned())
+}
+
 /// With quota failures there may be no tool invocation to publish hp_session.
 /// Read only a per-invocation log held open by the verified foreground AGY
 /// process (or its direct AGY child when hp-agent is the foreground wrapper).

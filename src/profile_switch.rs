@@ -1528,7 +1528,43 @@ fn observe_target_once(
         }
         id
     } else {
-        reported_source_id(&agent).to_owned()
+        let reported = reported_source_id(&agent);
+        if !reported.is_empty() {
+            reported.to_owned()
+        } else if kind == "pi" {
+            let id = history::running_pi_id(
+                ctx,
+                item.target_store.as_ref()?,
+                &item.cwd,
+                pid,
+                &fate.foreground_args,
+                deadline,
+            )?;
+            let (_, current) = fresh()?;
+            if current.foreground_pid != Some(pid)
+                || current.foreground_args != fate.foreground_args
+            {
+                return None;
+            }
+            id
+        } else if kind == "agy" {
+            let id = history::running_agy_id(
+                ctx,
+                item.target_store.as_ref(),
+                &item.cwd,
+                pid,
+                &fate.foreground_args,
+            )?;
+            let (_, current) = fresh()?;
+            if current.foreground_pid != Some(pid)
+                || current.foreground_args != fate.foreground_args
+            {
+                return None;
+            }
+            id
+        } else {
+            String::new()
+        }
     };
     (!id.is_empty()).then_some((id, pid))
 }
@@ -1702,8 +1738,10 @@ fn replace(
         item.target_pid = Some(pid);
         if profile.agent() != "codex" {
             item.observed_target_id = reported_source_id(&agent).into();
-        } else if item.handoff.is_empty() && item.resume.is_some() {
-            // Detect a definite mismatch early enough to keep the existing fallback handoff.
+        }
+        if item.observed_target_id.is_empty() && item.handoff.is_empty() && item.resume.is_some() {
+            // Detect a definite mismatch early enough to keep the existing fallback handoff,
+            // and confirm native resume before persisting coordinator/lane records.
             let deadline = Instant::now() + Duration::from_secs(2);
             if let Some((id, pid)) = observe_target_once(ctx, &herdr, &item, profile.agent(), deadline) {
                 remember_observation(&mut item, id, pid);

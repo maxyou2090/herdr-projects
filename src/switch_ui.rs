@@ -977,14 +977,27 @@ pub(crate) fn render_outcome_to_string(
     }
     summary.push('。');
     if native_confirmed + native_pending + native_mismatch > 0 {
-        summary.push_str(&format!(
-            "\n原生续接 {native_confirmed} 个已证实，{native_pending} 个待核实，{native_mismatch} 个不符。"
-        ));
+        let mut parts = Vec::new();
+        if native_confirmed > 0 {
+            parts.push(format!("{native_confirmed} 个已证实"));
+        }
+        if native_pending > 0 {
+            parts.push(format!("{native_pending} 个待核实"));
+        }
+        if native_mismatch > 0 {
+            parts.push(format!("{native_mismatch} 个不符"));
+        }
+        summary.push_str(&format!("\n原生续接 {}。", parts.join("，")));
     }
     if handoff_delivered + handoff_pending > 0 {
-        summary.push_str(&format!(
-            "\n交接 {handoff_delivered} 个已送达，{handoff_pending} 个未确认。"
-        ));
+        let mut parts = Vec::new();
+        if handoff_delivered > 0 {
+            parts.push(format!("{handoff_delivered} 个已送达"));
+        }
+        if handoff_pending > 0 {
+            parts.push(format!("{handoff_pending} 个未确认"));
+        }
+        summary.push_str(&format!("\n交接 {}。", parts.join("，")));
     }
     if partial || native_pending > 0 {
         out.push_str(&format!("{}\n", style.warn(&summary)));
@@ -1002,7 +1015,7 @@ pub(crate) fn render_outcome_to_string(
     }
     if can_verify && !job.released {
         out.push_str(&format!(
-            "复核原生续接证据（仅更新 journal）{}\n",
+            "复核原生续接证据（仅更新 journal）：{}\n",
             style.accent(&format!("hp profile switch --verify {}", job.id))
         ));
     }
@@ -1229,13 +1242,13 @@ fn friendly_item_result(item: &Item) -> String {
         NativeResume::Mismatch => "原生续接与目标会话不符",
         NativeResume::NotRequested => "未请求原生续接",
     };
-    let handoff = match item.handoff_status() {
-        Handoff::Delivered => "交接已送达",
-        Handoff::Pending => "交接未确认",
-        Handoff::NotNeeded => "交接不适用",
-    };
 
-    let mut notes = vec![native, handoff];
+    let mut notes = vec![native];
+    match item.handoff_status() {
+        Handoff::Delivered => notes.push("交接已送达"),
+        Handoff::Pending => notes.push("交接未确认"),
+        Handoff::NotNeeded => {}
+    }
     if raw.contains("excerpt prepared") {
         notes.push(if item.handoff_status() == Handoff::Delivered {
             "交接包含对话摘录"
