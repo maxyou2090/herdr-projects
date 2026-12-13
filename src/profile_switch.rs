@@ -1085,7 +1085,14 @@ fn choose_history(
     let matches_target = |kind: &str, prof: &str| {
         kind == profile.agent() && (prof == profile.name || prof.is_empty() && profile.builtin)
     };
+    let destination = history::store(ctx, profile.agent(), &item.cwd, launch);
+    let same_domain_origin = item.origin.kind == profile.agent()
+        && item.origin.store.is_some()
+        && item.origin.store == destination;
     let mut candidates = Vec::new();
+    if same_domain_origin {
+        candidates.push(item.origin.clone());
+    }
     for job in jobs {
         for p in job.projects.iter().filter(|p| p.dir == plan.dir) {
             for old in p
@@ -1107,13 +1114,13 @@ fn choose_history(
             }
         }
     }
-    if item.origin.kind == profile.agent() {
+    if item.origin.kind == profile.agent() && !same_domain_origin {
         candidates.push(item.origin.clone());
     }
-    let destination = history::store(ctx, profile.agent(), &item.cwd, launch);
     let mut reason = "no compatible native session was saved".to_string();
-    // Prefer a saved conversation for the actual target profile when switching
-    // back. A model change within one storage domain may use the current ID.
+    // Prefer the live session when staying on the same harness and storage
+    // domain; otherwise prefer a saved conversation for the target profile
+    // when switching back.
     for candidate in &candidates {
         match history::native(ctx, candidate, &item.cwd, destination.as_ref()) {
             Ok(_) => {
@@ -1823,7 +1830,275 @@ fn replace(
 struct ConfirmedProject {
     project: Project,
     transition: File,
-    records: ProjectLock,
+}
+
+fn load_and_lock_project(
+    ctx: &Ctx,
+    job: &mut Job,
+    p: usize,
+    plan: &ProjectPlan,
+    partial: &mut bool,
+) -> Result<Option<(Project, File)>> {
+    let project = match Project::load(&ctx.root, &plan.slug) {
+        Ok(project) if project.canonical_dir() == plan.dir => project,
+        _ => {
+            job.projects[p].result = "project closed, removed or moved; skipped".into();
+            *partial = true;
+            save(ctx, job)?;
+            return Ok(None);
+        }
+    };
+    let gate = match acquire_gate(&project) {
+        Ok(lock) => lock,
+        Err(error) => {
+            job.projects[p].result = format!("{error:#}; retry this plan");
+            *partial = true;
+            save(ctx, job)?;
+            return Ok(None);
+        }
+    };
+    Ok(Some((project, gate)))
+}
+
+fn clear_pending_if_idle(project: &Project, plan: &ProjectPlan) -> Result<()> {
+    if paused(project) && !plan.items.iter().any(|item| item.phase.in_transition()) {
+        crate::lifecycle::clear_profile_switch_pending(project)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_project_defaults(
+    ctx: &Ctx,
+    job: &mut Job,
+    p: usize,
+    project: &Project,
+    profile: &Profile,
+    exclusions: &BTreeMap<String, String>,
+    confirmed_here: bool,
+    partial: &mut bool,
+) -> Result<bool> {
+    let plan = job.projects[p].clone();
+    let pending = fs::read_to_string(marker(project));
+    let close_block = if plan.closed {
+        match crate::lifecycle::launch_paused(project) {
+            Ok(true) => exclusions.get(&plan.slug).cloned(),
+            Ok(false) => Some("project is no longer closed; create a new preview".into()),
+            Err(error) => Some(format!("could not verify project close intent: {error:#}")),
+        }
+    } else {
+        close_exclusion(project).or_else(|| exclusions.get(&plan.slug).cloned())
+    };
+    if let Some(reason) = close_block {
+        if pending.as_deref().ok() == Some(job.id.as_str()) {
+            for item in &mut job.projects[p].items {
+                if item.phase.in_transition() {
+                    item.phase = Phase::Missing;
+                    item.result.push_str("; project closed during switch");
+                }
+            }
+            let _ = crate::lifecycle::clear_profile_switch_pending(project);
+        }
+        job.projects[p].result = reason;
+        *partial = true;
+        save(ctx, job)?;
+        return Ok(false);
+    }
+    if paused(project) && pending.as_deref().ok() != Some(job.id.as_str()) {
+        job.projects[p].result =
+            "another profile switch has an unfinished transition here".into();
+        *partial = true;
+        save(ctx, job)?;
+        return Ok(false);
+    }
+    // Recheck physical opening after acquiring the gate. No recovery action
+    // may create a workspace or a pane if the project was closed meanwhile.
+    // A defaults-only plan captured unopened has nothing to reopen and
+    // applies without any open Herdr session.
+    let herdr = Core::new(ctx.env.hc_bin(), &plan.socket, ctx.runner);
+    if !plan.unopened && (!confirmed_here || job.reopen) {
+        let home = project.coordinator().unwrap_or_else(|| Coordinator {
+            socket: plan.socket.clone(),
+            ..Default::default()
+        });
+        let opened = core::same_session(&home.socket, &plan.socket)
+            && herdr.reachable()
+            && herdr.lists().ok().is_some_and(|(agents, panes)| {
+                panes.iter().any(|pane| {
+                    pane.pane_id == home.pane_id
+                        || plan
+                            .items
+                            .iter()
+                            .any(|i| i.terminal == pane.terminal_id && i.pane == pane.pane_id)
+                        || (pane.tokens.get(crate::labels::PROJECT_TOKEN) == Some(&plan.slug)
+                            && pane
+                                .tokens
+                                .get(core::L_ROLE)
+                                .is_none_or(|role| role != "shell"))
+                }) || agents
+                    .iter()
+                    .any(|a| a.works_in(&plan.dir.to_string_lossy()))
+            });
+        if !opened {
+            job.projects[p].result = "project is no longer verified open; skipped".into();
+            let reachable = herdr.reachable();
+            let panes_gone = if reachable {
+                herdr.pane_list().ok().is_some_and(|panes| {
+                    panes.iter().all(|pane| {
+                        !plan
+                            .items
+                            .iter()
+                            .any(|item| item.phase.in_transition() && item.terminal == pane.terminal_id)
+                    })
+                })
+            } else {
+                true
+            };
+            if pending.as_deref().ok() == Some(job.id.as_str()) && panes_gone {
+                let note = if reachable {
+                    "; original pane closed"
+                } else {
+                    "; Herdr session unreachable"
+                };
+                for item in &mut job.projects[p].items {
+                    if item.phase.in_transition() {
+                        item.phase = Phase::Missing;
+                        item.result.push_str(note);
+                    }
+                }
+                save(ctx, job)?;
+                crate::lifecycle::clear_profile_switch_pending(project)?;
+            }
+            *partial = true;
+            save(ctx, job)?;
+            return Ok(false);
+        }
+    }
+    let defaults = (|| {
+        let lock = project.lock()?;
+        write_defaults(ctx, &plan, project, profile, lock)
+    })();
+    match defaults {
+        Ok(changed) => {
+            // A decision shown at preview and confirmed (an allow-list
+            // that does not name the target) is an expected exclusion,
+            // not an incomplete switch, but it must never be reported as
+            // applied: the result names what was and was not written.
+            let skipped: Vec<&str> = plan
+                .defaults
+                .iter()
+                .filter(|e| !e.allowed() && e.before != profile.name)
+                .map(|e| e.key.trim_end_matches("_profile"))
+                .collect();
+            job.projects[p].result = if skipped.is_empty() {
+                if !changed && plan.defaults_already_match(&profile.name) {
+                    "project defaults already match target profile".into()
+                } else {
+                    "authorised project defaults applied".into()
+                }
+            } else {
+                let reason = plan
+                    .defaults
+                    .iter()
+                    .find(|e| !e.allowed() && e.before != profile.name)
+                    .map(|e| e.decision.as_str())
+                    .unwrap_or_default();
+                let changed_any = changed
+                    || plan
+                        .defaults
+                        .iter()
+                        .any(|e| e.allowed() && e.before != profile.name);
+                if !changed_any {
+                    format!("project defaults skipped: {} ({reason})", skipped.join(", "))
+                } else {
+                    format!(
+                        "project defaults partly applied; skipped: {} ({reason})",
+                        skipped.join(", ")
+                    )
+                }
+            };
+        }
+        Err(error) => {
+            job.projects[p].result = format!("defaults pending: {error:#}");
+            *partial = true;
+        }
+    }
+    save(ctx, job)?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_project_reopen(
+    ctx: &Ctx,
+    job: &mut Job,
+    p: usize,
+    project: &Project,
+    profile: &Profile,
+    old_jobs: &[Job],
+    confirmed_here: bool,
+    partial: &mut bool,
+) -> Result<()> {
+    let plan = job.projects[p].clone();
+    let herdr = Core::new(ctx.env.hc_bin(), &plan.socket, ctx.runner);
+    let work = plan.items.iter().any(|item| {
+        item.source_issue.is_empty()
+            && !(item.phase == Phase::Pending
+                && item.already_on_target(&profile.name, profile.agent()))
+            && (item.phase == Phase::Pending || item.phase.in_transition())
+    });
+    if work && !paused(project) {
+        project::write_atomic(&marker(project), job.id.as_bytes())?;
+    }
+    for i in 0..plan.items.len() {
+        let item = &plan.items[i];
+        if !item.source_issue.is_empty() {
+            *partial |= item.source_issue != "role outside selected scope";
+            continue;
+        }
+        if matches!(item.phase, Phase::Missing | Phase::Released) {
+            *partial = true;
+            continue;
+        }
+        if item.phase == Phase::Complete {
+            *partial |= item.incomplete();
+            continue;
+        }
+        if item.phase == Phase::Pending
+            && item.already_on_target(&profile.name, profile.agent())
+        {
+            let mut done = item.clone();
+            done.phase = Phase::Complete;
+            done.result = "already runs the target profile and storage domain".into();
+            save_item(ctx, job, p, i, &done)?;
+            continue;
+        }
+        // Do not expand the displayed reopen set if a blocked pane
+        // becomes idle during this run. An explicit retry can revisit it.
+        if confirmed_here
+            && !item.already_on_target(&profile.name, profile.agent())
+            && (!source_can_exit(&item.state) || item.draft != "Empty")
+        {
+            job.projects[p].items[i].error =
+                "waiting for a settled source pane with a readable empty input".into();
+            *partial = true;
+            save(ctx, job)?;
+            continue;
+        }
+        if let Err(error) = replace(ctx, project, job, p, i, profile, old_jobs) {
+            let item = &mut job.projects[p].items[i];
+            if herdr.pane_list().ok().is_some_and(|panes| {
+                panes.iter().all(|pane| pane.terminal_id != item.terminal)
+            }) {
+                item.phase = Phase::Missing;
+            }
+            item.error = format!("{error:#}");
+            *partial = true;
+            save(ctx, job)?;
+        } else {
+            *partial |= job.projects[p].items[i].incomplete();
+        }
+    }
+    Ok(())
 }
 
 fn apply(
@@ -1832,254 +2107,95 @@ fn apply(
     profile: &Profile,
     old_jobs: &[Job],
     exclusions: &BTreeMap<String, String>,
-    mut confirmed: Option<BTreeMap<String, ConfirmedProject>>,
+    confirmed: Option<BTreeMap<String, ConfirmedProject>>,
 ) -> Result<bool> {
     if job.released {
         bail!("this plan was released; create a new preview for any further switches");
     }
     let mut partial = !job.unavailable.is_empty();
-    for p in 0..job.projects.len() {
-        let plan = job.projects[p].clone();
-        let confirmed_project = confirmed.as_mut().and_then(|map| map.remove(&plan.slug));
-        let confirmed_here = confirmed_project.is_some();
-        let (project, _gate, record_lock) = match confirmed_project {
-            Some(ConfirmedProject { project, transition, records }) => {
-                (project, transition, Some(records))
-            }
-            None => {
-                let project = match Project::load(&ctx.root, &plan.slug) {
-                    Ok(project) if project.canonical_dir() == plan.dir => project,
-                    _ => {
-                        job.projects[p].result = "project closed, removed or moved; skipped".into();
-                        partial = true;
-                        save(ctx, job)?;
-                        continue;
-                    }
-                };
-                let gate = match acquire_gate(&project) {
-                    Ok(lock) => lock,
-                    Err(error) => {
-                        job.projects[p].result = format!("{error:#}; retry this plan");
-                        partial = true;
-                        save(ctx, job)?;
-                        continue;
-                    }
-                };
-                (project, gate, None)
-            }
-        };
-        let pending = fs::read_to_string(marker(&project));
-        let close_block = if plan.closed {
-            match crate::lifecycle::launch_paused(&project) {
-                Ok(true) => exclusions.get(&plan.slug).cloned(),
-                Ok(false) => Some("project is no longer closed; create a new preview".into()),
-                Err(error) => Some(format!("could not verify project close intent: {error:#}")),
-            }
-        } else {
-            close_exclusion(&project).or_else(|| exclusions.get(&plan.slug).cloned())
-        };
-        if let Some(reason) = close_block {
-            if pending.as_deref().ok() == Some(job.id.as_str()) {
-                for item in &mut job.projects[p].items {
-                    if item.phase.in_transition() {
-                        item.phase = Phase::Missing;
-                        item.result.push_str("; project closed during switch");
-                    }
-                }
-                let _ = crate::lifecycle::clear_profile_switch_pending(&project);
-            }
-            job.projects[p].result = reason;
-            partial = true;
-            save(ctx, job)?;
-            continue;
-        }
-        if paused(&project) && pending.as_deref().ok() != Some(job.id.as_str()) {
-            job.projects[p].result =
-                "another profile switch has an unfinished transition here".into();
-            partial = true;
-            save(ctx, job)?;
-            continue;
-        }
-        // Recheck physical opening after acquiring the gate. No recovery action
-        // may create a workspace or a pane if the project was closed meanwhile.
-        // A defaults-only plan captured unopened has nothing to reopen and
-        // applies without any open Herdr session.
-        let herdr = Core::new(ctx.env.hc_bin(), &plan.socket, ctx.runner);
-        if !plan.unopened && (!confirmed_here || job.reopen) {
-            let home = project.coordinator().unwrap_or_else(|| Coordinator {
-                socket: plan.socket.clone(),
-                ..Default::default()
-            });
-            let opened = core::same_session(&home.socket, &plan.socket)
-                && herdr.reachable()
-                && herdr.lists().ok().is_some_and(|(agents, panes)| {
-                    panes.iter().any(|pane| {
-                        pane.pane_id == home.pane_id
-                            || plan
-                                .items
-                                .iter()
-                                .any(|i| i.terminal == pane.terminal_id && i.pane == pane.pane_id)
-                            || (pane.tokens.get(crate::labels::PROJECT_TOKEN) == Some(&plan.slug)
-                                && pane
-                                    .tokens
-                                    .get(core::L_ROLE)
-                                    .is_none_or(|role| role != "shell"))
-                    }) || agents
-                        .iter()
-                        .any(|a| a.works_in(&plan.dir.to_string_lossy()))
-                });
-            if !opened {
-                job.projects[p].result = "project is no longer verified open; skipped".into();
-                let reachable = herdr.reachable();
-                let panes_gone = if reachable {
-                    herdr.pane_list().ok().is_some_and(|panes| {
-                        panes.iter().all(|pane| {
-                            !plan
-                                .items
-                                .iter()
-                                .any(|item| item.phase.in_transition() && item.terminal == pane.terminal_id)
-                        })
-                    })
-                } else {
-                    true
-                };
-                if pending.as_deref().ok() == Some(job.id.as_str()) && panes_gone {
-                    let note = if reachable {
-                        "; original pane closed"
-                    } else {
-                        "; Herdr session unreachable"
-                    };
-                    for item in &mut job.projects[p].items {
-                        if item.phase.in_transition() {
-                            item.phase = Phase::Missing;
-                            item.result.push_str(note);
-                        }
-                    }
-                    save(ctx, job)?;
-                    crate::lifecycle::clear_profile_switch_pending(&project)?;
-                }
-                partial = true;
-                save(ctx, job)?;
-                continue;
-            }
-        }
-        let defaults = (|| {
-            let lock = match record_lock {
-                Some(lock) => lock,
-                None => project.lock()?,
+    if let Some(mut confirmed) = confirmed {
+        // Fast first pass: validate pause/close/open state and write defaults
+        // (acquiring and immediately dropping each ProjectLock inside
+        // write_defaults), retaining only transition locks for projects that
+        // need pane reopens in the second pass.
+        let mut reopen_queue = Vec::new();
+        for p in 0..job.projects.len() {
+            let plan = job.projects[p].clone();
+            let confirmed_project = confirmed.remove(&plan.slug);
+            let confirmed_here = confirmed_project.is_some();
+            let (project, transition) = match confirmed_project {
+                Some(ConfirmedProject {
+                    project,
+                    transition,
+                }) => (project, transition),
+                None => match load_and_lock_project(ctx, job, p, &plan, &mut partial)? {
+                    Some(pair) => pair,
+                    None => continue,
+                },
             };
-            write_defaults(ctx, &plan, &project, profile, lock)
-        })();
-        match defaults {
-            Ok(changed) => {
-                // A decision shown at preview and confirmed (an allow-list
-                // that does not name the target) is an expected exclusion,
-                // not an incomplete switch, but it must never be reported as
-                // applied: the result names what was and was not written.
-                let skipped: Vec<&str> = plan
-                    .defaults
-                    .iter()
-                    .filter(|e| !e.allowed() && e.before != profile.name)
-                    .map(|e| e.key.trim_end_matches("_profile"))
-                    .collect();
-                job.projects[p].result = if skipped.is_empty() {
-                    if !changed && plan.defaults_already_match(&profile.name) {
-                        "project defaults already match target profile".into()
-                    } else {
-                        "authorised project defaults applied".into()
-                    }
+            if apply_project_defaults(
+                ctx,
+                job,
+                p,
+                &project,
+                profile,
+                exclusions,
+                confirmed_here,
+                &mut partial,
+            )? {
+                if job.reopen && !plan.closed {
+                    reopen_queue.push((p, project, transition, confirmed_here));
                 } else {
-                    let reason = plan
-                        .defaults
-                        .iter()
-                        .find(|e| !e.allowed() && e.before != profile.name)
-                        .map(|e| e.decision.as_str())
-                        .unwrap_or_default();
-                    let changed_any = changed
-                        || plan
-                            .defaults
-                            .iter()
-                            .any(|e| e.allowed() && e.before != profile.name);
-                    if !changed_any {
-                        format!("project defaults skipped: {} ({reason})", skipped.join(", "))
-                    } else {
-                        format!("project defaults partly applied; skipped: {} ({reason})", skipped.join(", "))
-                    }
-                };
-            }
-            Err(error) => {
-                job.projects[p].result = format!("defaults pending: {error:#}");
-                partial = true;
-            }
-        }
-        save(ctx, job)?;
-        if job.reopen && !plan.closed {
-            let work = plan.items.iter().any(|item| {
-                item.source_issue.is_empty()
-                    && !(item.phase == Phase::Pending
-                        && item.already_on_target(&profile.name, profile.agent()))
-                    && (item.phase == Phase::Pending || item.phase.in_transition())
-            });
-            if work && !paused(&project) {
-                project::write_atomic(&marker(&project), job.id.as_bytes())?;
-            }
-            for i in 0..plan.items.len() {
-                let item = &plan.items[i];
-                if !item.source_issue.is_empty() {
-                    partial |= item.source_issue != "role outside selected scope";
-                    continue;
-                }
-                if matches!(item.phase, Phase::Missing | Phase::Released) {
-                    partial = true;
-                    continue;
-                }
-                if item.phase == Phase::Complete {
-                    partial |= item.incomplete();
-                    continue;
-                }
-                if item.phase == Phase::Pending
-                    && item.already_on_target(&profile.name, profile.agent())
-                {
-                    let mut done = item.clone();
-                    done.phase = Phase::Complete;
-                    done.result = "already runs the target profile and storage domain".into();
-                    save_item(ctx, job, p, i, &done)?;
-                    continue;
-                }
-                // Do not expand the displayed reopen set if a blocked pane
-                // becomes idle during this run. An explicit retry can revisit it.
-                if confirmed_here
-                    && !item.already_on_target(&profile.name, profile.agent())
-                    && (!source_can_exit(&item.state) || item.draft != "Empty")
-                {
-                    job.projects[p].items[i].error =
-                        "waiting for a settled source pane with a readable empty input".into();
-                    partial = true;
-                    save(ctx, job)?;
-                    continue;
-                }
-                if let Err(error) = replace(ctx, &project, job, p, i, profile, old_jobs) {
-                    let item = &mut job.projects[p].items[i];
-                    if herdr.pane_list().ok().is_some_and(|panes| {
-                        panes.iter().all(|pane| pane.terminal_id != item.terminal)
-                    }) {
-                        item.phase = Phase::Missing;
-                    }
-                    item.error = format!("{error:#}");
-                    partial = true;
-                    save(ctx, job)?;
-                } else {
-                    partial |= job.projects[p].items[i].incomplete();
+                    clear_pending_if_idle(&project, &job.projects[p])?;
                 }
             }
         }
-        if paused(&project)
-            && !job.projects[p]
-                .items
-                .iter()
-                .any(|item| item.phase.in_transition())
-        {
-            crate::lifecycle::clear_profile_switch_pending(&project)?;
+        drop(confirmed);
+        for (p, project, _transition, confirmed_here) in reopen_queue {
+            apply_project_reopen(
+                ctx,
+                job,
+                p,
+                &project,
+                profile,
+                old_jobs,
+                confirmed_here,
+                &mut partial,
+            )?;
+            clear_pending_if_idle(&project, &job.projects[p])?;
+        }
+    } else {
+        for p in 0..job.projects.len() {
+            let plan = job.projects[p].clone();
+            let Some((project, _transition)) =
+                load_and_lock_project(ctx, job, p, &plan, &mut partial)?
+            else {
+                continue;
+            };
+            if apply_project_defaults(
+                ctx,
+                job,
+                p,
+                &project,
+                profile,
+                exclusions,
+                false,
+                &mut partial,
+            )? {
+                if job.reopen && !plan.closed {
+                    apply_project_reopen(
+                        ctx,
+                        job,
+                        p,
+                        &project,
+                        profile,
+                        old_jobs,
+                        false,
+                        &mut partial,
+                    )?;
+                }
+                clear_pending_if_idle(&project, &job.projects[p])?;
+            }
         }
     }
     Ok(partial)
@@ -2706,16 +2822,12 @@ fn run_app(ctx: &Ctx, options: &Options) -> Result<()> {
         let project = Project::load(&ctx.root, &plan.slug).map_err(|_| anyhow::anyhow!(stale))?;
         let transition = acquire_gate(&project)
             .context("could not lock the project for confirmation; preview again")?;
-        let records = project
-            .lock()
-            .context("could not lock the project records for confirmation; preview again")?;
         locked.insert(plan.slug.clone());
         confirmed.insert(
             plan.slug.clone(),
             ConfirmedProject {
                 project,
                 transition,
-                records,
             },
         );
     }
