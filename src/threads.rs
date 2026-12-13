@@ -1102,24 +1102,28 @@ pub fn resolve(ctx: &Ctx, slug: &str, id: &str, args: &ResolveArgs) -> Result<()
         }
     }
     let reason = if args.abandon { "abandoned" } else { "manual" };
-    let resolved = thread::update(&project, id, |t| {
-        t.status = Status::Resolved;
-        t.resolved_reason = reason.into();
-        t.stray_agent.clear();
-        t.prompt_pending = false;
-    })?;
-    remove_legacy_queued_brief(&project, id);
-    let cleaned = clean(ctx, &project, &resolved, &Clean {
-        keep_worktree: args.keep_worktree,
-        copy_complete: copy_complete || args.discard_uncopied,
-        merged_head: crate::steps::load_state(&project)
-            .prs
-            .get(id)
-            .map(|s| s.head_oid.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&resolved.pr_head_oid)
-            .to_string(),
-    });
+    let (resolved, cleaned) = {
+        let _transition = project.terminal_transition()?;
+        let resolved = thread::update(&project, id, |t| {
+            t.status = Status::Resolved;
+            t.resolved_reason = reason.into();
+            t.stray_agent.clear();
+            t.prompt_pending = false;
+        })?;
+        remove_legacy_queued_brief(&project, id);
+        let cleaned = clean(ctx, &project, &resolved, &Clean {
+            keep_worktree: args.keep_worktree,
+            copy_complete: copy_complete || args.discard_uncopied,
+            merged_head: crate::steps::load_state(&project)
+                .prs
+                .get(id)
+                .map(|s| s.head_oid.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&resolved.pr_head_oid)
+                .to_string(),
+        });
+        (resolved, cleaned)
+    };
     let mut notes = cleaned.notes;
     // On manual resolve, ONLY auto-tick linked TASKS.md items when the PR was
     // merged or `--done` was explicitly passed, and never for queued, abandoned,
@@ -1321,7 +1325,7 @@ pub fn clean(ctx: &Ctx, project: &Project, t: &Thread, options: &Clean) -> Clean
     // pane).
     if t.kind != Kind::Adopted {
         match &view {
-            Some(view) => notes.extend(close_place(project, view, t)),
+            Some(view) => notes.extend(close_place(view, t)),
             None => notes.push("its tab was already closed".into()),
         }
     }
@@ -1543,10 +1547,10 @@ pub fn remove_worktree(ctx: &Ctx, project: &Project, record: &Thread, view: Opti
 /// is left in it, never because this thread left (`docs/thread-space.md`).
 /// Returns one note per thing.
 ///
-/// The pane count and the closes are one step, under the project lock: a
-/// `thread start` placing a tab into this Space holds the same lock, so its new
-/// pane is never counted as absent and then closed underneath it.
-fn close_place(project: &Project, view: &SessionView, t: &Thread) -> Vec<String> {
+/// Callers hold the project's terminal transition lock rather than the record
+/// lock across `hc` IPC, and the remaining pane count in the Space is refreshed
+/// from core after `tab_close` before deciding to close the Space.
+fn close_place(view: &SessionView, t: &Thread) -> Vec<String> {
     let mut notes = Vec::new();
     if t.pane_id.is_empty() {
         return vec!["its tab was already closed".into()];
@@ -1555,23 +1559,24 @@ fn close_place(project: &Project, view: &SessionView, t: &Thread) -> Vec<String>
     if !thread::live_state(t, &view.agents, &view.panes, now).pane_exists {
         return vec!["its tab was already closed".into()];
     }
-    let _lock = match project.lock() {
-        Ok(lock) => lock,
-        Err(error) => return vec![format!("its tab was left open: {error}")],
-    };
     // The live pane's tab, not the recorded one: ids move after a restart.
     let pane = view.panes.iter().find(|p| thread::pane_matches(t, p));
     let tab = pane.map(|p| p.tab_id.clone()).unwrap_or_else(|| t.tab_id.clone());
     let space = pane.map(|p| p.workspace_id.clone()).unwrap_or_else(|| t.workspace_id.clone());
-    let others = view.panes.iter().filter(|p| p.workspace_id == space && p.pane_id != t.pane_id).count();
     match view.herdr.tab_close(&tab) {
         Ok(_) => notes.push("its tab was closed".into()),
         Err(error) => notes.push(format!("its tab could not be closed ({error})")),
     }
-    if others == 0 && !space.is_empty() {
-        match view.herdr.workspace_close(&space) {
-            Ok(_) => notes.push("the Space it was the last thread in was closed".into()),
-            Err(error) => notes.push(format!("the Space it was the last thread in could not be closed ({error})")),
+    if !space.is_empty() {
+        let others = match view.herdr.pane_list() {
+            Ok(panes) => panes.iter().filter(|p| p.workspace_id == space && p.pane_id != t.pane_id).count(),
+            Err(_) => usize::MAX,
+        };
+        if others == 0 {
+            match view.herdr.workspace_close(&space) {
+                Ok(_) => notes.push("the Space it was the last thread in was closed".into()),
+                Err(error) => notes.push(format!("the Space it was the last thread in could not be closed ({error})")),
+            }
         }
     }
     notes
