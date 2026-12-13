@@ -1210,29 +1210,6 @@ fn free_lane_handle(registry: &crate::lanes::Registry) -> String {
     }
 }
 
-/// The one line `open` prints when it focused a running coordinator instead of
-/// starting one: the two ways to really get another (a named line, or a second
-/// coordinator of this one), and, when there is one, the way back to a closed
-/// line. One line on purpose: a person who ran `open` twice wants the next
-/// command, not a paragraph.
-fn another_line_hint(registry: &crate::lanes::Registry, project: &Project, prefix: &str) -> String {
-    let slug = &project.slug;
-    let mut hint = format!(
-        "another line: `{prefix} open {slug} --lane <name>` · another coordinator on this line: `{prefix} open {slug} --new`"
-    );
-    let closed: Vec<String> = registry
-        .lanes
-        .iter()
-        .filter(|lane| !lane.is_open())
-        .map(|lane| if lane.name.is_empty() { lane.id.clone() } else { lane.name.clone() })
-        .collect();
-    if !closed.is_empty() {
-        let commands: Vec<String> = closed.iter().map(|handle| format!("`{prefix} lane open {handle}`")).collect();
-        hint.push_str(&format!(" · closed lines can be reopened: {}", commands.join(" ")));
-    }
-    hint
-}
-
 /// The panes `open` must not start a coordinator beside: each runs an agent
 /// that belongs to this project yet resolves to no lane, so starting another
 /// would leave the first running and unrouted — the accident §1.6 records.
@@ -1513,12 +1490,7 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
         drop(transition);
         if !options.background {
             ticker::start(ctx)?;
-            println!(
-                "coordinator is running in pane {pane_id} ({} more on this line; use --new for another one here)",
-                running.len() - 1
-            );
-            println!("{}", another_line_hint(&lane_registry, &project, &prefix));
-            println!("Commands: {prefix}");
+            println!("focused `{slug}`");
         }
         return Ok(());
     }
@@ -1573,11 +1545,7 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
         drop(transition);
         if !options.background {
             ticker::start(ctx)?;
-            println!(
-                "coordinator is running in pane {pane_id} (its `hp_agent`/`hp_kind` labels were missing and are written back)"
-            );
-            println!("{}", another_line_hint(&lane_registry, &project, &prefix));
-            println!("Commands: {prefix}");
+            println!("focused `{slug}`");
         }
         return Ok(());
     }
@@ -1751,7 +1719,7 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
         );
         report_tokens(&herdr, &project, &record.pane_id);
         let lock = transition.context("foreground open requires a terminal transition lock")?;
-        return run_here(ctx, &herdr, &project, HereRun { record: &record, lane_id: Some(&target_lane.id), args: &args, base_args: &base_args, prefix: &prefix, resuming: !resume.is_empty() }, lock);
+        return run_here(ctx, &herdr, &project, HereRun { record: &record, lane_id: Some(&target_lane.id), args: &args, base_args: &base_args, resuming: !resume.is_empty() }, lock);
     }
     if options.background {
         start_when_shell_ready_nowait(&herdr, &name, &kind, &record.pane_id, &args)
@@ -1802,18 +1770,6 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
                 }
                 crate::lanes::sync_instance(&project, &target_lane.id, &record.pane_id, &session_id, &kind, &record.profile, &name, &project::now())?;
             }
-            if resume.is_empty() {
-                match &fresh {
-                    Some((id, _)) => println!("started {kind} as {name} with session {id}; it reads AGENTS.md and primes itself"),
-                    None => println!("started {kind} as {name}; it reads AGENTS.md and primes itself"),
-                }
-            } else if retry.is_some() {
-                // Said out loud: the conversation the record named did not open,
-                // and the one that started is new.
-                println!("started {kind} as {name} with a new session; the recorded one did not open");
-            } else {
-                println!("started {kind} as {name}, resuming session {}", record.agent_session);
-            }
         }
         Err(error) => println!(
             "{kind} is not ready yet ({error}). If it shows a dialog, answer it in pane {}; it primes itself from AGENTS.md.",
@@ -1826,8 +1782,7 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
     }
     drop(transition);
     ticker::start(ctx)?;
-    println!("opened `{slug}` in workspace {} (pane {})", record.workspace_id, record.pane_id);
-    println!("Commands: {prefix}");
+    println!("opened `{slug}`");
     Ok(())
 }
 
@@ -1839,12 +1794,6 @@ fn run_here(ctx: &Ctx, herdr: &Core, project: &Project, run: HereRun<'_>, transi
     let record = run.record;
     let kind = &record.agent;
     let resuming = run.resuming;
-    if resuming {
-        println!("starting {kind} as {} in this pane, resuming session {}; quit it to return to this shell", record.agent_name, record.agent_session);
-    } else {
-        println!("starting {kind} as {} in this pane; it reads AGENTS.md and primes itself. Quit it to return to this shell", record.agent_name);
-    }
-    println!("Commands: {}", run.prefix);
     let terminal = herdr.pane_get(&record.pane_id)?.terminal_id;
     let launch = |args: &[String], launch_lock| -> Result<(Option<i32>, bool)> {
         let cmd = crate::runner::Cmd::new(crate::profiles::executable(kind), Duration::ZERO).args(args.iter().cloned()).cwd(&record.cwd).env("PWD", &record.cwd);
@@ -1921,18 +1870,16 @@ fn run_here(ctx: &Ctx, herdr: &Core, project: &Project, run: HereRun<'_>, transi
             }
         }
     }
-    println!("{kind} exited; this pane is back at your shell");
     Ok(())
 }
 
 /// Everything `run_here` needs besides the project and the pane: the record
-/// being launched, its lane, the launch arguments and the printed prefix.
+/// being launched, its lane, and the launch arguments.
 struct HereRun<'a> {
     record: &'a Coordinator,
     lane_id: Option<&'a str>,
     args: &'a [String],
     base_args: &'a [String],
-    prefix: &'a str,
     /// A recorded session is being reopened — not a fresh one that merely
     /// carries an id.
     resuming: bool,
@@ -4825,24 +4772,6 @@ mod tests {
         // free — the focus branch of `open` then focuses it.
         let (_, lane) = open_target(&project, &OpenOptions::default(), &[claiming("w1:p1", "c-1")]).unwrap();
         assert_eq!(lane.id, "c-1");
-    }
-
-    #[test]
-    fn the_focus_message_names_both_ways_to_get_another_coordinator() {
-        let (_root, project) = project();
-        let registry = crate::lanes::Registry {
-            lanes: vec![
-                lane_row("c-1", "default", crate::lanes::Status::Open),
-                lane_row("c-2", "coordinator2", crate::lanes::Status::Closed),
-            ],
-            default: "c-1".into(),
-            next: 3,
-        };
-        let hint = another_line_hint(&registry, &project, "hp");
-        assert!(hint.contains("hp open demo --lane <name>"), "{hint}");
-        assert!(hint.contains("hp open demo --new"), "{hint}");
-        assert!(hint.contains("hp lane open coordinator2"), "{hint}");
-        assert_eq!(hint.lines().count(), 1, "one line, not a paragraph: {hint}");
     }
 
     #[test]

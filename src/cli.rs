@@ -1140,7 +1140,6 @@ pub fn run() -> Result<()> {
             let prefix = coordinator::current_prefix(&ctx.root)?;
             project::write_priming(&project, &prefix, "new")?;
             println!("created `{}` at {}", project.slug, project.dir().display());
-            println!("next: {prefix} open {}", project.slug);
             Ok(())
         }
         Command::List { json } => list(&ctx, json),
