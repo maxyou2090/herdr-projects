@@ -32,6 +32,7 @@ const IGNORED_SUBCOMMANDS: &[&str] = &[
     "profile default",
     "safety yolo",
     "safety set",
+    "session reload-self",
     "thread adopt",
     "thread stop",
 ];

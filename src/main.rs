@@ -31,6 +31,7 @@ mod rename;
 mod routine;
 mod runner;
 mod safety;
+mod session_reload;
 mod skill;
 mod skills;
 mod settings;
