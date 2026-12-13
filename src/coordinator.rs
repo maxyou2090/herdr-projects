@@ -1490,11 +1490,7 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
         drop(transition);
         if !options.background {
             ticker::start(ctx)?;
-            if running.len() > 1 {
-                println!("focused `{slug}` (pane {pane_id}, {} more on this line)", running.len() - 1);
-            } else {
-                println!("focused `{slug}` (pane {pane_id})");
-            }
+            println!("focused `{slug}`");
         }
         return Ok(());
     }
@@ -1549,7 +1545,7 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
         drop(transition);
         if !options.background {
             ticker::start(ctx)?;
-            println!("focused `{slug}` (pane {pane_id}; restored missing agent labels)");
+            println!("focused `{slug}`");
         }
         return Ok(());
     }
@@ -1758,7 +1754,6 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
     {
         return Err(error.clone()).with_context(|| format!("`{slug}` remains paused because the coordinator could not start"));
     }
-    let mut open_note = "";
     match started {
         Ok(agent) => {
             // The session the agent reports, else the id hp minted for this
@@ -1775,9 +1770,6 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
                 }
                 crate::lanes::sync_instance(&project, &target_lane.id, &record.pane_id, &session_id, &kind, &record.profile, &name, &project::now())?;
             }
-            if !resume.is_empty() {
-                open_note = if retry.is_some() { ", fresh session" } else { ", resumed" };
-            }
         }
         Err(error) => println!(
             "{kind} is not ready yet ({error}). If it shows a dialog, answer it in pane {}; it primes itself from AGENTS.md.",
@@ -1790,7 +1782,7 @@ fn open_with_intent(ctx: &Ctx, slug: &str, options: &OpenOptions, explicit: bool
     }
     drop(transition);
     ticker::start(ctx)?;
-    println!("opened `{slug}` ({kind}, pane {}{open_note})", record.pane_id);
+    println!("opened `{slug}`");
     Ok(())
 }
 
@@ -1802,11 +1794,6 @@ fn run_here(ctx: &Ctx, herdr: &Core, project: &Project, run: HereRun<'_>, transi
     let record = run.record;
     let kind = &record.agent;
     let resuming = run.resuming;
-    if resuming {
-        println!("starting `{}` ({kind}, resuming session {})", project.slug, record.agent_session);
-    } else {
-        println!("starting `{}` ({kind})", project.slug);
-    }
     let terminal = herdr.pane_get(&record.pane_id)?.terminal_id;
     let launch = |args: &[String], launch_lock| -> Result<(Option<i32>, bool)> {
         let cmd = crate::runner::Cmd::new(crate::profiles::executable(kind), Duration::ZERO).args(args.iter().cloned()).cwd(&record.cwd).env("PWD", &record.cwd);
@@ -1883,7 +1870,6 @@ fn run_here(ctx: &Ctx, herdr: &Core, project: &Project, run: HereRun<'_>, transi
             }
         }
     }
-    println!("{kind} exited; this pane is back at your shell");
     Ok(())
 }
 
