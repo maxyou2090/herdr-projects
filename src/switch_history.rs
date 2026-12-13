@@ -605,6 +605,30 @@ impl ReplyPreviews {
     ) -> Option<ReplyPreview> {
         let store = running_store(ctx, kind, cwd, argv)?;
         match kind {
+            "agy" if crate::agents::is_agy_session_id(id) => {
+                let origin = Origin {
+                    kind: "agy".into(),
+                    id: id.to_owned(),
+                    store: Some(store.clone()),
+                    ..Origin::default()
+                };
+                agy_summary(ctx, &origin, cwd).ok()?;
+                let logs = store
+                    .path
+                    .join("brain")
+                    .join(id)
+                    .join(".system_generated/logs");
+                ["transcript.jsonl", "transcript_full.jsonl"]
+                    .into_iter()
+                    .find_map(|name| {
+                        let file = fs::File::open(logs.join(name)).ok()?;
+                        if !file.metadata().ok()?.is_file() {
+                            return None;
+                        }
+                        let bytes = reply_tail(file)?;
+                        agy_reply(&bytes)
+                    })
+            }
             "codex" if crate::agents::is_uuid(id) => {
                 let paths = self.codex_paths.entry(store.path)
                     .or_insert_with_key(|root| codex_session_paths(root).ok())
@@ -675,8 +699,8 @@ fn reply_lines(bytes: &[u8]) -> impl DoubleEndedIterator<Item = &str> {
     bytes.split(|&byte| byte == b'\n').filter_map(|line| std::str::from_utf8(line).ok())
 }
 
-fn reply_preview(record: &Value, text: &str) -> Option<ReplyPreview> {
-    let at = record["timestamp"].as_str()?.parse::<jiff::Timestamp>().ok()?.as_millisecond();
+fn reply_preview_with_timestamp(timestamp: &str, text: &str) -> Option<ReplyPreview> {
+    let at = timestamp.parse::<jiff::Timestamp>().ok()?.as_millisecond();
     let text = text
         .split(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
         .find_map(|line| {
@@ -698,6 +722,34 @@ fn reply_preview(record: &Value, text: &str) -> Option<ReplyPreview> {
             Some(text)
         })?;
     Some(ReplyPreview { text, at })
+}
+
+fn reply_preview(record: &Value, text: &str) -> Option<ReplyPreview> {
+    reply_preview_with_timestamp(record["timestamp"].as_str()?, text)
+}
+
+fn agy_reply(bytes: &[u8]) -> Option<ReplyPreview> {
+    reply_lines(bytes).rev().find_map(|line| {
+        if !line.contains("\"PLANNER_RESPONSE\"") {
+            return None;
+        }
+        let record = serde_json::from_str::<Value>(line).ok()?;
+        if record["type"] != "PLANNER_RESPONSE" || record["status"] != "DONE" {
+            return None;
+        }
+        if record
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| !calls.is_empty())
+        {
+            return None;
+        }
+        let text = extract_content_blocks(&record["content"], &["text", "output_text"]);
+        let timestamp = record["created_at"]
+            .as_str()
+            .or_else(|| record["timestamp"].as_str())?;
+        reply_preview_with_timestamp(timestamp, &text)
+    })
 }
 
 fn codex_reply(bytes: &[u8], cwd: &str) -> Option<ReplyPreview> {

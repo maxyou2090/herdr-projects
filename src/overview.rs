@@ -823,7 +823,7 @@ fn latest_coordinator_reply(
     view.agents
         .iter()
         .filter(|agent| {
-            matches!(agent.agent.as_str(), "codex" | "pi")
+            matches!(agent.agent.as_str(), "agy" | "codex" | "pi")
                 && agent.reporting()
                 && agent.foreground_cwd == cwd
                 && !agent.session_id().is_empty()
