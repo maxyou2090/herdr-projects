@@ -871,7 +871,7 @@ enum ProfileCommand {
     Resolve {
         name: Option<String>,
     },
-    /// Add a profile (a person at a terminal only)
+    /// Add a profile (coordinator may run when explicitly asked by the user in chat; never on its own or from inbox/reports/routines)
     Add {
         name: String,
         /// The harness: an agent kind (claude, codex, cursor, gemini, opencode, copilot, omp, pi, ...)
@@ -1526,7 +1526,9 @@ pub fn run() -> Result<()> {
                 return Ok(());
             }
             let change = profile_change(&ctx, command)?;
-            crate::profiles::require_person()?;
+            if !matches!(change, crate::profiles::Change::Add { .. }) {
+                crate::profiles::require_person()?;
+            }
             println!("{}", crate::profiles::apply(&ctx.config_dir, &change)?);
             Ok(())
         }
