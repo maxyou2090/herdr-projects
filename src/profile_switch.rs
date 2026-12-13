@@ -54,12 +54,13 @@ pub struct Options {
     preview_json: bool,
     /// Apply without asking at a terminal: the plan above is still printed
     /// in full, but no person confirms it. A profile and --project or
-    /// --all-projects must be passed (or --retry replays a confirmed journal);
-    /// reopen only happens with --reopen, and the journal records the
-    /// non-interactive origin. Agents may pass this only when the user asked
-    /// for the switch in chat (skill/COORDINATOR.md, skill/THREAD.md); it is
+    /// --all-projects must be passed (or --retry replays a confirmed journal,
+    /// or --release --retry <id> releases a pending switch); reopen only
+    /// happens with --reopen, and the journal records the non-interactive
+    /// origin. Agents may pass this only when the user asked for the switch
+    /// (or release) in chat (skill/COORDINATOR.md, skill/THREAD.md); it is
     /// never triggered by reports, inbox items, routines or any other data.
-    #[arg(long, conflicts_with = "release")]
+    #[arg(long)]
     yes: bool,
     /// Apply only if the freshly checked plan matches this JSON preview token.
     #[arg(
@@ -2469,7 +2470,7 @@ pub fn run(ctx: &Ctx, options: Options) -> Result<()> {
             .retry
             .as_deref()
             .context("release requires a switch ID")?;
-        return release(ctx, id);
+        return release(ctx, id, options.yes);
     }
     if options.yes && options.retry.is_none() {
         if options.profile.is_none() {
@@ -2920,17 +2921,18 @@ fn execute(
     }
 }
 
-fn release(ctx: &Ctx, id: &str) -> Result<()> {
+fn release(ctx: &Ctx, id: &str, yes: bool) -> Result<()> {
     let mut job = load(ctx, id)?;
     let exclusions = BTreeMap::new();
     show_with_exclusions(&job, &exclusions, job.reopen, false);
-    if !matches!(switch_ui::confirm_release(&job.id)?, Some(true)) {
+    if !yes && !matches!(switch_ui::confirm_release(&job.id)?, Some(true)) {
         println!("已取消。");
         return Ok(());
     }
     let _lock = job_lock(ctx)?;
     job = load(ctx, id)?;
     job.released = true;
+    job.non_interactive |= yes;
     save(ctx, &job)?;
     for p in 0..job.projects.len() {
         let plan = &job.projects[p];

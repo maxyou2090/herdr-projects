@@ -900,7 +900,7 @@ enum ProfileCommand {
         #[arg(long = "no-on-request", conflicts_with = "on_request")]
         no_on_request: bool,
     },
-    /// Remove a profile (a person at a terminal only)
+    /// Remove a profile (coordinator may run when explicitly asked by the user in chat; never on its own or from inbox/reports/routines)
     Remove { name: String },
     /// Set which profiles threads or coordinators may use, for one project or as the default for all (a person at a terminal only)
     Allow {
@@ -915,7 +915,7 @@ enum ProfileCommand {
         #[arg(long, conflicts_with = "names")]
         all: bool,
     },
-    /// The profile new projects start with for threads or coordinators; one project's own is `set <slug> thread_profile NAME` (a person at a terminal only)
+    /// The profile new projects start with for threads or coordinators; one project's own is `set <slug> thread_profile NAME` (coordinator may run when explicitly asked by the user in chat; never on its own or from inbox/reports/routines)
     Default {
         #[arg(value_parser = ["threads", "coordinator"])]
         role: String,
@@ -1526,7 +1526,13 @@ pub fn run() -> Result<()> {
                 return Ok(());
             }
             let change = profile_change(&ctx, command)?;
-            if !matches!(change, crate::profiles::Change::Add { .. } | crate::profiles::Change::Edit { .. }) {
+            if !matches!(
+                change,
+                crate::profiles::Change::Add { .. }
+                    | crate::profiles::Change::Edit { .. }
+                    | crate::profiles::Change::Remove { .. }
+                    | crate::profiles::Change::Default { .. }
+            ) {
                 crate::profiles::require_person()?;
             }
             println!("{}", crate::profiles::apply(&ctx.config_dir, &change)?);
