@@ -652,16 +652,33 @@ fn pi_reply(bytes: &[u8]) -> Option<ReplyPreview> {
     })
 }
 
+fn stderr_snippet(stderr: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let clean: String = stderr
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > MAX_CHARS {
+        let prefix: String = collapsed.chars().take(MAX_CHARS - 1).collect();
+        format!("{}…", prefix.trim_end())
+    } else {
+        collapsed
+    }
+}
+
 fn query(ctx: &Ctx, db: &Path, sql: &str) -> Result<Vec<Value>> {
     if !db.is_file() {
         bail!("local AGY database is missing");
     }
     let read = |location: &str| {
-        let cmd = Cmd::new("sqlite3", Duration::from_secs(3)).args([
+        let cmd = Cmd::new("sqlite3", Duration::from_secs(4)).args([
             "-batch",
             "-bail",
             "-readonly",
             "-json",
+            "-cmd",
+            ".timeout 2000",
             location,
             sql,
         ]);
@@ -684,7 +701,11 @@ fn query(ctx: &Ctx, db: &Path, sql: &str) -> Result<Vec<Value>> {
         }
     }
     if !out.success() {
-        bail!("the local AGY SQLite reader could not read this schema or database");
+        let detail = stderr_snippet(&out.stderr);
+        if detail.is_empty() {
+            bail!("the local AGY SQLite reader could not read this schema or database");
+        }
+        bail!("the local AGY SQLite reader could not read this schema or database: {detail}");
     }
     if out.stdout.trim().is_empty() {
         return Ok(Vec::new());
