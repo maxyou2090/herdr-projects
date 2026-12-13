@@ -25,7 +25,6 @@ const IGNORED_TOP_LEVEL: &[&str] = &[
 /// intentionally omitted from the coordinator skill.
 const IGNORED_SUBCOMMANDS: &[&str] = &[
     "profile resolve",
-    "profile edit",
     "profile remove",
     "profile allow",
     "profile default",
