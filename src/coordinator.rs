@@ -2874,7 +2874,15 @@ fn digest_for_with_options_at(ctx: &Ctx, project: &Project, prefix: &str, option
         for r in &routines {
             // A routine never runs a command any more; a leftover line is said so.
             let kind = if r.command.is_empty() { "prompt only" } else { "prompt only; its `command` is ignored (command routines were removed)" };
-            let _ = writeln!(out, "- {} ({}, {}) {kind}", r.name, r.schedule_text, if r.enabled { "enabled" } else { "disabled" });
+            let status = if r.enabled { "enabled" } else { "disabled" };
+            match r.wake_mode() {
+                Some(mode) => {
+                    let _ = writeln!(out, "- {} ({}, {status}, {mode}) {kind}", r.name, r.schedule_text);
+                }
+                None => {
+                    let _ = writeln!(out, "- {} ({}, {status}) {kind}", r.name, r.schedule_text);
+                }
+            }
         }
         for b in &broken {
             let _ = writeln!(out, "- config-error: {}: {}", b.file, b.error);

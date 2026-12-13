@@ -3908,18 +3908,30 @@ where
             },
         };
 
+        let mut fired_any = false;
         for (state_key, inbox_lane, scope_lane) in targets {
             let entry = state.routines.entry(state_key).or_default();
-            let Ok(last_run) = entry.last_run.parse::<jiff::Timestamp>() else {
-                // First seen counts as the last run: nothing fires the moment a
-                // routine file appears.
+            let is_at = schedule.at_timestamp(now).is_some();
+            if let Some(target) = schedule.at_timestamp(now) {
+                let already_ran = entry
+                    .last_run
+                    .parse::<jiff::Timestamp>()
+                    .is_ok_and(|lr| lr >= target);
+                if already_ran || now.timestamp() < target || !routine::weekday_matches(&r.weekdays, now) {
+                    continue;
+                }
+            } else {
+                let Ok(last_run) = entry.last_run.parse::<jiff::Timestamp>() else {
+                    // First seen counts as the last run: nothing fires the moment a
+                    // routine file appears.
+                    entry.last_run = now.timestamp().to_string();
+                    continue;
+                };
+                if !routine::is_due(schedule, &r.weekdays, last_run, now) {
+                    continue;
+                }
                 entry.last_run = now.timestamp().to_string();
-                continue;
-            };
-            if !routine::is_due(schedule, &r.weekdays, last_run, now) {
-                continue;
             }
-            entry.last_run = now.timestamp().to_string();
             let effective_lane = scope_lane.as_deref().unwrap_or(&default_lane);
             let is_online = effective_online.contains(effective_lane);
             if !is_online && !r.auto_open {
@@ -3950,7 +3962,7 @@ where
             let prompt_changed = hash != entry.output_hash;
             let unseen_thread = threads.iter().any(|t| !entry.seen_threads.contains(t));
             let unseen_item = items.iter().any(|i| !entry.seen_items.contains(&i.id));
-            if !r.always && !prompt_changed && !unseen_thread && !unseen_item {
+            if !r.always && !r.once && !prompt_changed && !unseen_thread && !unseen_item {
                 if is_online {
                     entry.no_coordinator = 0;
                 }
@@ -3995,24 +4007,33 @@ where
                     }
                 }
             }
+            if is_at {
+                entry.last_run = now.timestamp().to_string();
+            }
             entry.no_coordinator = 0;
             entry.skipped = 0;
             entry.quiet = 0;
             entry.output_hash = hash;
             entry.seen_threads = threads;
             entry.seen_items = items.into_iter().map(|i| i.id).collect();
-            errors.extend(
-                inbox::write_in(
-                    project,
-                    &inbox_lane,
-                    "routine",
-                    &r.name,
-                    "due",
-                    &format!("routine `{}` is due", r.name),
-                    &r.prompt,
-                )
-                .err(),
-            );
+            match inbox::write_in(
+                project,
+                &inbox_lane,
+                "routine",
+                &r.name,
+                "due",
+                &format!("routine `{}` is due", r.name),
+                &r.prompt,
+            ) {
+                Ok(_) => fired_any = true,
+                Err(err) => errors.push(err),
+            }
+        }
+        if r.once && fired_any {
+            match crate::settings::set_routine_enabled(project, &r.name, Some(false), "auto-disable", "ticker:once") {
+                Ok(_) => notes.push(format!("routine `{}` (once): auto-disabled after firing", r.name)),
+                Err(err) => errors.push(err),
+            }
         }
     }
     if let Some(reg) = &registry {
