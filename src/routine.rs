@@ -17,6 +17,22 @@ pub enum Schedule {
     Every(i64),
     /// `daily HH:MM`, local time.
     Daily(i8, i8),
+    /// `at YYYY-MM-DD HH:MM`, local time.
+    AtLocal(jiff::civil::DateTime),
+    /// `at <RFC3339>`, absolute timestamp.
+    AtTimestamp(jiff::Timestamp),
+}
+
+impl Schedule {
+    /// Returns the target timestamp for one-shot `at ...` schedules in `now`'s
+    /// local time zone, or `None` for recurring schedules (`every`, `daily`).
+    pub fn at_timestamp(&self, now: &jiff::Zoned) -> Option<jiff::Timestamp> {
+        match self {
+            Schedule::AtLocal(dt) => dt.to_zoned(now.time_zone().clone()).ok().map(|z| z.timestamp()),
+            Schedule::AtTimestamp(ts) => Some(*ts),
+            Schedule::Every(_) | Schedule::Daily(_, _) => None,
+        }
+    }
 }
 
 pub fn parse_schedule(text: &str) -> Result<Schedule> {
@@ -45,12 +61,40 @@ pub fn parse_schedule(text: &str) -> Result<Schedule> {
         }
         return Ok(Schedule::Daily(h, m));
     }
-    bail!("bad schedule `{text}`: use `every <N>m|h|d` or `daily HH:MM`")
+    if let Some(rest) = text.strip_prefix("at ") {
+        let rest = rest.trim();
+        if let Ok(ts) = rest.parse::<jiff::Timestamp>() {
+            return Ok(Schedule::AtTimestamp(ts));
+        }
+        let Some((date_str, time_str)) = rest.split_once(' ') else {
+            bail!("bad schedule `{text}`: use `at YYYY-MM-DD HH:MM` (local time) or RFC3339");
+        };
+        let date: jiff::civil::Date = date_str
+            .trim()
+            .parse()
+            .with_context(|| format!("bad schedule `{text}`: invalid date (use YYYY-MM-DD)"))?;
+        let (h_str, m_str) = time_str
+            .trim()
+            .split_once(':')
+            .with_context(|| format!("bad schedule `{text}`: invalid time (use HH:MM)"))?;
+        if h_str.len() != 2 || m_str.len() != 2 {
+            bail!("bad schedule `{text}`: the time must be HH:MM (00:00 to 23:59)");
+        }
+        let (h, m): (i8, i8) = (
+            h_str.parse().ok().context("bad hour")?,
+            m_str.parse().ok().context("bad minute")?,
+        );
+        if !(0..24).contains(&h) || !(0..60).contains(&m) {
+            bail!("bad schedule `{text}`: the time must be 00:00 to 23:59");
+        }
+        return Ok(Schedule::AtLocal(date.at(h, m, 0, 0)));
+    }
+    bail!("bad schedule `{text}`: use `every <N>m|h|d`, `daily HH:MM` or `at YYYY-MM-DD HH:MM`")
 }
 
 const WEEKDAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-fn weekday_matches(weekdays: &[u8], zoned: &jiff::Zoned) -> bool {
+pub fn weekday_matches(weekdays: &[u8], zoned: &jiff::Zoned) -> bool {
     weekdays.is_empty() || weekdays.contains(&(zoned.weekday().to_monday_one_offset() as u8))
 }
 
@@ -122,6 +166,12 @@ pub fn is_due(schedule: &Schedule, weekdays: &[u8], last_run: jiff::Timestamp, n
             }
             last_run < latest.timestamp()
         }
+        Schedule::AtLocal(_) | Schedule::AtTimestamp(_) => {
+            let Some(target) = schedule.at_timestamp(now) else {
+                return false;
+            };
+            now.timestamp() >= target && last_run < target
+        }
     }
 }
 
@@ -172,6 +222,13 @@ pub fn next_run(schedule: &Schedule, weekdays: &[u8], last_run: Option<jiff::Tim
             }
             Some(at.timestamp())
         }
+        Schedule::AtLocal(_) | Schedule::AtTimestamp(_) => {
+            let target = schedule.at_timestamp(now)?;
+            match last_run {
+                Some(lr) if lr >= target => None,
+                _ => Some(target),
+            }
+        }
     }
 }
 
@@ -213,6 +270,10 @@ struct Front {
     /// When `true`, bypasses the quiet-run fingerprint suppression so the
     /// routine fires on every due run even when nothing new needs a person.
     always: bool,
+    /// When `true`, fires once (skipping quiet suppression) and automatically
+    /// sets `enabled = false` in the routine file after firing. Implicitly
+    /// `true` for `schedule = "at ..."`.
+    once: bool,
     /// Optional ISO weekday filter (`1` = Monday .. `7` = Sunday). Empty means
     /// every day.
     weekdays: Vec<u8>,
@@ -231,6 +292,7 @@ impl Default for Front {
             events: Vec::new(),
             lane: None,
             always: false,
+            once: false,
             weekdays: Vec::new(),
             auto_open: false,
         }
@@ -263,12 +325,33 @@ pub struct Routine {
     pub lane: Option<String>,
     /// When `true`, bypasses quiet-run fingerprint suppression.
     pub always: bool,
+    /// When `true`, fires once (skipping quiet suppression) and automatically
+    /// sets `enabled = false` after firing. Always `true` for `at ...` schedules.
+    pub once: bool,
     /// Optional sorted, deduplicated ISO weekdays (`1` = Mon .. `7` = Sun).
     /// Empty means every day.
     pub weekdays: Vec<u8>,
     /// When `true`, the ticker opens an offline target lane's coordinator in
     /// the background (without stealing focus) when this routine is due.
     pub auto_open: bool,
+}
+
+impl Routine {
+    /// Explicit wake-mode label for scheduled routines: `"once"`, `"always"`,
+    /// or `"quiet-when-unchanged"`. Returns `None` for event-driven (`on = "pr"`)
+    /// routines.
+    pub fn wake_mode(&self) -> Option<&'static str> {
+        match self.trigger {
+            Trigger::Schedule(_) => Some(if self.once {
+                "once"
+            } else if self.always {
+                "always"
+            } else {
+                "quiet-when-unchanged"
+            }),
+            Trigger::Pr(_) => None,
+        }
+    }
 }
 
 /// A routine file that could not be used, keyed by its content hash so an
@@ -311,6 +394,7 @@ pub fn parse(name: &str, text: &str) -> Result<Routine> {
         .lane
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let once = front.once || matches!(trigger, Trigger::Schedule(Schedule::AtLocal(_) | Schedule::AtTimestamp(_)));
     Ok(Routine {
         name: name.to_string(),
         trigger,
@@ -320,6 +404,7 @@ pub fn parse(name: &str, text: &str) -> Result<Routine> {
         prompt: body.trim().to_string(),
         lane,
         always: front.always,
+        once,
         weekdays,
         auto_open: front.auto_open,
     })
@@ -436,8 +521,8 @@ pub fn format_list_lines(routines: &[Routine], broken: &[Broken], states: &State
     for r in routines {
         // A leftover `command` line is reported, never run (t-0039).
         let mut tags = vec!["prompt only"];
-        if r.always {
-            tags.push("always");
+        if let Some(mode) = r.wake_mode() {
+            tags.push(mode);
         }
         if r.auto_open {
             tags.push("auto_open");
@@ -773,7 +858,7 @@ mod tests {
         );
         assert_eq!(
             lines[1],
-            "sweep\tdefault\tevery 20m\tenabled\tprompt only\tlast never · next 2026-09-26 10:20"
+            "sweep\tdefault\tevery 20m\tenabled\tprompt only, quiet-when-unchanged\tlast never · next 2026-09-26 10:20"
         );
     }
 }
