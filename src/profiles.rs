@@ -455,10 +455,10 @@ pub fn detect(env: &Env) -> Vec<String> {
 
 // ---------------------------------------------------------------- editing
 
-/// A change to the user's profile settings. `remove`, `allow` and `default`
-/// require a person at a terminal; `profile add` and `profile edit` may also
-/// be run by an agent/coordinator when explicitly requested by the user in
-/// chat.
+/// A change to the user's profile settings. `allow` requires a person at a
+/// terminal; `profile add`, `profile edit`, `profile remove` and
+/// `profile default` may also be run by an agent/coordinator when explicitly
+/// requested by the user in chat.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     Add { name: String, entry: Entry },
