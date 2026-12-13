@@ -214,13 +214,15 @@ pub struct State {
     pub session_item_written: bool,
     /// thread id -> the retry-failure line last reported from its pane.
     pub error_seen: BTreeMap<String, String>,
-    /// thread id -> the audit finding last written for it
-    /// (`resolved-but-running` and friends, see [`crate::audit`]). The dedup
-    /// key is the thread, the signature is the kind: one thread can only stand
-    /// in one of those states at a time. A value is written once and kept while
-    /// the finding stands, so the item is not written again when the
-    /// coordinator archives it; a finding that leaves the audit's view is
-    /// dropped, so a finding that comes back is news again.
+    /// `<subject>:<kind>` -> the audit finding last written for it
+    /// (`resolved-but-running`, `merged-but-unresolved`, and friends, see
+    /// [`crate::audit`]). Keying by subject + kind prevents two distinct
+    /// findings on the same thread (e.g. `registered-pane-missing` and
+    /// `merged-but-unresolved`) from clobbering each other's dedup entry,
+    /// while legacy `<subject>` keys are still recognized on sight. A value is
+    /// written once and kept while the finding stands, so the item is not
+    /// written again when the coordinator archives it; a finding that leaves
+    /// the audit's view is dropped, so a finding that comes back is news again.
     #[serde(default)]
     pub audited: BTreeMap<String, String>,
     /// When the ticker last ran the registry audit, UTC. Empty on a project
@@ -1663,7 +1665,7 @@ pub fn audit_items(
     let default_lane = crate::lanes::default_lane_id(project);
     let all_threads = thread::list(project);
     let mut written = Vec::new();
-    let mut active_subjects: BTreeSet<(&str, String)> = BTreeSet::new();
+    let mut active_keys: BTreeSet<(&str, String)> = BTreeSet::new();
     for finding in &run.found {
         let subject = finding.subject();
         let is_coord_lost_finding = matches!(
@@ -1700,8 +1702,12 @@ pub fn audit_items(
                 continue;
             }
         }
-        active_subjects.insert((finding.kind, subject.clone()));
-        if state.audited.get(&subject).map(String::as_str) == Some(finding.kind) {
+        let dedup_key = format!("{subject}:{}", finding.kind);
+        active_keys.insert((finding.kind, dedup_key.clone()));
+        if state.audited.get(&dedup_key).map(String::as_str) == Some(finding.kind)
+            || state.audited.get(&subject).map(String::as_str) == Some(finding.kind)
+        {
+            state.audited.insert(dedup_key, finding.kind.to_string());
             continue;
         }
         let label = thread::load(project, &finding.thread).map(|t| thread_label(&t)).unwrap_or_else(|_| subject.clone());
@@ -1717,11 +1723,11 @@ pub fn audit_items(
             finding.lane.clone()
         };
         inbox::write_in(project, &lane, AUDIT_KIND, &subject, finding.event(), &summary, "")?;
-        state.audited.insert(subject, finding.kind.to_string());
+        state.audited.insert(dedup_key, finding.kind.to_string());
         written.push(finding.clone());
     }
     // Forget the findings that are gone, so one that comes back is news again.
-    state.audited.retain(|subject, kind| active_subjects.contains(&(kind.as_str(), subject.clone())));
+    state.audited.retain(|key, kind| active_keys.contains(&(kind.as_str(), key.clone())));
     Ok(written)
 }
 
