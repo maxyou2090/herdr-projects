@@ -297,6 +297,7 @@ pub fn space_rename(runner: &dyn Runner, space: &str, name: &str) -> Result<(), 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shown {
     pub space: String,
+    pub space_folder: String,
     pub tab: String,
     pub tab_name: String,
 }
@@ -338,6 +339,7 @@ pub fn shown_in(view: &serde_json::Value, space: &str, terminal: &str) -> Option
     })?;
     Some(Shown {
         space: space["name"].as_str().unwrap_or_default().to_string(),
+        space_folder: space["folder"].as_str().unwrap_or_default().to_string(),
         tab: tab["id"].as_str()?.to_string(),
         tab_name: tab["name"].as_str().unwrap_or_default().to_string(),
     })

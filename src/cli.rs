@@ -63,7 +63,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Open a project: start a coordinator agent in its folder — in this terminal when no agent runs there, else in a new terminal of the project's Space
+    /// Focus the project's coordinator or start it in the project's home Space
+    ///
+    /// The current terminal can be reused when it is idle and belongs to the
+    /// project's home Space. Otherwise, open uses a tab in that Space.
     Open {
         slug: String,
         /// The coordinator's profile, one the project allows or an on-request profile (default: coordinator_profile in PROJECT.md); `profile list` shows them
@@ -72,8 +75,8 @@ enum Command {
         /// Start another coordinator even though one is running
         #[arg(long)]
         new: bool,
-        /// Start the coordinator in a new tab even when run from a free core
-        /// terminal (by default it starts in that terminal)
+        /// Skip launching in the current terminal. An existing coordinator is
+        /// still focused, and an eligible previously recorded tab can be reused.
         #[arg(long)]
         tab: bool,
         /// Move the project to this session when the session it was opened in no longer runs
@@ -93,6 +96,14 @@ enum Command {
         /// The display label when --lane creates a new lane (default: the name)
         #[arg(long, value_name = "LABEL", requires = "lane")]
         lane_name: Option<String>,
+        #[command(flatten)]
+        session: SessionArgs,
+    },
+    /// Close the project's terminals and pause automatic launches until Open
+    Close {
+        slug: String,
+        #[arg(long)]
+        json: bool,
         #[command(flatten)]
         session: SessionArgs,
     },
@@ -133,6 +144,9 @@ enum Command {
         /// Machine-readable JSON summary of projects, lanes, threads, and unhandled inbox items (read only)
         #[arg(long, conflicts_with = "wait")]
         json: bool,
+        /// Include a short preview of the latest completed reply from each project's live Codex or Pi coordinators
+        #[arg(long, requires = "json")]
+        reply_previews: bool,
         /// Wait for Enter before exiting (only when on a terminal; for a person running it by hand)
         #[arg(long, conflicts_with = "json")]
         wait: bool,
@@ -190,6 +204,11 @@ enum Command {
         #[command(subcommand)]
         command: ProfileCommand,
     },
+    /// Manage live agent sessions (for example reloading idle sessions after an account switch)
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
     /// Safety settings
     Safety {
         #[command(subcommand)]
@@ -235,7 +254,7 @@ enum Command {
         /// The whole requested outcome and its checks are finished
         #[arg(long)]
         done: bool,
-        /// Two to four words; `Waiting for you` before asking the user something
+        /// Two to four words. Use `Waiting for you` only for a pending user decision, permission, or manual action.
         #[arg(long, default_value = "")]
         activity: String,
     },
@@ -828,12 +847,23 @@ struct ProfileFields {
 }
 
 #[derive(Subcommand)]
+enum SessionCommand {
+    /// Gracefully restart idle open panes for a harness and resume their existing conversations
+    Reload(crate::session_reload::Options),
+    /// Internal detached worker for safely reloading the caller's own pane last
+    #[command(hide = true)]
+    ReloadSelf(crate::session_reload::ReloadSelfOptions),
+}
+
+#[derive(Subcommand)]
 enum ProfileCommand {
+    /// Preview and confirm a profile change in currently open projects
+    Switch(crate::profile_switch::Options),
     /// List the profiles (yours and the installed, signed-in harnesses), and with --project what it allows
     List {
         #[arg(long, value_name = "SLUG")]
         project: Option<String>,
-        /// Only the names, one per line
+        /// Only configured profile names (excluding built-in bare harnesses), one per line
         #[arg(long, conflicts_with = "project")]
         names: bool,
     },
@@ -938,7 +968,7 @@ enum TickerCommand {
 fn profile_change(ctx: &Ctx, command: ProfileCommand) -> Result<crate::profiles::Change> {
     use crate::profiles::{Change, Entry, Role};
     Ok(match command {
-        ProfileCommand::List { .. } | ProfileCommand::Resolve { .. } => bail!("`profile list` and `profile resolve` change nothing"),
+        ProfileCommand::List { .. } | ProfileCommand::Resolve { .. } | ProfileCommand::Switch(_) => bail!("this profile command has its own handler"),
         ProfileCommand::Add { name, agent, fields, on_request } => Change::Add {
             name,
             entry: Entry {
@@ -1058,11 +1088,14 @@ fn should_sync_agy_session(command: &Command) -> bool {
     !matches!(
         command,
         Command::Report { .. }
+            | Command::Close { .. }
             | Command::Progress { .. }
             | Command::Ticker { .. }
             | Command::Update { .. }
             | Command::OpenFile { .. }
             | Command::OpenUrl { .. }
+            | Command::Profile { command: ProfileCommand::Switch(_) }
+            | Command::Session { .. }
     )
 }
 
@@ -1079,8 +1112,8 @@ pub fn run() -> Result<()> {
         runner: &runner,
         detached_ticker: true,
     };
-    if should_sync_agy_session(&cli.command) {
-        crate::core::sync_agy_session(&ctx);
+    if should_sync_agy_session(&cli.command) || matches!(cli.command, Command::Report { .. }) {
+        crate::core::sync_native_session(&ctx);
     }
 
     match cli.command {
@@ -1113,7 +1146,7 @@ pub fn run() -> Result<()> {
         Command::List { json } => list(&ctx, json),
         Command::Open { slug, profile, new, tab, rebind, lane, lane_name, session } => {
             let person = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-            coordinator::open(
+            coordinator::open_explicit(
                 &ctx,
                 &slug,
                 &OpenOptions {
@@ -1130,6 +1163,29 @@ pub fn run() -> Result<()> {
                 },
             )
         }
+        Command::Close { slug, json, session } => {
+            let result = lifecycle::close(&ctx, &slug, &session.into());
+            if json {
+                println!("{}", serde_json::to_string(&result)?);
+            } else {
+                if result.ok {
+                    println!("closed `{slug}` ({} terminals); `hp open {slug}` resumes launches", result.closed.len());
+                }
+                for failure in &result.failures {
+                    eprintln!("{}{}", failure.address.as_ref().map(|address| format!("{address}: ")).unwrap_or_default(), failure.message);
+                }
+                if !result.remaining.is_empty() {
+                    eprintln!("still live: {}", result.remaining.join(", "));
+                }
+                if !result.session_warnings.is_empty() {
+                    eprintln!("native session not recorded for: {}", result.session_warnings.join(", "));
+                }
+            }
+            if !result.ok {
+                bail!("could not verify a complete close for `{slug}`; retry `hp close {slug}`");
+            }
+            Ok(())
+        }
         Command::Coordinator { command } => match command {
             CoordinatorCommand::Prompt { slug, lane, text_file } => {
                 let text = read_text(&text_file)?;
@@ -1144,7 +1200,7 @@ pub fn run() -> Result<()> {
             coordinator::context(&ctx, &slug, &coordinator::ContextOptions { peek, full, sections })
         }
         Command::Assignable { slug, check } => crate::assign::run(&ctx, &slug, check.as_deref()),
-        Command::Overview { slug, all, needs_you, json, wait } => overview::run(&ctx, slug.as_deref(), all, wait, needs_you, json),
+        Command::Overview { slug, all, needs_you, json, wait, reply_previews } => overview::run(&ctx, slug.as_deref(), all, wait, needs_you, json, reply_previews),
         Command::Inbox { command } => match command {
             InboxCommand::List { slug, lane, all_lanes, done, json } => {
                 let project = Project::load(&ctx.root, &slug)?;
@@ -1445,7 +1501,14 @@ pub fn run() -> Result<()> {
         Command::Rename { slug, new_slug, name, dry_run, session } => {
             crate::rename::cli(&ctx, &crate::rename::Args { from: &slug, to: &new_slug, name: name.as_deref(), dry_run, by_ticker: false }, &session.into())
         }
+        Command::Session { command } => match command {
+            SessionCommand::Reload(options) => crate::session_reload::run(&ctx, options),
+            SessionCommand::ReloadSelf(options) => crate::session_reload::run_self(&ctx, options),
+        },
         Command::Profile { command } => {
+            if let ProfileCommand::Switch(options) = command {
+                return crate::profile_switch::run(&ctx, options);
+            }
             if let ProfileCommand::Resolve { name } = &command {
                 println!("{}", crate::profiles::resolve_json(&ctx, name.as_deref())?);
                 return Ok(());
@@ -1453,8 +1516,8 @@ pub fn run() -> Result<()> {
             if let ProfileCommand::List { project, names } = command {
                 if names {
                     let config = crate::profiles::load(&ctx.config_dir)?;
-                    for p in config.listed(&crate::profiles::detect(ctx.env)) {
-                        println!("{}", p.name);
+                    for name in config.configured_names() {
+                        println!("{name}");
                     }
                     return Ok(());
                 }

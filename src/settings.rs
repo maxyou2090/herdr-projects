@@ -160,10 +160,10 @@ pub fn set(ctx: &Ctx, slug: &str, key: &str, value: &str) -> Result<()> {
         config.get(value.trim()).with_context(|| format!("there is no profile `{}`; `profile list` shows them", value.trim()))?;
         crate::profiles::check_allowed(&config, &project.safety(&ctx.config_dir)?, role, value.trim(), slug)?;
     }
-    let text = std::fs::read_to_string(project.project_md())?;
-    let edited = set_in(&text, key, value)?;
     {
         let _lock = project.lock()?;
+        let text = std::fs::read_to_string(project.project_md())?;
+        let edited = set_in(&text, key, value)?;
         project::write_atomic(&project.project_md(), edited.as_bytes())?;
     }
     if key == "name" {

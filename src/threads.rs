@@ -236,6 +236,8 @@ pub fn start(ctx: &Ctx, slug: &str, args: StartArgs) -> Result<Thread> {
     let (settings, _) = project.read_project_md()?;
     // Without a running ticker nothing launches.
     ticker::start(ctx)?;
+    let _transition = project.terminal_transition()?;
+    crate::lifecycle::require_launch_enabled(&project)?;
     let view = require_session(ctx, &project)?;
 
     let repo = match &args.repo {
@@ -399,20 +401,12 @@ fn place_and_brief(ctx: &Ctx, project: &Project, view: &SessionView, id: &str, r
             let folder = std::path::PathBuf::from(&path);
             // The worktree's own fields recorded with the placement, so a command
             // killed midway still leaves a record `thread restart` can act on.
-            let placed = place_thread(project, view, &record, &folder, |t| {
+            place_thread(project, view, &record, &folder, |t| {
                 t.origin = origin;
                 t.base = base;
                 t.branch = branch;
-                t.worktree_path = path.clone();
-            })?;
-            // Which worktree this pane stands in: what the cleanup reads to
-            // remove this one and no other in the same Space. Marked outside the
-            // placement's lock, which is safe: the record already names the pane,
-            // so nothing judges that Space empty in between.
-            if let Err(error) = view.herdr.worktree_mark(&placed.pane_id, &path) {
-                eprintln!("warning: could not mark pane {} as worktree {path} ({error})", placed.pane_id);
-            }
-            placed
+                t.worktree_path = path;
+            })?
         }
         Kind::Local | Kind::Checkout => place_tab(project, view, &record)?,
         Kind::Adopted => bail!("an adopted thread is not placed by the binary"),
@@ -565,11 +559,23 @@ fn thread_folder(project: &Project, record: &Thread) -> Result<std::path::PathBu
 fn place(project: &Project, view: &SessionView, record: &Thread, folder: &Path) -> Result<crate::core::Created> {
     let tab = crate::labels::thread_tab_label(&record.id);
     let label = crate::labels::threads_space_label(&project.display_name());
+    let display = crate::labels::thread_display(record);
+    // The sidebar reads layout and worker identity from separate sources. Put
+    // all hp labels on the shell together, before any record or agent setup.
+    let mut labels = vec![
+        (crate::labels::PROJECT_TOKEN, project.slug.as_str()),
+        (crate::labels::DISPLAY_TOKEN, display.as_str()),
+        (crate::core::L_ROLE, crate::labels::THREAD_ROLE),
+    ];
+    let cwd = folder.to_string_lossy();
+    if record.kind == Kind::Worktree {
+        labels.push((crate::core::L_WORKTREE, cwd.as_ref()));
+    }
     let listed = view.herdr.workspace_list().unwrap_or_default();
     if let Some(space) = threads_space(project, &listed, &view.panes, &view.agents, Some(record)) {
-        return Ok(view.herdr.tab_create(&space, folder, &tab)?);
+        return Ok(view.herdr.tab_create_with_labels(&space, folder, &tab, &labels)?);
     }
-    Ok(view.herdr.workspace_create(folder, &label, &tab)?)
+    Ok(view.herdr.workspace_create_with_labels(folder, &label, &tab, &labels)?)
 }
 
 /// Places a thread's tab and writes where it landed, all under the project
@@ -719,10 +725,12 @@ pub fn restart_plan(thread: &Thread, live: &Live, branch_exists: bool, now: jiff
 /// worktree or a new tab, with the same or another profile.
 pub fn restart(ctx: &Ctx, slug: &str, id: &str, profile: Option<&str>) -> Result<Thread> {
     let project = Project::load(&ctx.root, slug)?;
-    let record = thread::load(&project, id)?;
     let profile = profile.map(|name| thread_profile(ctx, &project, Some(name))).transpose()?;
     // Settle any older ticker before examining the pane state; no restart pane changes happen yet.
     ticker::start(ctx)?;
+    let _transition = project.terminal_transition()?;
+    crate::lifecycle::require_launch_enabled(&project)?;
+    let record = thread::load(&project, id)?;
     let view = require_session(ctx, &project)?;
     let (agents, panes) = (&view.agents, &view.panes);
     let now = jiff::Timestamp::now();
@@ -757,11 +765,7 @@ pub fn restart(ctx: &Ctx, slug: &str, id: &str, profile: Option<&str>) -> Result
                     if !folder.is_dir() {
                         bail!("{}: its worktree {} is not there any more", record.id, folder.display());
                     }
-                    let created = place(&project, &view, &record, &folder)?;
-                    if let Err(error) = view.herdr.worktree_mark(&created.pane_id, &record.worktree_path) {
-                        eprintln!("warning: could not mark pane {} as worktree {} ({error})", created.pane_id, record.worktree_path);
-                    }
-                    finish_place(&project, &view, id, &created, &folder)?;
+                    place_thread(&project, &view, &record, &folder, |_| {})?;
                 }
                 _ => {
                     place_tab(&project, &view, &record)?;
@@ -1624,6 +1628,8 @@ pub fn unqueue(ctx: &Ctx, slug: &str, id: &str, cancel: bool) -> Result<UnqueueR
         return Ok(UnqueueResult { thread: cancelled, conflict_id: None, conflict_title: None });
     }
 
+    let _transition = project.terminal_transition()?;
+    crate::lifecycle::require_launch_enabled(&project)?;
     let unqueued = {
         let _lock = project.lock()?;
         let current = thread::load(&project, id)?;
@@ -1726,7 +1732,9 @@ fn row(t: &Thread, all_threads: &[Thread], root: &Path, view: Option<&SessionVie
     // A report the ticker has not hashed yet still counts, as it does for the ticker.
     let fresh = Thread { report_hash: thread::local_report_hash(t).unwrap_or_else(|| t.report_hash.clone()), ..t.clone() };
     let group = thread::group(&fresh, &live, now);
-    let note = if t.status == Status::Failed {
+    let note = if let Some(reason) = &live.quota_block {
+        format!("blocked: {reason}")
+    } else if t.status == Status::Failed {
         format!("failed: {}", t.error)
     } else if t.pane_id.is_empty() && t.prompt_pending {
         if let Some(conflict) = thread::checkout_conflict(t, all_threads) {
@@ -1747,7 +1755,11 @@ fn row(t: &Thread, all_threads: &[Thread], root: &Path, view: Option<&SessionVie
     } else {
         live.agent_state.unwrap_or_else(|| "no agent".into())
     };
-    Row { thread: t.clone(), group, note }
+    let mut thread = t.clone();
+    if live.quota_block.is_some() {
+        thread.activity.clear();
+    }
+    Row { thread, group, note }
 }
 
 /// One thread as JSON: the record, its group and note, the Next list and the

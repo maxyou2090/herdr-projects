@@ -53,6 +53,15 @@ pub const KINDS: [&str; 24] = [
     "amp", "grok", "hermes", "kilo", "qodercli", "qwen", "letta", "maki", "muse",
 ];
 
+/// Single-value Codex options also accepted by managed profile switching.
+pub(crate) fn codex_option_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--model" | "-m" | "--config" | "-c" | "--profile" | "-p" | "--sandbox" | "-s"
+            | "--ask-for-approval" | "-a" | "--add-dir" | "--local-provider" | "--enable" | "--disable"
+    )
+}
+
 /// The arguments that resume a native session `id` for `kind`, or `None` for
 /// a kind whose resume flag this table does not name (see the module comment:
 /// these are each harness CLI's own flag, kept by hand, not a core-provided
