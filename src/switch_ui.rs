@@ -615,6 +615,9 @@ pub(crate) fn count_reopenable(
             if matches!(item.phase, Phase::Complete | Phase::Missing | Phase::Released) {
                 continue;
             }
+            if item.already_on_target(&job.profile, &job.kind) {
+                continue;
+            }
             if is_retry {
                 // On retry, a pane that was busy at original snapshot time may
                 // now be idle, so any pending eligible pane is counted.
@@ -683,7 +686,18 @@ pub(crate) fn render_plan_to_string(
             style.warn("⊘")
         ));
     }
-    if job.projects.is_empty() && job.unavailable.is_empty() && job.closed_projects.is_empty() {
+    for slug in &job.already_on_target_projects {
+        out.push_str(&format!(
+            "  {} 跳过：{slug}（已是目标配置 {}，无需修改或重开）\n",
+            style.dim("·"),
+            job.profile
+        ));
+    }
+    if job.projects.is_empty()
+        && job.unavailable.is_empty()
+        && job.closed_projects.is_empty()
+        && job.already_on_target_projects.is_empty()
+    {
         out.push_str(&format!("  {}\n", style.dim("当前没有可切换的项目。")));
     }
 
@@ -779,14 +793,14 @@ fn format_default_edit(edit: &DefaultEdit, target: &str, style: Style) -> String
     } else {
         edit.before.as_str()
     };
-    if !edit.allowed() {
+    if edit.before == target {
+        format!("{role:<11}  {}  {}", style.dim(before), style.dim("[无变更]"))
+    } else if !edit.allowed() {
         format!(
             "{role:<11}  {}  {}",
             style.dim(before),
             style.warn("[保持不变·不在允许列表]")
         )
-    } else if edit.before == target {
-        format!("{role:<11}  {}  {}", style.dim(before), style.dim("[无变更]"))
     } else {
         format!(
             "{role:<11}  {} -> {}",
@@ -885,9 +899,16 @@ pub(crate) fn render_outcome_to_string(
             style.warn("⊘")
         ));
     }
+    for slug in &job.already_on_target_projects {
+        out.push_str(&format!(
+            "  {} {slug}  跳过：已是目标配置（未修改，未重开）\n",
+            style.dim("·")
+        ));
+    }
 
     let mut total_projects = 0usize;
     let mut updated_projects = 0usize;
+    let mut unchanged_defaults_projects = 0usize;
     let mut closed_kept = 0usize;
     let mut target_panes = 0usize;
     let mut reopened_panes = 0usize;
@@ -916,6 +937,7 @@ pub(crate) fn render_outcome_to_string(
             plan,
             job.reopen,
             &mut updated_projects,
+            &mut unchanged_defaults_projects,
             &mut closed_kept,
             style,
         ));
@@ -957,7 +979,24 @@ pub(crate) fn render_outcome_to_string(
     }
 
     out.push('\n');
-    let mut summary = format!("结果：{updated_projects}/{total_projects} 个项目默认配置已更新");
+    let mut summary = if total_projects == 0 && !job.already_on_target_projects.is_empty() {
+        format!(
+            "结果：{} 个项目均已是目标配置，未修改配置或重开窗格",
+            job.already_on_target_projects.len()
+        )
+    } else {
+        let mut s = format!("结果：{updated_projects}/{total_projects} 个项目默认配置已更新");
+        if unchanged_defaults_projects > 0 {
+            s.push_str(&format!("（{unchanged_defaults_projects} 个默认配置已是目标配置）"));
+        }
+        if !job.already_on_target_projects.is_empty() {
+            s.push_str(&format!(
+                "，{} 个项目已是目标配置已跳过",
+                job.already_on_target_projects.len()
+            ));
+        }
+        s
+    };
     if closed_kept > 0 {
         summary.push_str(&format!("（{closed_kept} 个已关闭项目保持关闭状态）"));
     }
@@ -1013,6 +1052,7 @@ fn format_project_outcome(
     plan: &ProjectPlan,
     reopen: bool,
     updated_projects: &mut usize,
+    unchanged_defaults_projects: &mut usize,
     closed_kept: &mut usize,
     style: Style,
 ) -> String {
@@ -1031,6 +1071,17 @@ fn format_project_outcome(
             }
             format!(
                 "  {} {}  默认配置已更新{closed_note}\n",
+                style.ok("✓"),
+                plan.slug
+            )
+        }
+        "project defaults already match target profile" => {
+            *unchanged_defaults_projects += 1;
+            if plan.closed {
+                *closed_kept += 1;
+            }
+            format!(
+                "  {} {}  默认配置已是目标配置（未修改）{closed_note}\n",
                 style.ok("✓"),
                 plan.slug
             )
