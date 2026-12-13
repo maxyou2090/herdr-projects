@@ -185,6 +185,12 @@ pub fn find_with_cache<'a>(ctx: &'a Ctx, project: &Project, sessions: &mut threa
 }
 
 fn remove<'a>(ctx: &'a Ctx, project: &Project, orphan: &Orphan, sessions: &mut threads::SessionCache<'a>) -> Result<()> {
+    let _transition = match orphan {
+        Orphan::Worktree { .. } | Orphan::Tab { .. } | Orphan::Pane { .. } | Orphan::Space(_) => {
+            Some(project.terminal_transition()?)
+        }
+        Orphan::Branch { .. } | Orphan::Folder { .. } | Orphan::DoneItems { .. } | Orphan::StaleBrief { .. } => None,
+    };
     match orphan {
         Orphan::Worktree { repo, path, pane, branch, thread: owner } => {
             if let Some(id) = owner {

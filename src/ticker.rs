@@ -1288,7 +1288,6 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
     let mut sessions = Sessions::new(ctx);
     let mut thread_cache = steps::ThreadCache::new();
     let mut net_probe = steps::NetProbe::default_probe();
-    let mut terminal_gates = Vec::new();
     for slug in project::list_slugs(&ctx.root) {
         timings.stage(&slug, "load");
         let Ok(project) = Project::load(&ctx.root, &slug) else {
@@ -1298,7 +1297,6 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
         if crate::lifecycle::profile_switch_pending(&project) {
             continue;
         }
-        terminal_gates.push(gate);
         match tick_cheap(ctx, &project, &mut sessions, memory, &mut thread_cache, &mut net_probe, timings) {
             Ok(Some(seen)) => {
                 if let Some(line) = update_held_log(memory, &slug, &seen.nudge_held, jiff::Timestamp::now()) {
@@ -1316,9 +1314,9 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
                 for stop in &seen.interrupted {
                     log.line(&format!("{slug}: {}", steps::interrupt_note(stop)));
                 }
-                reachable.push((project, seen))
+                reachable.push((project, seen, gate))
             }
-            Ok(None) => unreachable.push(project),
+            Ok(None) => unreachable.push((project, gate)),
             Err(error) => log.line(&format!("{slug}: {error:#}")),
         }
     }
@@ -1327,20 +1325,19 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
     timings.stage(ROUND, "progress_prune");
     sessions.prune_progress(&ctx.root);
     let any_reachable = !reachable.is_empty() || sessions.any_reachable();
-    for (project, seen) in &reachable {
+    for (project, seen, _gate) in reachable {
         timings.stage(&project.slug, "slow");
-        for error in tick_slow(ctx, project, seen, memory, &mut thread_cache, log, timings) {
+        for error in tick_slow(ctx, &project, &seen, memory, &mut thread_cache, log, timings) {
             log.line(&format!("{}: {error:#}", project.slug));
         }
     }
     // No coordinator: due routines are recorded as skipped, unless `auto_open = true`.
     timings.stage(ROUND, "headless");
-    for project in &unreachable {
-        for error in headless_routines(ctx, project, &mut thread_cache, log) {
+    for (project, _gate) in unreachable {
+        for error in headless_routines(ctx, &project, &mut thread_cache, log) {
             log.line(&format!("{}: {error:#}", project.slug));
         }
     }
-    drop(terminal_gates);
     timings.stop();
     crate::core::view::end();
     crate::app::end();
@@ -1909,6 +1906,10 @@ fn thread_pass(
             continue;
         }
         let mut live = thread::live_with_report(t, agents, panes, now, &project.root, socket);
+        if paused && !live.pane_exists {
+            memory.stuck_screen.remove(&format!("{slug}\0{}", t.id));
+            continue;
+        }
         let matched_agent = agents.iter().find(|a| thread::agent_matches(t, a));
         // Herdr's native resume starts our agent again without its name.
         if let Some(agent) = agents.iter().find(|a| thread::needs_rename(t, a))
@@ -1922,10 +1923,13 @@ fn thread_pass(
         }
         // A brief about to go to a trust screen Herdr reads as ready would
         // answer it: hold the brief and count the thread as blocked.
-        let brief_due = !paused && t.prompt_pending && live.agent_state.as_deref().is_some_and(crate::core::ready_state);
+        let brief_due = !paused
+            && t.prompt_pending
+            && live.quota_block.is_none()
+            && live.agent_state.as_deref().is_some_and(crate::core::ready_state);
         // An unreadable screen holds the brief too, without calling it blocked.
         let screen = brief_due.then(|| herdr.trust_screen(&t.pane_id, &t.agent));
-        let hold_brief = !matches!(screen, None | Some(Ok(None)));
+        let hold_brief = live.quota_block.is_some() || !matches!(screen, None | Some(Ok(None)));
         if matches!(screen, Some(Ok(Some(_)))) {
             live.agent_state = Some("blocked".into());
             live.state_secs = if t.last_state == "blocked" { thread::seconds_since(&t.last_state_change, now) } else { 0 };
@@ -2400,7 +2404,11 @@ fn tick_cheap_body(
     // at all and holds every notification with the generic "not idle long
     // enough" (2026-11-18, t-0053).
     timings.stage(slug, "repair");
-    let repair = coordinator::repair(project, &herdr, &agents, &project::now())?;
+    let repair = if paused {
+        coordinator::Repair::default()
+    } else {
+        coordinator::repair(project, &herdr, &agents, &project::now())?
+    };
     if let Some(refreshed) = &repair.agents {
         // The list was read before the repair wrote a label: take core's word
         // for it now, so `discover` sees the repaired coordinator on this tick
@@ -2597,7 +2605,7 @@ fn tick_cheap_body(
             transitions: pass.transitions,
             stuck: pass.stuck,
             coordinator_lanes: routine_coordinator_lanes(project, &coordinators),
-            session_lost: recorded_panes >= 2 && missing_panes == recorded_panes,
+            session_lost: !paused && recorded_panes >= 2 && missing_panes == recorded_panes,
             nudge_held,
             nudge_errors,
             notes,
@@ -2681,7 +2689,9 @@ fn tick_slow(
     launch_pass(ctx, project, seen, &local, &mut state, &mut may_start, thread_cache, &mut errors);
 
     timings.stage(slug, "items");
-    errors.extend(steps::write_thread_items_with(project, &mut state, transitions, seen.session_lost, &copy_notes, thread_cache).err());
+    if !paused {
+        errors.extend(steps::write_thread_items_with(project, &mut state, transitions, seen.session_lost, &copy_notes, thread_cache).err());
+    }
     errors.extend(steps::write_stuck_items(project, &mut state, &seen.stuck).err());
     errors.extend(steps::write_idle_notes_with(project, &mut state, now, thread_cache.get(project)).err());
     // The registry audit, on its own clock (`steps::AUDIT_EVERY_SECS`) instead
@@ -2705,14 +2715,18 @@ fn tick_slow(
     // §7: an open lane with live threads and no live coordinator gets one
     // `lane` item, addressed to the default lane, deduplicated on its thread
     // count. A project without a registry has no lane that can be orphaned.
-    errors.extend(steps::write_lane_items(project, &mut state, &crate::lanes::orphan_lanes(project, &seen.agents)).err());
+    if !paused {
+        errors.extend(steps::write_lane_items(project, &mut state, &crate::lanes::orphan_lanes(project, &seen.agents)).err());
+    }
     // §5.4: every `Ambiguous` pane gets one `lane` item, so a project whose
     // inspector is not open still reports the refusal somewhere visible.
     errors.extend(steps::write_ambiguous_lane_items(project, &mut state, &seen.ambiguous).err());
     // A coordinator whose recorded terminal is gone and whose agent could not
     // be found anywhere: one `coordinator` item per lane, so a project nobody is
     // watching still says that no prompt can reach it. Nothing restarts it.
-    errors.extend(steps::write_coordinator_lost_items_with(project, &mut state, &seen.lost_coordinators, thread_cache.get(project)).err());
+    if !paused {
+        errors.extend(steps::write_coordinator_lost_items_with(project, &mut state, &seen.lost_coordinators, thread_cache.get(project)).err());
+    }
     timings.stage(slug, "pr");
     errors.extend(steps::pull_requests_with(ctx, project, &mut state, memory, now, thread_cache));
     timings.stage(slug, "resolve");

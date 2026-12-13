@@ -102,6 +102,12 @@ fn step(project: &Project, herdr: &Core, t: &mut Thread, agent: &Agent, sender: 
         return Ok(Outcome::Waiting(format!("the agent is {}", if state.is_empty() { "not detected" } else { state })));
     }
     let kind = if agent.agent.is_empty() { t.agent.as_str() } else { agent.agent.as_str() };
+    if crate::harness::canonical_kind(kind) == "agy"
+        && let Some(reason) = crate::stuck::agy_quota_message(state, &agent.agent_status_msg)
+    {
+        t.brief_seen.clear();
+        return Ok(Outcome::Waiting(format!("the agent is quota-blocked ({reason})")));
+    }
     let ready = agent.ready_for_brief(kind);
     // `unknown` without an open composer, or nothing typed yet and not
     // ready: nothing to look at.

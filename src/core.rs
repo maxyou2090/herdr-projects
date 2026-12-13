@@ -1062,10 +1062,22 @@ impl<'a> Core<'a> {
         let result = self.json(&["kill", address], CALL_TIMEOUT);
         view::forget();
         match result {
-            Ok(_) => Ok(()),
-            Err(error) if error.code == "pane_not_found" => Ok(()),
-            Err(error) => Err(error),
+            Ok(_) => {}
+            Err(error) if error.code == "pane_not_found" => return Ok(()),
+            Err(error) => return Err(error),
         }
+        let deadline = std::time::Instant::now() + END_WAIT;
+        loop {
+            match self.fresh_terminal(address) {
+                Ok(term) if !term.live() => break,
+                Err(error) if error.code == "pane_not_found" => break,
+                Ok(_) if std::time::Instant::now() >= deadline => break,
+                Err(_) => break,
+                Ok(_) => std::thread::sleep(END_POLL),
+            }
+        }
+        view::forget();
+        Ok(())
     }
 
     fn label(&self, pane: &str, pairs: &[(&str, &str)]) -> Result<(), CoreError> {
