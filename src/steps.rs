@@ -139,6 +139,16 @@ pub const CODEX_UPDATE_DISMISS_COOLDOWN_SECS: i64 = 60;
 /// Timeout for each TCP attempt in [`default_connectivity_probe`].
 const NET_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Last background `auto_open` target recorded for a lane so repeated idle-shell
+/// reuse on the same pane/session falls back to a fresh session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoOpenAttempt {
+    #[serde(default)]
+    pub pane_id: String,
+    #[serde(default)]
+    pub agent_session: String,
+}
+
 /// `.state/ticker.json`: what the ticker compared against last time.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
@@ -195,16 +205,24 @@ pub struct State {
     /// later loss is news again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub coordinator_lost: BTreeMap<String, String>,
+    /// lane id -> the `(pane_id, agent_session)` last attempted by background
+    /// `auto_open`. When a lane remains offline on a later tick with the same
+    /// pane back at an idle shell and the same saved session, `auto_open` falls
+    /// back to a fresh session instead of looping on the dead session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub auto_open_attempts: BTreeMap<String, AutoOpenAttempt>,
     pub session_item_written: bool,
     /// thread id -> the retry-failure line last reported from its pane.
     pub error_seen: BTreeMap<String, String>,
-    /// thread id -> the audit finding last written for it
-    /// (`resolved-but-running` and friends, see [`crate::audit`]). The dedup
-    /// key is the thread, the signature is the kind: one thread can only stand
-    /// in one of those states at a time. A value is written once and kept while
-    /// the finding stands, so the item is not written again when the
-    /// coordinator archives it; a finding that leaves the audit's view is
-    /// dropped, so a finding that comes back is news again.
+    /// `<subject>:<kind>` -> the audit finding last written for it
+    /// (`resolved-but-running`, `merged-but-unresolved`, and friends, see
+    /// [`crate::audit`]). Keying by subject + kind prevents two distinct
+    /// findings on the same thread (e.g. `registered-pane-missing` and
+    /// `merged-but-unresolved`) from clobbering each other's dedup entry,
+    /// while legacy `<subject>` keys are still recognized on sight. A value is
+    /// written once and kept while the finding stands, so the item is not
+    /// written again when the coordinator archives it; a finding that leaves
+    /// the audit's view is dropped, so a finding that comes back is news again.
     #[serde(default)]
     pub audited: BTreeMap<String, String>,
     /// When the ticker last ran the registry audit, UTC. Empty on a project
@@ -1647,7 +1665,7 @@ pub fn audit_items(
     let default_lane = crate::lanes::default_lane_id(project);
     let all_threads = thread::list(project);
     let mut written = Vec::new();
-    let mut active_subjects: BTreeSet<(&str, String)> = BTreeSet::new();
+    let mut active_keys: BTreeSet<(&str, String)> = BTreeSet::new();
     for finding in &run.found {
         let subject = finding.subject();
         let is_coord_lost_finding = matches!(
@@ -1684,8 +1702,12 @@ pub fn audit_items(
                 continue;
             }
         }
-        active_subjects.insert((finding.kind, subject.clone()));
-        if state.audited.get(&subject).map(String::as_str) == Some(finding.kind) {
+        let dedup_key = format!("{subject}:{}", finding.kind);
+        active_keys.insert((finding.kind, dedup_key.clone()));
+        if state.audited.get(&dedup_key).map(String::as_str) == Some(finding.kind)
+            || state.audited.get(&subject).map(String::as_str) == Some(finding.kind)
+        {
+            state.audited.insert(dedup_key, finding.kind.to_string());
             continue;
         }
         let label = thread::load(project, &finding.thread).map(|t| thread_label(&t)).unwrap_or_else(|_| subject.clone());
@@ -1701,11 +1723,11 @@ pub fn audit_items(
             finding.lane.clone()
         };
         inbox::write_in(project, &lane, AUDIT_KIND, &subject, finding.event(), &summary, "")?;
-        state.audited.insert(subject, finding.kind.to_string());
+        state.audited.insert(dedup_key, finding.kind.to_string());
         written.push(finding.clone());
     }
     // Forget the findings that are gone, so one that comes back is news again.
-    state.audited.retain(|subject, kind| active_subjects.contains(&(kind.as_str(), subject.clone())));
+    state.audited.retain(|key, kind| active_keys.contains(&(kind.as_str(), key.clone())));
     Ok(written)
 }
 
@@ -3750,10 +3772,31 @@ pub fn routines_for_lanes_with(
     now: &jiff::Zoned,
     cached_threads: Option<&[Thread]>,
 ) -> Vec<anyhow::Error> {
-    routines_for_lanes_with_auto_open(project, state, online_lanes, project_md_error, now, cached_threads, |_, _| {
+    routines_for_lanes_with_auto_open(project, state, online_lanes, project_md_error, now, cached_threads, |_, _, _| {
         anyhow::bail!("auto_open unavailable in this context")
     })
     .0
+}
+
+fn lane_recorded_session(project: &Project, lane_id: &str) -> (String, String) {
+    if crate::lanes::split_in_use(project) {
+        let reg = crate::lanes::Registry::for_project(project);
+        if let Some(lane) = reg.get(lane_id) {
+            if !lane.pane_id.is_empty() || !lane.agent_session.is_empty() {
+                return (lane.pane_id.clone(), lane.agent_session.clone());
+            }
+            if reg.is_default(lane_id)
+                && let Some(c) = project.coordinator()
+            {
+                return (c.pane_id, c.agent_session);
+            }
+        }
+        return (String::new(), String::new());
+    }
+    project
+        .coordinator()
+        .map(|c| (c.pane_id, c.agent_session))
+        .unwrap_or_default()
 }
 
 pub fn routines_for_lanes_with_auto_open<F>(
@@ -3766,12 +3809,13 @@ pub fn routines_for_lanes_with_auto_open<F>(
     mut auto_open: F,
 ) -> (Vec<anyhow::Error>, Vec<String>)
 where
-    F: FnMut(&str, &str) -> anyhow::Result<()>,
+    F: FnMut(&str, &str, bool) -> anyhow::Result<()>,
 {
     let mut errors = Vec::new();
     let mut notes = Vec::new();
     let mut effective_online = online_lanes.clone();
     let mut failed_open_lanes: BTreeSet<String> = BTreeSet::new();
+    state.auto_open_attempts.retain(|lane, _| !online_lanes.contains(lane));
     let (routines, broken) = routine::load_all(project);
 
     let mut problems: Vec<(String, String, String)> = broken.into_iter().map(|b| (b.file, b.hash, b.error)).collect();
@@ -3925,9 +3969,25 @@ where
                     entry.no_coordinator += 1;
                     continue;
                 }
-                match auto_open(effective_lane, &r.name) {
+                let (prev_pane, prev_session) = lane_recorded_session(project, effective_lane);
+                let fresh_on_reuse = state.auto_open_attempts.get(effective_lane).is_some_and(|attempt| {
+                    !attempt.pane_id.is_empty()
+                        && !attempt.agent_session.is_empty()
+                        && attempt.pane_id == prev_pane
+                        && attempt.agent_session == prev_session
+                });
+                match auto_open(effective_lane, &r.name, fresh_on_reuse) {
                     Ok(()) => {
                         effective_online.insert(effective_lane.to_string());
+                        let (new_pane, new_session) = lane_recorded_session(project, effective_lane);
+                        if fresh_on_reuse || new_pane.is_empty() || new_session.is_empty() {
+                            state.auto_open_attempts.remove(effective_lane);
+                        } else {
+                            state.auto_open_attempts.insert(
+                                effective_lane.to_string(),
+                                AutoOpenAttempt { pane_id: new_pane, agent_session: new_session },
+                            );
+                        }
                         notes.push(format!("routine `{}`: auto-opened lane `{effective_lane}` in background", r.name));
                     }
                     Err(error) => {
@@ -3964,6 +4024,7 @@ where
     if let Some(reg) = &registry {
         let open_ids: BTreeSet<String> = reg.open_lanes().into_iter().map(|l| l.id.clone()).collect();
         routine::prune_closed_lane_states(&mut state.routines, &open_ids);
+        state.auto_open_attempts.retain(|lane, _| open_ids.contains(lane));
     }
     (errors, notes)
 }

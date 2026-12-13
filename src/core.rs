@@ -128,7 +128,7 @@ impl std::error::Error for CoreError {}
 
 /// core refused the prompt before typing anything.
 pub fn refused_before_typing(error: &CoreError) -> bool {
-    matches!(error.code.as_str(), "agent_blocked" | "pane_not_found" | "unreachable")
+    matches!(error.code.as_str(), "agent_blocked" | "pane_not_found" | "unreachable" | "status_mismatch")
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
@@ -367,9 +367,15 @@ impl InterruptOutcome {
 
 /// A terminal as core reports it, cut to what this binary reads.
 #[derive(Debug, Clone, Deserialize, Default)]
-struct Term {
+pub(crate) struct Term {
     #[serde(default)]
-    address: String,
+    pub(crate) address: String,
+    #[serde(default)]
+    pub(crate) created_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) parent: Option<String>,
+    #[serde(default)]
+    pub(crate) die_with_parent: Option<bool>,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -424,6 +430,9 @@ pub struct TerminalFate {
     pub state: String,
     pub reason: String,
     pub pid: Option<u32>,
+    pub foreground_pid: Option<u32>,
+    pub foreground_name: String,
+    pub foreground_args: Vec<String>,
     pub exit_code: Option<i32>,
     /// True when a program in the terminal has reported a status over OSC 7501.
     /// A shell never does, so this is what tells an agent's terminal from the
@@ -465,6 +474,12 @@ impl TerminalFate {
 struct TermForeground {
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    argv: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -490,25 +505,26 @@ fn clean_status_msg(msg: Option<&str>) -> String {
 impl Term {
     /// The pane id the rest of the binary stores: the terminal's name, which
     /// survives a core restart, else its address.
-    fn pane_id(&self) -> String {
+    pub(crate) fn pane_id(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.address.clone())
     }
-    fn label(&self, key: &str) -> String {
+    pub(crate) fn label(&self, key: &str) -> String {
         self.labels.get(key).cloned().unwrap_or_default()
     }
-    fn live(&self) -> bool {
+    pub(crate) fn live(&self) -> bool {
         self.state != "finished"
     }
     fn cwd(&self) -> String {
         if self.cwd.is_empty() { self.last_cwd.clone().unwrap_or_default() } else { self.cwd.clone() }
     }
     fn foreground_cwd(&self) -> String {
+        self.foreground_working_dir().map(str::to_string).unwrap_or_else(|| self.cwd())
+    }
+    pub(crate) fn foreground_working_dir(&self) -> Option<&str> {
         self.foreground
             .as_ref()
             .and_then(|fg| fg.cwd.as_deref())
             .filter(|cwd| !cwd.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.cwd())
     }
 }
 
@@ -546,7 +562,7 @@ fn parse_terminal_list_rpc(stdout: &str) -> Option<Vec<Term>> {
 }
 
 /// The Space and tab a terminal sits in: hp's labels, else the app's copies.
-fn space_and_tab(term: &Term) -> (String, String) {
+pub(crate) fn space_and_tab(term: &Term) -> (String, String) {
     let space = [term.label(L_WS), term.label(L_APP_SPACE)].into_iter().find(|value| !value.is_empty()).unwrap_or_default();
     let tab = [term.label(L_TAB), term.label(L_APP_TAB)].into_iter().find(|value| !value.is_empty()).unwrap_or_default();
     (space, tab)
@@ -704,13 +720,19 @@ fn acquire_session_sync_lock(root: &std::path::Path, session: &str, terminal: &s
     Some(file)
 }
 
-/// Best-effort persistence of a freshly synced `agy` `hp_session` into the
-/// project's `lanes.json` and `coordinator.json` under `project.lock()`, so a
-/// coordinator that exits before the next ticker pass does not lose its newly
-/// created conversation id. Only writes when the recorded `pane_id` still
-/// matches and the recorded `agent_session` is empty or not a valid `agy`
-/// UUIDv4.
-fn persist_synced_agy_session(root: &std::path::Path, term: &Term, session_id: &str) {
+fn valid_native_id(kind: &str, id: &str) -> bool {
+    match kind {
+        "agy" => crate::agents::is_agy_session_id(id),
+        "codex" => crate::agents::is_uuid(id),
+        "pi" => crate::agents::is_uuid(id) || (id.len() == 15 && crate::agents::is_minted_session(id)
+            && id[3..].bytes().all(|byte| byte.is_ascii_hexdigit())),
+        _ => false,
+    }
+}
+
+/// Store the session of the coordinator that first reported it. Managed thread
+/// sessions need only the pane label and are archived by profile switch.
+fn persist_synced_session(root: &std::path::Path, term: &Term, kind: &str, session_id: &str) {
     let project_slug = term.label(crate::labels::PROJECT_TOKEN);
     if project_slug.is_empty() {
         return;
@@ -723,6 +745,11 @@ fn persist_synced_agy_session(root: &std::path::Path, term: &Term, session_id: &
     };
     let pane_id = term.pane_id();
     let lane_id = term.label(crate::lanes::TOKEN);
+    if lane_id.is_empty() && crate::names::is_thread_name(&project_slug, &term.label(L_AGENT)) {
+        // Thread sessions are captured in the pane label; they do not own a
+        // coordinator record.
+        return;
+    }
     let now = crate::project::now();
     if let Some(mut registry) = crate::lanes::Registry::load(&project) {
         let mut changed = false;
@@ -733,11 +760,11 @@ fn persist_synced_agy_session(root: &std::path::Path, term: &Term, session_id: &
         };
         if let Some(lane) = target
             && (lane.pane_id.is_empty() || lane.pane_id == pane_id)
-            && !crate::agents::is_agy_session_id(&lane.agent_session)
+            && !(lane.agent_session_kind == kind && valid_native_id(kind, &lane.agent_session))
         {
             lane.pane_id = pane_id.clone();
             lane.agent_session = session_id.to_string();
-            lane.agent_session_kind = "agy".to_string();
+            lane.agent_session_kind = kind.to_string();
             lane.last_active = now.clone();
             changed = true;
         }
@@ -748,43 +775,46 @@ fn persist_synced_agy_session(root: &std::path::Path, term: &Term, session_id: &
     let is_default_lane = lane_id.is_empty() || crate::lanes::writes_default_record(&project, &lane_id);
     if is_default_lane {
         let _ = project.update_coordinator_locked(|record| {
-            if record.pane_id == pane_id && !crate::agents::is_agy_session_id(&record.agent_session) {
+            if record.pane_id == pane_id && !(record.agent_session_kind == kind && valid_native_id(kind, &record.agent_session)) {
                 record.agent_session = session_id.to_string();
-                record.agent_session_kind = "agy".to_string();
+                record.agent_session_kind = kind.to_string();
                 if record.agent.is_empty() {
-                    record.agent = "agy".to_string();
+                    record.agent = kind.to_string();
                 }
             }
         });
     }
 }
 
-/// When `hp` runs inside an `agy` child shell in a herdr-core terminal
-/// (`HC_TERMINAL_ID` and `ANTIGRAVITY_CONVERSATION_ID` both set and non-empty),
-/// mirror the conversation id onto the terminal's `hp_session` label so the
-/// ticker syncs it into `lanes.json` and `coordinator.json`.
-///
-/// Serialized per terminal via an advisory lock file under `<root>/.session-sync`
-/// so concurrent processes in the same pane cannot race on first-write.
-/// Best-effort: if the label already holds the same value or another valid
-/// `agy` UUIDv4, or `hc` is unreachable / errors / times out, this returns
-/// `false` silently and never blocks or fails the main command.
-pub fn sync_agy_session(ctx: &crate::paths::Ctx) -> bool {
+/// Mirror a harness's native ID from its tool environment onto its managed
+/// terminal. The reported harness must match, including when another harness's
+/// environment was inherited. First-write wins to protect against subagents.
+pub(crate) fn sync_native_session(ctx: &crate::paths::Ctx) -> bool {
     let Some(terminal) = ctx.env.this_terminal() else {
         return false;
     };
-    let Some(conversation_id) = ctx.env.agy_conversation_id() else {
+    let candidates = [
+        ("agy", ctx.env.agy_conversation_id()),
+        ("pi", ctx.env.var("PI_SESSION_ID")),
+        ("codex", ctx.env.var("CODEX_THREAD_ID")),
+    ];
+    if !candidates.iter().any(|(kind, id)| id.is_some_and(|id| valid_native_id(kind, id))) {
         return false;
-    };
+    }
     let _sync_lock = acquire_session_sync_lock(&ctx.root, ctx.env.this_session(), terminal);
     let herdr = Core::new(ctx.env.hc_bin(), ctx.env.this_session(), ctx.runner);
-    match herdr.sync_session_label_inner(terminal, conversation_id) {
-        Ok(Some(term)) => {
-            persist_synced_agy_session(&ctx.root, &term, conversation_id);
+    match herdr.sync_session_label_inner(terminal, &candidates) {
+        Ok(Some((term, kind, id))) => {
+            persist_synced_session(&ctx.root, &term, kind, id);
             true
         }
         _ => false,
     }
+}
+
+#[cfg(test)]
+fn sync_agy_session(ctx: &crate::paths::Ctx) -> bool {
+    sync_native_session(ctx)
 }
 
 impl<'a> Core<'a> {
@@ -820,12 +850,15 @@ impl<'a> Core<'a> {
     /// Runs one `hc` command and returns its JSON result.
     fn json(&self, args: &[&str], timeout: Duration) -> Result<serde_json::Value, CoreError> {
         let cmd = self.cmd(timeout).arg("--json").args(args.iter().copied());
+        // Omit the body of a send from diagnostics. A switch handoff can
+        // contain excerpts of a private conversation.
+        let command = || if args.first() == Some(&"send") { "send".into() } else { args.join(" ") };
         let out = self.runner.run(&cmd).map_err(|e| CoreError {
             code: "unreachable".into(),
             message: format!("{e:#}"),
         })?;
         if out.timed_out {
-            return Err(CoreError { code: "timeout".into(), message: format!("`hc {}` timed out", args.join(" ")) });
+            return Err(CoreError { code: "timeout".into(), message: format!("`hc {}` timed out", command()) });
         }
         if out.success() {
             let text = out.stdout.trim();
@@ -834,7 +867,7 @@ impl<'a> Core<'a> {
             }
             return serde_json::from_str(text).map_err(|e| CoreError {
                 code: "failed".into(),
-                message: format!("`hc {}` reply did not parse: {e}", args.join(" ")),
+                message: format!("`hc {}` reply did not parse: {e}", command()),
             });
         }
         // `hc` prints one JSON object with `error` on stderr when asked for JSON.
@@ -852,7 +885,7 @@ impl<'a> Core<'a> {
             let message = if hint.is_empty() { message } else { format!("{message} ({hint})") };
             return Err(CoreError { code, message });
         }
-        Err(CoreError { code: "failed".into(), message: format!("`hc {}`: {}", args.join(" "), out.error_text()) })
+        Err(CoreError { code: "failed".into(), message: format!("`hc {}`: {}", command(), out.error_text()) })
     }
 
     /// Every live local terminal of this session, with its labels.
@@ -976,13 +1009,75 @@ impl<'a> Core<'a> {
         if let Some(term) = view::term(&self.session, pane) {
             return Ok(term);
         }
-        let result = self.json(&["get", pane], CALL_TIMEOUT)?;
-        let term: Term = serde_json::from_value(result).map_err(|e| CoreError {
-            code: "failed".into(),
-            message: format!("`hc get {pane}` reply changed: {e}"),
-        })?;
+        let term = self.fresh_terminal(pane)?;
         view::put_term(&self.session, pane, &term);
         Ok(term)
+    }
+
+    pub(crate) fn fresh_terminal(&self, address: &str) -> Result<Term, CoreError> {
+        self.fresh_terminal_with_timeout(address, CALL_TIMEOUT)
+    }
+
+    pub(crate) fn fresh_terminal_with_timeout(
+        &self, address: &str, timeout: Duration,
+    ) -> Result<Term, CoreError> {
+        let result = self.json(&["get", address], timeout)?;
+        serde_json::from_value(result).map_err(|e| CoreError {
+            code: "failed".into(),
+            message: format!("`hc get {address}` reply changed: {e}"),
+        })
+    }
+
+    /// Uncached inventory for lifecycle decisions, including visible peer terminals
+    /// because their lifetime can depend on a local terminal.
+    pub(crate) fn close_inventory(&self) -> Result<Vec<Term>, CoreError> {
+        if let Some(terms) = self.list_terminals_rpc()? {
+            if terms.iter().any(|term| term.address.is_empty()) {
+                return Err(CoreError { code: "failed".into(), message: "core returned a terminal without an address".into() });
+            }
+            return Ok(terms.into_iter().filter(Term::live).collect());
+        }
+        let result = self.json(&["ls"], CALL_TIMEOUT)?;
+        let rows = result["terminals"].as_array().ok_or_else(|| CoreError {
+            code: "failed".into(),
+            message: "`hc ls` did not return a terminal list".into(),
+        })?;
+        let mut terms = Vec::new();
+        for row in rows {
+            let address = row["address"].as_str().filter(|address| !address.is_empty()).ok_or_else(|| CoreError {
+                code: "failed".into(),
+                message: "`hc ls` returned a terminal without an address".into(),
+            })?;
+            match self.fresh_terminal(address) {
+                Ok(term) if term.live() => terms.push(term),
+                Ok(_) => {}
+                Err(error) if error.code == "pane_not_found" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(terms)
+    }
+
+    pub(crate) fn kill_terminal(&self, address: &str) -> Result<(), CoreError> {
+        let result = self.json(&["kill", address], CALL_TIMEOUT);
+        view::forget();
+        match result {
+            Ok(_) => {}
+            Err(error) if error.code == "pane_not_found" => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        let deadline = std::time::Instant::now() + END_WAIT;
+        loop {
+            match self.fresh_terminal(address) {
+                Ok(term) if !term.live() => break,
+                Err(error) if error.code == "pane_not_found" => break,
+                Ok(_) if std::time::Instant::now() >= deadline => break,
+                Err(_) => break,
+                Ok(_) => std::thread::sleep(END_POLL),
+            }
+        }
+        view::forget();
+        Ok(())
     }
 
     fn label(&self, pane: &str, pairs: &[(&str, &str)]) -> Result<(), CoreError> {
@@ -1013,26 +1108,17 @@ impl<'a> Core<'a> {
         self.label(pane, &pairs)
     }
 
-    /// Opportunistically writes `hp_session=<session_id>` onto `pane` when it
-    /// is an `agy` coordinator terminal (`canonical_kind(L_KIND) == "agy"` and
-    /// either `L_AGENT` starts with `"hpc-"` or `hp_lane` is non-empty) and its
-    /// current `hp_session` label is not already a valid `agy` UUIDv4.
-    ///
-    /// Keeping an existing valid `agy` UUIDv4 prevents subagents spawned inside
-    /// the coordinator's pane (inheriting `HC_TERMINAL_ID` with their own
-    /// `ANTIGRAVITY_CONVERSATION_ID`) from clobbering the coordinator's session.
-    /// Returns `Ok(true)` when a write was performed, `Ok(false)` when already
-    /// up to date or skipped. Uses a short timeout so a slow or unreachable
-    /// core never stalls an `hp` subcommand.
+    /// Compare and write a native ID for a managed terminal.
     #[cfg(test)]
     pub fn sync_session_label(&self, pane: &str, session_id: &str) -> Result<bool, CoreError> {
-        Ok(self.sync_session_label_inner(pane, session_id)?.is_some())
+        Ok(self.sync_session_label_inner(pane, &[("agy", Some(session_id))])?.is_some())
     }
 
-    fn sync_session_label_inner(&self, pane: &str, session_id: &str) -> Result<Option<Term>, CoreError> {
+    fn sync_session_label_inner<'s>(
+        &self, pane: &str, candidates: &[(&'s str, Option<&'s str>)],
+    ) -> Result<Option<(Term, &'s str, &'s str)>, CoreError> {
         let pane = pane.trim();
-        let session_id = session_id.trim();
-        if pane.is_empty() || session_id.is_empty() || session_id.starts_with('-') || !crate::agents::is_agy_session_id(session_id) {
+        if pane.is_empty() {
             return Ok(None);
         }
         // Always fetch a fresh terminal snapshot rather than trusting the
@@ -1049,13 +1135,23 @@ impl<'a> Core<'a> {
         } else {
             current.status.as_ref().and_then(|s| s.app.as_deref()).unwrap_or("")
         };
-        let is_agy = crate::agents::canonical_kind(raw_kind) == "agy";
-        let is_coordinator = current.label(L_AGENT).starts_with("hpc-") || !current.label(crate::lanes::TOKEN).is_empty();
-        if !is_agy || !is_coordinator {
+        let kind = crate::agents::canonical_kind(raw_kind);
+        let reported = current.status.as_ref().and_then(|s| s.app.as_deref()).map(crate::agents::canonical_kind);
+        if !current.live() || (current.reported && reported.is_some_and(|reported| reported != kind)) {
+            return Ok(None);
+        }
+        let Some((kind, session_id)) = candidates.iter().find_map(|(candidate, id)| {
+            id.map(str::trim).filter(|id| *candidate == kind && valid_native_id(kind, id)).map(|id| (*candidate, id))
+        }) else { return Ok(None) };
+        let name = current.label(L_AGENT);
+        let slug = current.label(crate::labels::PROJECT_TOKEN);
+        let is_managed = name.starts_with("hpc-") || !current.label(crate::lanes::TOKEN).is_empty()
+            || (!slug.is_empty() && crate::names::is_thread_name(&slug, &name));
+        if !is_managed {
             return Ok(None);
         }
         let existing = current.label(L_SESSION);
-        if existing == session_id || crate::agents::is_agy_session_id(&existing) {
+        if existing == session_id || valid_native_id(kind, &existing) {
             return Ok(None);
         }
         let pair = format!("{L_SESSION}={session_id}");
@@ -1065,7 +1161,7 @@ impl<'a> Core<'a> {
         if !pane_id.is_empty() && pane_id != pane {
             view::relabel(&self.session, &pane_id, &[(L_SESSION, session_id)]);
         }
-        Ok(Some(current))
+        Ok(Some((current, kind, session_id)))
     }
 
     /// Reads one terminal directly and returns an `Agent` when it is either
@@ -1107,7 +1203,7 @@ impl<'a> Core<'a> {
         Ok(Some(agent))
     }
 
-    fn term_to_pane(t: &Term) -> Pane {
+    pub(crate) fn term_to_pane(t: &Term) -> Pane {
         Pane {
             pane_id: t.pane_id(),
             tab_id: t.label(L_TAB),
@@ -1119,7 +1215,7 @@ impl<'a> Core<'a> {
         }
     }
 
-    fn term_to_agent(t: &Term) -> Agent {
+    pub(crate) fn term_to_agent(t: &Term) -> Agent {
         let status = t.status.clone().unwrap_or_default();
         Agent {
             pane_id: t.pane_id(),
@@ -1263,6 +1359,12 @@ impl<'a> Core<'a> {
     /// thread's id (`labels::thread_tab_label`) — so the core label and the
     /// app's tab agree.
     pub fn workspace_create(&self, cwd: &Path, label: &str, tab_label: &str) -> Result<Created, CoreError> {
+        self.workspace_create_with_labels(cwd, label, tab_label, &[])
+    }
+
+    /// Adds the caller's labels to the first layout-label write. The app
+    /// publishes the layout before it returns the terminal address.
+    pub(crate) fn workspace_create_with_labels(&self, cwd: &Path, label: &str, tab_label: &str, labels: &[(&str, &str)]) -> Result<Created, CoreError> {
         let dir = cwd.to_string_lossy().into_owned();
         // A person who works in the Herdr app sees the project as a real Space
         // and shared `tb...` tab in herdr-core's layout document, with an
@@ -1273,15 +1375,14 @@ impl<'a> Core<'a> {
             && let Some(placed) = crate::app::space_new_with_tab(self.runner, label, &dir, tab_label)
         {
             view::forget();
-            self.label(
-                &placed.terminal,
-                &[
-                    (L_WS, placed.space.as_str()),
-                    (L_WS_LABEL, label),
-                    (L_TAB, placed.tab.as_str()),
-                    (L_TAB_LABEL, tab_label),
-                ],
-            )?;
+            let mut pairs = vec![
+                (L_WS, placed.space.as_str()),
+                (L_WS_LABEL, label),
+                (L_TAB, placed.tab.as_str()),
+                (L_TAB_LABEL, tab_label),
+            ];
+            pairs.extend_from_slice(labels);
+            self.label(&placed.terminal, &pairs)?;
             return Ok(Created {
                 workspace_id: placed.space,
                 tab_id: placed.tab,
@@ -1291,17 +1392,18 @@ impl<'a> Core<'a> {
         let ws = self.next_id("hpw", label)?;
         let tab = format!("{ws}-t");
         let name = self.next_name(label)?;
-        let argv: Vec<String> = Vec::new();
-        let term = self.start(
-            &name,
-            cwd,
-            &[(L_WS, ws.as_str()), (L_WS_LABEL, label), (L_TAB, tab.as_str()), (L_TAB_LABEL, tab_label)],
-            &argv,
-        )?;
+        let mut pairs = vec![(L_WS, ws.as_str()), (L_WS_LABEL, label), (L_TAB, tab.as_str()), (L_TAB_LABEL, tab_label)];
+        pairs.extend_from_slice(labels);
+        let term = self.start(&name, cwd, &pairs, &[])?;
         Ok(self.created(&term))
     }
 
     pub fn tab_create(&self, workspace: &str, cwd: &Path, label: &str) -> Result<Created, CoreError> {
+        self.tab_create_with_labels(workspace, cwd, label, &[])
+    }
+
+    /// Adds the caller's labels to the first layout-label write, as for a new Space.
+    pub(crate) fn tab_create_with_labels(&self, workspace: &str, cwd: &Path, label: &str, labels: &[(&str, &str)]) -> Result<Created, CoreError> {
         // The Space's own name, as the other terminals of it carry it: every
         // terminal has to say it, or `workspace_list` reads the Space under an
         // empty label as soon as it lists one of ours first (t-0062).
@@ -1327,6 +1429,7 @@ impl<'a> Core<'a> {
             if !ws_label.is_empty() {
                 pairs.push((L_WS_LABEL, ws_label.as_str()));
             }
+            pairs.extend_from_slice(labels);
             self.label(&placed.terminal, &pairs)?;
             return Ok(Created {
                 workspace_id: placed.space,
@@ -1336,12 +1439,9 @@ impl<'a> Core<'a> {
         }
         let tab = format!("{}-{}", workspace, suffix());
         let name = self.next_name(label)?;
-        let term = self.start(
-            &name,
-            cwd,
-            &[(L_WS, workspace), (L_WS_LABEL, &ws_label), (L_TAB, tab.as_str()), (L_TAB_LABEL, label)],
-            &Vec::new(),
-        )?;
+        let mut pairs = vec![(L_WS, workspace), (L_WS_LABEL, ws_label.as_str()), (L_TAB, tab.as_str()), (L_TAB_LABEL, label)];
+        pairs.extend_from_slice(labels);
+        let term = self.start(&name, cwd, &pairs, &[])?;
         Ok(self.created(&term))
     }
 
@@ -1377,6 +1477,7 @@ impl<'a> Core<'a> {
     /// Marks a pane as the one working in the worktree at `path`: the label the
     /// cleanup reads to know which worktree that pane, and not another one in the
     /// same Space, is standing in (`Core::worktree_remove`).
+    #[cfg(test)]
     pub fn worktree_mark(&self, pane: &str, path: &str) -> Result<(), CoreError> {
         self.label(pane, &[(L_WORKTREE, path)])
     }
@@ -1410,14 +1511,20 @@ impl<'a> Core<'a> {
     /// does not know the id at all (it was removed, or belongs to another
     /// session); a finished one answers normally, which is the whole point.
     pub fn terminal_fate(&self, pane: &str) -> Result<TerminalFate, CoreError> {
-        let term = self.term(pane)?;
+        Ok(Self::term_to_fate(&self.term(pane)?))
+    }
+
+    pub(crate) fn term_to_fate(term: &Term) -> TerminalFate {
         let status = term.status.clone().unwrap_or_default();
-        Ok(TerminalFate {
+        TerminalFate {
             pane_id: term.pane_id(),
             address: term.address.clone(),
             state: term.state.clone(),
             reason: term.reason.clone().unwrap_or_default(),
             pid: term.pid,
+            foreground_pid: term.foreground.as_ref().and_then(|f| f.pid),
+            foreground_name: term.foreground.as_ref().map(|f| f.name.clone()).unwrap_or_default(),
+            foreground_args: term.foreground.as_ref().map(|f| f.argv.clone()).unwrap_or_default(),
             exit_code: term.exit_code,
             reported: term.reported,
             status_app: if term.reported {
@@ -1426,7 +1533,7 @@ impl<'a> Core<'a> {
                 String::new()
             },
             labels: term.labels.clone(),
-        })
+        }
     }
 
     /// One pane as this binary sees panes, or an error when it is not live.
@@ -1564,6 +1671,10 @@ impl<'a> Core<'a> {
         Ok(space_and_tab(&self.term(pane)?))
     }
 
+    pub(crate) fn app_shown(&self, space: &str, terminal: &str) -> Option<crate::app::Shown> {
+        crate::app::shown(self.runner, space, terminal)
+    }
+
     /// Names a Space for every reader: hp's label on each of its terminals (that
     /// is the record), and the app's own name while the window shows an `sp…`
     /// Space — a Space the app made is the app's to draw. Returns one line per
@@ -1694,8 +1805,15 @@ impl<'a> Core<'a> {
     /// program typed into the pane's shell, and "ready" is its first status
     /// report, so a trust dialog shows up as `blocked` rather than a timeout.
     pub fn agent_start(&self, name: &str, kind: &str, pane: &str, agent_args: &[String]) -> Result<Agent, CoreError> {
+        self.agent_start_in(name, kind, pane, agent_args, None)
+    }
+
+    pub(crate) fn agent_start_in(&self, name: &str, kind: &str, pane: &str, agent_args: &[String], cwd: Option<&str>) -> Result<Agent, CoreError> {
         self.label(pane, &[(L_AGENT, name), (L_KIND, kind)])?;
-        let line = agent_command(kind, agent_args);
+        let mut line = agent_command(kind, agent_args);
+        if let Some(cwd) = cwd {
+            line = format!("cd -- {} && {line}", crate::shell::quote(cwd));
+        }
         self.json(&["send", pane, "--", &line], AGENT_START_TIMEOUT)?;
         let deadline = std::time::Instant::now() + AGENT_START_TIMEOUT;
         loop {
@@ -1741,6 +1859,19 @@ impl<'a> Core<'a> {
         self.agent_prompt_started(target, text).map(|_| ())
     }
 
+    /// Exit commands use core's ordinary send arbitration and its idle
+    /// precondition where the CLI exposes one.
+    pub(crate) fn switch_exit(&self, pane: &str, command: &str, status: &str) -> Result<(), CoreError> {
+        let mut args = vec!["send"];
+        if status == "idle" {
+            args.extend(["--if", "idle"]);
+        }
+        args.extend([pane, "--", command]);
+        let result = self.json(&args, CALL_TIMEOUT);
+        view::forget_pane(&self.session, pane);
+        result.map(|_| ())
+    }
+
     /// Submits a prompt and reports whether core saw the turn start.
     /// Returns `Ok(false)` only when core explicitly answered `"started": false`;
     /// `"started": true` or an omitted field returns `Ok(true)`.
@@ -1753,9 +1884,30 @@ impl<'a> Core<'a> {
 
     /// Submits a prompt and returns core's word on whether the turn started.
     pub fn agent_prompt_confirmed(&self, target: &str, text: &str) -> Result<(), CoreError> {
-        let result = self.json(&["send", target, "--", text], PROMPT_WAIT + Duration::from_secs(5));
+        self.confirm_prompt(target, &["send", target, "--", text], false)
+    }
+
+    /// Core can enforce `idle` during input arbitration but doesn't accept
+    /// `--if done`. In both cases check the status at paste time before taking
+    /// `started` as evidence of a new turn.
+    pub(crate) fn agent_prompt_confirmed_ready(&self, target: &str, text: &str, state: &str) -> Result<(), CoreError> {
+        if state == "idle" {
+            self.confirm_prompt(target, &["send", "--if", "idle", target, "--", text], true)
+        } else {
+            self.confirm_prompt(target, &["send", target, "--", text], true)
+        }
+    }
+
+    fn confirm_prompt(&self, target: &str, args: &[&str], require_ready: bool) -> Result<(), CoreError> {
+        let result = self.json(args, PROMPT_WAIT + Duration::from_secs(5));
         view::forget_pane(&self.session, target);
         let result = result?;
+        if require_ready && !result["status"].as_str().is_some_and(ready_state) {
+            return Err(CoreError {
+                code: "agent_prompt_stalled".into(),
+                message: format!("{target} was not confirmed ready when the handoff was submitted"),
+            });
+        }
         match result["started"].as_bool() {
             Some(true) => Ok(()),
             // The program does not report status, or it took the text without

@@ -220,6 +220,19 @@ fn is_agy_error_id_line(line: &str) -> bool {
     !token.is_empty() && !token.contains(char::is_whitespace)
 }
 
+/// A live quota error from Antigravity's own OSC 7501 status.
+pub fn agy_quota_message<'msg>(state: &str, msg: &'msg str) -> Option<&'msg str> {
+    if !matches!(state, "idle" | "done" | "blocked" | "error") {
+        return None;
+    }
+    let line = msg.trim();
+    let line = line.strip_prefix('⚠').unwrap_or(line).trim_start_matches('\u{fe0f}').trim_start();
+    const PREFIX: &str = "Individual quota reached";
+    line.get(..PREFIX.len()).filter(|prefix| prefix.eq_ignore_ascii_case(PREFIX))?;
+    let suffix = &line[PREFIX.len()..];
+    (suffix.is_empty() || suffix.starts_with(|c: char| !c.is_ascii_alphanumeric())).then_some(line)
+}
+
 /// True when the final non-empty lines directly above the input box end with a
 /// standalone Antigravity CLI `Verification Required` banner followed within
 /// 1–2 non-empty lines by `Error ID: <token>`, with no trailing prose after it.
