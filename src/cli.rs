@@ -883,7 +883,7 @@ enum ProfileCommand {
         #[arg(long)]
         on_request: bool,
     },
-    /// Change a profile's fields; --arg replaces its arguments (a person at a terminal only)
+    /// Change a profile's fields; --arg replaces its arguments, empty --description clears it (coordinator may run when explicitly asked by the user in chat; never on its own or from inbox/reports/routines)
     Edit {
         name: String,
         #[arg(long, value_name = "KIND")]
@@ -1526,7 +1526,7 @@ pub fn run() -> Result<()> {
                 return Ok(());
             }
             let change = profile_change(&ctx, command)?;
-            if !matches!(change, crate::profiles::Change::Add { .. }) {
+            if !matches!(change, crate::profiles::Change::Add { .. } | crate::profiles::Change::Edit { .. }) {
                 crate::profiles::require_person()?;
             }
             println!("{}", crate::profiles::apply(&ctx.config_dir, &change)?);
