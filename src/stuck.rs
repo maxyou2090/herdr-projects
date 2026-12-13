@@ -230,7 +230,7 @@ pub fn agy_quota_message<'msg>(state: &str, msg: &'msg str) -> Option<&'msg str>
     const PREFIX: &str = "Individual quota reached";
     line.get(..PREFIX.len()).filter(|prefix| prefix.eq_ignore_ascii_case(PREFIX))?;
     let suffix = &line[PREFIX.len()..];
-    (suffix.is_empty() || suffix.starts_with('.') || suffix.starts_with(char::is_whitespace)).then_some(line)
+    (suffix.is_empty() || suffix.starts_with(|c: char| !c.is_ascii_alphanumeric())).then_some(line)
 }
 
 /// True when the final non-empty lines directly above the input box end with a
