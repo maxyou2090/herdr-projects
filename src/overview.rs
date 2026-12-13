@@ -472,9 +472,135 @@ fn model_profile_json(config: Option<&profiles::Config>, name: &str) -> serde_js
     value
 }
 
+/// Structured routine metadata exposed per project in `hp overview --json`.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct RoutineJson {
+    name: String,
+    title: String,
+    kind: &'static str,
+    schedule: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    weekdays: Vec<u8>,
+    enabled: bool,
+    always: bool,
+    once: bool,
+    auto_open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_at: Option<i64>,
+    quiet_runs: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    skipped_reason: String,
+}
+
+const ROUTINE_TITLE_MAX_CHARS: usize = 80;
+
+fn is_numbered_list_item(line: &str) -> bool {
+    let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && matches!(line.get(digits..), Some(rest) if rest.starts_with(". ") || rest.starts_with(") "))
+}
+
+/// Optional short human summary derived from the first non-empty plain line of
+/// a routine's prompt body when concise, else empty string so frontends can
+/// prettify the routine's filename stem.
+fn routine_title(prompt: &str) -> String {
+    let Some(raw) = prompt.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return String::new();
+    };
+    if raw.starts_with("```")
+        || raw.starts_with('>')
+        || raw.starts_with('|')
+        || raw.starts_with("---")
+        || raw.starts_with("***")
+        || raw.starts_with("===")
+        || raw.starts_with("- ")
+        || raw.starts_with("* ")
+        || raw.starts_with("+ ")
+        || raw.starts_with("http://")
+        || raw.starts_with("https://")
+        || is_numbered_list_item(raw)
+    {
+        return String::new();
+    }
+    let line = if raw.starts_with('#') {
+        raw.trim_start_matches('#').trim()
+    } else {
+        raw
+    };
+    let line = line.trim_end_matches([':', '：']).trim();
+    if line.is_empty() || line.chars().count() > ROUTINE_TITLE_MAX_CHARS {
+        return String::new();
+    }
+    line.to_string()
+}
+
+/// Load routines (`routines/*.md`) and ticker routine state (`.state/ticker.json`)
+/// in-process for `hp overview --json`, with zero extra subprocesses or `hc` IPC.
+fn routines_json(project: &Project, now: &jiff::Zoned) -> Vec<RoutineJson> {
+    let (routines, _) = crate::routine::load_all(project);
+    if routines.is_empty() {
+        return Vec::new();
+    }
+    let states = crate::steps::load_state(project).routines;
+    routines
+        .into_iter()
+        .map(|r| {
+            let kind = match r.trigger {
+                crate::routine::Trigger::Schedule(_) => "scheduled",
+                crate::routine::Trigger::Pr(_) => "event",
+            };
+            let entries = crate::routine::matching_states(&r, &states);
+            let last_ts = entries
+                .iter()
+                .filter_map(|(_, s)| s.last_run.parse::<jiff::Timestamp>().ok())
+                .max();
+            let next_ts = match &r.trigger {
+                crate::routine::Trigger::Schedule(schedule) if r.enabled => {
+                    if entries.is_empty() {
+                        crate::routine::next_run(schedule, &r.weekdays, None, now)
+                    } else {
+                        entries
+                            .iter()
+                            .filter_map(|(_, s)| {
+                                let last = s.last_run.parse::<jiff::Timestamp>().ok();
+                                crate::routine::next_run(schedule, &r.weekdays, last, now)
+                            })
+                            .min()
+                    }
+                }
+                _ => None,
+            };
+            let quiet_runs: u64 = entries.iter().map(|(_, s)| u64::from(s.quiet)).sum();
+            let skipped_reason = if entries.iter().any(|(_, s)| s.no_coordinator > 0) {
+                "no coordinator".to_string()
+            } else if entries.iter().any(|(_, s)| s.skipped > 0) {
+                "unhandled item".to_string()
+            } else {
+                String::new()
+            };
+            RoutineJson {
+                name: r.name,
+                title: routine_title(&r.prompt),
+                kind,
+                schedule: r.schedule_text,
+                weekdays: r.weekdays,
+                enabled: r.enabled,
+                always: r.always,
+                once: r.once,
+                auto_open: r.auto_open,
+                next_at: next_ts.map(|ts| ts.as_millisecond()),
+                last_at: last_ts.map(|ts| ts.as_millisecond()),
+                quiet_runs,
+                skipped_reason,
+            }
+        })
+        .collect()
+}
+
 /// Structured JSON summary for `hp overview --json`: projects, saved model
-/// defaults, threads, thread group counts, unhandled inbox items, and lanes.
-/// Read-only.
+/// defaults, threads, thread group counts, unhandled inbox items, lanes, and
+/// routines. Read-only.
 pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_json::Value> {
     json_value_with_replies(ctx, slugs, needs_you, None)
 }
@@ -488,6 +614,7 @@ fn json_value_with_replies(
     let mut sessions = threads::SessionCache::new();
     let mut projects_json = Vec::new();
     let profile_config = profiles::load(&ctx.config_dir).ok();
+    let now = jiff::Zoned::now();
     for slug in slugs {
         let project = Project::load(&ctx.root, slug)?;
         let view = sessions.for_project(ctx, &project);
@@ -666,6 +793,10 @@ fn json_value_with_replies(
                 "topic_bytes": memory.topic_bytes,
             },
         });
+        let routines = routines_json(&project, &now);
+        if !routines.is_empty() {
+            entry["routines"] = serde_json::to_value(&routines)?;
+        }
         if let Some(settings) = settings {
             entry["model_profiles"] = serde_json::json!({
                 "coordinator": model_profile_json(profile_config.as_ref(), &settings.coordinator_profile),
