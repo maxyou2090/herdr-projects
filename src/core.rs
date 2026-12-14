@@ -760,7 +760,8 @@ fn persist_synced_session(root: &std::path::Path, term: &Term, kind: &str, sessi
         };
         if let Some(lane) = target
             && (lane.pane_id.is_empty() || lane.pane_id == pane_id)
-            && !(lane.agent_session_kind == kind && valid_native_id(kind, &lane.agent_session))
+            && (lane.pane_id != pane_id || lane.agent_session != session_id || lane.agent_session_kind != kind)
+            && (kind == "pi" || !(lane.agent_session_kind == kind && valid_native_id(kind, &lane.agent_session)))
         {
             lane.pane_id = pane_id.clone();
             lane.agent_session = session_id.to_string();
@@ -775,7 +776,9 @@ fn persist_synced_session(root: &std::path::Path, term: &Term, kind: &str, sessi
     let is_default_lane = lane_id.is_empty() || crate::lanes::writes_default_record(&project, &lane_id);
     if is_default_lane {
         let _ = project.update_coordinator_locked(|record| {
-            if record.pane_id == pane_id && !(record.agent_session_kind == kind && valid_native_id(kind, &record.agent_session)) {
+            if record.pane_id == pane_id
+                && (kind == "pi" || !(record.agent_session_kind == kind && valid_native_id(kind, &record.agent_session)))
+            {
                 record.agent_session = session_id.to_string();
                 record.agent_session_kind = kind.to_string();
                 if record.agent.is_empty() {
@@ -1155,7 +1158,11 @@ impl<'a> Core<'a> {
             return Ok(None);
         }
         let existing = current.label(L_SESSION);
-        if existing == session_id || valid_native_id(kind, &existing) {
+        // First-write wins for harnesses that can run in-pane subagents (agy,
+        // codex). Pi has no in-pane subagents and dynamically rotates
+        // `PI_SESSION_ID` on `/new` or `/resume` inside the same pane, so allow
+        // updating `hp_session` when Pi reports a different valid session ID.
+        if existing == session_id || (kind != "pi" && valid_native_id(kind, &existing)) {
             return Ok(None);
         }
         let pair = format!("{L_SESSION}={session_id}");
