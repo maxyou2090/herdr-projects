@@ -1452,9 +1452,12 @@ fn record_target(
                 });
                 t.status = thread::Status::Open;
                 t.error.clear();
+                t.activity.clear();
                 t.last_state.clear();
                 t.last_state_change = project::now();
-                t.last_group = thread::Group::Working.token().into();
+                if !item.handoff.is_empty() {
+                    t.last_group = thread::Group::Working.token().into();
+                }
             })?;
             threads::report_thread_tokens(herdr, &t, &plan.slug);
         }
@@ -1784,6 +1787,7 @@ fn replace(
                 bail!("original working directory is unavailable");
             }
             herdr.clear_labels(&item.pane, &[core::L_SESSION])?;
+            crate::progress::remove(&ctx.root, &plan.socket, &item.pane);
             herdr.agent_start_in(
                 &item.name,
                 profile.agent(),
