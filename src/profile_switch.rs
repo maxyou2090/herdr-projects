@@ -1401,6 +1401,8 @@ fn prepare_handoff(ctx: &Ctx, project: &Project, plan: &ProjectPlan, item: &mut 
     Ok(())
 }
 
+const AUTO_CONTINUE_PROMPT: &str = "Your previous turn stopped due to an error before switching model profiles. Continue your task from where you left off.";
+
 fn record_target(
     project: &Project,
     plan: &ProjectPlan,
@@ -1455,7 +1457,7 @@ fn record_target(
                 t.activity.clear();
                 t.last_state.clear();
                 t.last_state_change = project::now();
-                if !item.handoff.is_empty() {
+                if !item.handoff.is_empty() || item.auto_continued() {
                     t.last_group = thread::Group::Working.token().into();
                 }
             })?;
@@ -1710,6 +1712,7 @@ fn replace(
             }
         }
         let source = matching_source(&herdr, &item, &fate)?;
+        item.state.clone_from(&source.agent_status);
         let reported = reported_source_id(&source);
         if !reported.is_empty() {
             item.origin.id = reported.into();
@@ -1826,10 +1829,15 @@ fn replace(
     }
     if item.phase == Phase::Sending {
         // The preceding process may have submitted the prompt. Preserve the
-        // handoff for inspection and leave the agent to the user.
+        // handoff/auto-continue outcome for inspection and leave the agent to the user.
         item.phase = Phase::Complete;
-        item.result
-            .push_str("; handoff submission unconfirmed, inspect the pane and journal");
+        if item.handoff.is_empty() {
+            item.result
+                .push_str("; auto-continue submission unconfirmed, inspect the pane and journal");
+        } else {
+            item.result
+                .push_str("; handoff submission unconfirmed, inspect the pane and journal");
+        }
     } else if item.phase == Phase::Started {
         if !item.handoff.is_empty() {
             let (agent, pid) = ready_target(&herdr, &item, profile)?;
@@ -1848,6 +1856,32 @@ fn replace(
                     }
                     item.result
                         .push_str(&format!("; handoff submission unconfirmed: {error}"));
+                }
+            }
+        } else if item.should_auto_continue() {
+            match ready_target(&herdr, &item, profile) {
+                Ok((agent, pid)) => {
+                    item.target_pid = Some(pid);
+                    item.phase = Phase::Sending;
+                    save_item(ctx, job, p, i, &item)?;
+                    match herdr.agent_prompt_confirmed_ready(
+                        &item.pane,
+                        AUTO_CONTINUE_PROMPT,
+                        &agent.agent_status,
+                    ) {
+                        Ok(()) => {
+                            item.result.push_str("; auto-continued after error");
+                            let _ = record_target(project, &plan, &item, profile, &herdr);
+                        }
+                        Err(error) => {
+                            item.result
+                                .push_str(&format!("; auto-continue not confirmed: {error}"));
+                        }
+                    }
+                }
+                Err(error) => {
+                    item.result
+                        .push_str(&format!("; auto-continue skipped: {error:#}"));
                 }
             }
         }
@@ -2316,6 +2350,17 @@ impl Item {
         } else {
             Handoff::NotNeeded
         }
+    }
+
+    pub(crate) fn should_auto_continue(&self) -> bool {
+        matches!(self.owner, Owner::Thread(_))
+            && self.state == "error"
+            && self.resume.is_some()
+            && self.handoff.is_empty()
+    }
+
+    pub(crate) fn auto_continued(&self) -> bool {
+        self.result.contains("auto-continued after error")
     }
 
     pub(crate) fn incomplete(&self) -> bool {

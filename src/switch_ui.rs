@@ -1311,5 +1311,14 @@ fn friendly_item_result(item: &Item) -> String {
     } else if raw.contains("no eligible conversation excerpt") {
         notes.push("旧会话没有可交接的对话");
     }
+    if item.auto_continued() {
+        notes.push("错误后已自动续跑");
+    } else if raw.contains("auto-continue skipped") {
+        notes.push("未自动续跑（输入框未就绪）");
+    } else if raw.contains("auto-continue not confirmed")
+        || raw.contains("auto-continue submission unconfirmed")
+    {
+        notes.push("自动续跑未确认");
+    }
     notes.join("，")
 }
