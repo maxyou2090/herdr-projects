@@ -633,7 +633,7 @@ impl ReplyPreviews {
                 let paths = self.codex_paths.entry(store.path)
                     .or_insert_with_key(|root| codex_session_paths(root).ok())
                     .as_ref()?.get(id)?;
-                let mut matches = paths.iter().filter_map(|path| open_reply_session(path, id, cwd, true));
+                let mut matches = paths.iter().filter_map(|path| open_reply_session(path, Some(id), cwd, true));
                 let file = matches.next()?;
                 if matches.next().is_some() {
                     return None;
@@ -642,28 +642,79 @@ impl ReplyPreviews {
                 codex_reply(&bytes, cwd)
             }
             "pi" => {
-                let session = setting(argv, "--session");
-                let selector = session.as_deref().filter(|path| path.is_absolute())
-                    .map_or(Some(id), Path::to_str)?;
                 if id.is_empty() || id.contains(['/', '\\']) || argv.iter().any(|arg| arg == "--no-session") {
                     return None;
                 }
-                let path = session_file(&store.path, selector, cwd, false).ok()?;
-                let bytes = reply_tail(open_reply_session(&path, id, cwd, false)?)?;
-                pi_reply(&bytes)
+                latest_pi_reply(&store.path, id, cwd, argv)
             }
             _ => None,
         }
     }
 }
 
-fn open_reply_session(path: &Path, id: &str, cwd: &str, codex: bool) -> Option<fs::File> {
+fn latest_pi_reply(store_root: &Path, id: &str, cwd: &str, argv: &[String]) -> Option<ReplyPreview> {
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let _ = visit_session_files(store_root, false, |path| {
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.is_file()
+        {
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            candidates.push((modified, path));
+        }
+        Ok(())
+    });
+    // Check newest-modified session files first (ISO-timestamp filename as tie-breaker)
+    // so an in-pane `/new` session supersedes a stale pre-`/new` `agent_session`.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut newest: Option<(PathBuf, ReplyPreview)> = None;
+    for (_, path) in candidates {
+        let Some(file) = open_reply_session(&path, None, cwd, false) else {
+            continue;
+        };
+        let Some(bytes) = reply_tail(file) else {
+            continue;
+        };
+        if let Some(preview) = pi_reply(&bytes) {
+            newest = Some((path, preview));
+            break;
+        }
+    }
+
+    // Also check the recorded session (when distinct from the newest file found
+    // above) so touching an older session file cannot shadow a newer reply.
+    let session = setting(argv, "--session");
+    let selector = session
+        .as_deref()
+        .filter(|path| path.is_absolute())
+        .and_then(Path::to_str)
+        .unwrap_or(id);
+    let recorded_path = session_file(store_root, selector, cwd, false)
+        .or_else(|_| session_file(store_root, id, cwd, false))
+        .ok();
+    let recorded = recorded_path.and_then(|path| {
+        if newest.as_ref().is_some_and(|(newest_path, _)| newest_path == &path) {
+            return None;
+        }
+        let bytes = reply_tail(open_reply_session(&path, Some(id), cwd, false)?)?;
+        pi_reply(&bytes)
+    });
+
+    match (newest.map(|(_, preview)| preview), recorded) {
+        (Some(a), Some(b)) => Some(if a.at >= b.at { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn open_reply_session(path: &Path, id: Option<&str>, cwd: &str, codex: bool) -> Option<fs::File> {
     let file = fs::File::open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
     let header = read_session_header(&file)?;
-    session_header_matches(&header, Some(id), cwd, codex).then_some(file)
+    session_header_matches(&header, id, cwd, codex).then_some(file)
 }
 
 fn read_session_header(file: &fs::File) -> Option<Value> {
