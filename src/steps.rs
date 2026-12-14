@@ -377,6 +377,14 @@ pub struct Turn {
     /// The day `longest` belongs to, so the figure resets when the date
     /// changes instead of growing for a week (UTC, like every stamp hp writes).
     pub day: String,
+    /// core's `state_change_seq` (`turn`) when `since` was recorded.
+    /// Zero for records written by older binaries or callers without a seq.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub turn: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 impl Turn {
@@ -505,6 +513,7 @@ pub fn turn_clock(state: &State, pane: &str, now: jiff::Timestamp) -> Option<Tur
 /// The ticker is the only caller: a coordinator cannot measure its own turn (a
 /// turn it is in never ends from its side), and no other process watches the
 /// pane between turns.
+#[cfg(test)]
 pub fn track_coordinator_turns(state: &mut State, working: &[(String, bool)], live_panes: &[String], now: jiff::Timestamp) {
     state.coordinator_turns.retain(|pane, _| live_panes.iter().any(|live| live == pane));
     let day = today(now);
@@ -521,8 +530,64 @@ pub fn track_coordinator_turns(state: &mut State, working: &[(String, bool)], li
             (false, false) => {
                 turn.longest = turn.longest.max(elapsed(&turn.since, now).unwrap_or(0));
                 turn.since.clear();
+                turn.turn = 0;
             }
             _ => {}
+        }
+    }
+}
+
+/// Like [`track_coordinator_turns`], but aware of each coordinator pane's
+/// `state_change_seq` (`turn`) and `pair_since` from `coordinator::discover`.
+///
+/// If a pane finishes one turn and starts another between two ticker ticks
+/// (e.g. rapid `/new` or immediate re-prompt), `agent_status` is `working` on
+/// both ticks even though `state_change_seq` advanced. Tracking `turn` closes
+/// out the previous turn and resets `since` to the new turn's `pair_since`
+/// (or `now`), preventing a fresh turn from inheriting the previous turn's
+/// elapsed duration.
+pub fn track_coordinator_turns_live(state: &mut State, coordinators: &[crate::coordinator::LivePane], live_panes: &[String], now: jiff::Timestamp) {
+    state.coordinator_turns.retain(|pane, _| live_panes.iter().any(|live| live == pane));
+    let day = today(now);
+    for c in coordinators {
+        let is_working = c.agent_status == "working";
+        let turn = state.coordinator_turns.entry(c.pane_id.clone()).or_default();
+        // Midnight while a turn runs: the day's longest starts again, the
+        // running turn keeps its own start.
+        if turn.day != day {
+            turn.day = day.clone();
+            turn.longest = 0;
+        }
+        let pair_ts = c.pair_since.parse::<jiff::Timestamp>().ok().filter(|ts| *ts <= now);
+        let effective_start = || pair_ts.map(|ts| ts.to_string()).unwrap_or_else(|| now.to_string());
+        if is_working {
+            if turn.since.is_empty() {
+                turn.since = effective_start();
+                turn.turn = c.state_change_seq;
+            } else if c.state_change_seq != 0 && turn.turn != 0 && turn.turn != c.state_change_seq {
+                // Turn sequence advanced without an observed idle tick in between:
+                // close out the previous turn and start a fresh clock for the new one.
+                let prev_end = pair_ts
+                    .filter(|ts| turn.since.parse::<jiff::Timestamp>().ok().is_some_and(|s| *ts >= s))
+                    .unwrap_or(now);
+                turn.longest = turn.longest.max(elapsed(&turn.since, prev_end).unwrap_or(0));
+                turn.since = effective_start();
+                turn.turn = c.state_change_seq;
+            } else if c.state_change_seq != 0 && turn.turn == 0 {
+                // Legacy record without `turn`: if `pair_since` is strictly newer than
+                // `turn.since`, `turn.since` belongs to an older turn and must be reset.
+                if let (Some(pts), Ok(sts)) = (pair_ts, turn.since.parse::<jiff::Timestamp>())
+                    && pts > sts
+                {
+                    turn.longest = turn.longest.max(elapsed(&turn.since, pts).unwrap_or(0));
+                    turn.since = pts.to_string();
+                }
+                turn.turn = c.state_change_seq;
+            }
+        } else if !turn.since.is_empty() {
+            turn.longest = turn.longest.max(elapsed(&turn.since, now).unwrap_or(0));
+            turn.since.clear();
+            turn.turn = 0;
         }
     }
 }
@@ -724,11 +789,20 @@ pub fn interrupt_long_turns(project: &Project, state: &mut State, settings: &Set
         if state.interrupted_turns.get(&pane.pane_id) == Some(&pane.state_change_seq) {
             continue;
         }
-        if crate::thread::seconds_since(&pane.pair_since, now) < TURN_STOP_GRACE_SECS {
+        let pair_secs = crate::thread::seconds_since(&pane.pair_since, now);
+        if pair_secs < TURN_STOP_GRACE_SECS {
             continue;
         }
-        let Some(secs) = turn_clock(state, &pane.pane_id, now).and_then(|clock| clock.working_secs) else {
+        let Some(clock_secs) = turn_clock(state, &pane.pane_id, now).and_then(|clock| clock.working_secs) else {
             continue;
+        };
+        // A working turn cannot be older than its current `(working, seq)` pair.
+        // Clamping to `pair_secs` (when `pair_since` is a valid timestamp) guards
+        // against a stale `coordinator_turns.since` carried over from a prior turn.
+        let secs = if pane.pair_since.parse::<jiff::Timestamp>().is_ok() {
+            clock_secs.min(pair_secs)
+        } else {
+            clock_secs
         };
         // Do not read the screen every 5s for ordinary short turns when the
         // configured limit exceeds the watch window: start watching once the
@@ -1124,9 +1198,152 @@ fn command_line(line: &str) -> Option<String> {
         if !rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '~' | '_')) {
             continue;
         }
-        return Some(normalize_clock(rest));
+        let normalized = normalize_clock(rest);
+        if is_shell_preamble(&normalized) {
+            return None;
+        }
+        return Some(normalized);
     }
     None
+}
+
+/// Whether a command line consists solely of shell preamble statements
+/// (variable assignments like `HP="/path/to/hp --root ..."`, `export VAR=...`,
+/// `set -euo pipefail`, or a standalone `cd ...`), with no actual command
+/// executed on the line.
+///
+/// Harnesses render multiline bash tool calls with `$ ` only on the first line.
+/// When a coordinator runs several distinct commands that share the same setup
+/// line (e.g. `HP="..."` followed on the next line by `$HP context`,
+/// `$HP inbox done`, `$HP report`), counting that setup line as a standalone
+/// command falsely flags normal work as "the same command 3 times".
+fn is_shell_preamble(cmd: &str) -> bool {
+    let mut saw_any = false;
+    for segment in split_shell_segments(cmd) {
+        let tokens = split_shell_words(&segment);
+        if tokens.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        if !is_preamble_segment(&tokens) {
+            return false;
+        }
+    }
+    saw_any
+}
+
+fn split_shell_segments(cmd: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in cmd.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            current.push(ch);
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            current.push(ch);
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            current.push(ch);
+            continue;
+        }
+        if !in_single && !in_double && matches!(ch, ';' | '|' | '&') {
+            if !current.trim().is_empty() {
+                segments.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            continue;
+        }
+        current.push(ch);
+    }
+    if !current.trim().is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+fn split_shell_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in segment.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            current.push(ch);
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            current.push(ch);
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            current.push(ch);
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '#' && current.is_empty() {
+                break;
+            }
+            if ch.is_whitespace() {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+                continue;
+            }
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn is_shell_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else { return false };
+    (first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_pure_assignment(token: &str) -> bool {
+    let Some((name, val)) = token.split_once('=') else { return false };
+    is_shell_ident(name) && !val.contains("$(") && !val.contains('`')
+}
+
+fn is_preamble_segment(tokens: &[String]) -> bool {
+    if tokens.iter().all(|t| is_pure_assignment(t)) {
+        return true;
+    }
+    let first = tokens[0].as_str();
+    if matches!(first, "export" | "local" | "readonly" | "declare" | "typeset") && tokens.len() >= 2 {
+        return tokens[1..].iter().all(|t| t.starts_with('-') || is_pure_assignment(t) || is_shell_ident(t));
+    }
+    if first == "set" && tokens.len() >= 2 {
+        return tokens[1..].iter().all(|t| t.starts_with('-') || t.starts_with('+') || t.chars().all(|c| c.is_ascii_alphabetic()));
+    }
+    first == "cd"
 }
 
 /// A command's shape: its words, with every argument replaced by `…`, so
@@ -4210,7 +4427,7 @@ mod tests {
     /// ticker's first sight of `working` writes it.
     fn turn_started_at(pane: &str, since: &str) -> State {
         let mut state = State::default();
-        state.coordinator_turns.insert(pane.into(), Turn { since: since.into(), longest: 0, day: since[..10].into() });
+        state.coordinator_turns.insert(pane.into(), Turn { since: since.into(), longest: 0, day: since[..10].into(), turn: 0 });
         state
     }
 
@@ -7900,7 +8117,7 @@ TL;DR: 已完成 t-0715 审查。
         let mut state = State::default();
         state.coordinator_turns.insert(
             term.name.clone(),
-            Turn { since: "2026-11-21T07:00:00Z".into(), longest: 0, day: "2026-11-21".into() },
+            Turn { since: "2026-11-21T07:00:00Z".into(), longest: 0, day: "2026-11-21".into(), turn: 0 },
         );
         let pane = crate::coordinator::LivePane {
             pane_id: term.name.clone(),
