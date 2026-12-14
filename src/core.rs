@@ -829,12 +829,16 @@ impl<'a> Core<'a> {
 
     /// The core this call reaches: `HC_SESSION` is either set to the session
     /// this project recorded or removed, so the caller's value never competes.
+    /// When targeting an explicit session, inherited `HC_SOCKET` is also
+    /// removed because `herdr-core` prioritizes `HC_SOCKET` over `HC_SESSION`;
+    /// when no session is targeted, any explicit custom `HC_SOCKET` is kept.
+    /// `HC_TERMINAL_SOCKET` and `HC_SCOPE` are intentionally preserved.
     pub fn cmd(&self, timeout: Duration) -> Cmd {
         let mut cmd = Cmd::new(&self.bin, timeout);
         cmd = if self.session.is_empty() {
             cmd.env_remove("HC_SESSION")
         } else {
-            cmd.env("HC_SESSION", &self.session)
+            cmd.env("HC_SESSION", &self.session).env_remove("HC_SOCKET")
         };
         cmd
     }

@@ -1213,7 +1213,8 @@ pub fn run() -> Result<()> {
                 let project = Project::load(&ctx.root, &slug)?;
                 let (moved, target_lane) = if seen {
                     let target_lane = resolve_inbox_done_lane(&ctx, &project, lane.as_deref(), false, false)?;
-                    (inbox::done_seen(&project, target_lane.as_deref())?, target_lane)
+                    let caller_session = coordinator::current_session_id(&ctx, &project);
+                    (inbox::done_seen_for_session(&project, target_lane.as_deref(), caller_session.as_deref())?, target_lane)
                 } else {
                     let archive_all = all || all_lanes;
                     let target_lane = if archive_all {

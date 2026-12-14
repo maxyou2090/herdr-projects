@@ -167,6 +167,10 @@ pub struct State {
     /// accepted on read (§4.4).
     #[serde(default, deserialize_with = "string_or_map")]
     pub nudged: BTreeMap<String, String>,
+    /// lane id -> confirmed `agent_session` of the coordinator pane that last
+    /// received `nudged[lane]` (omitted when session identity was unknown).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nudged_session: BTreeMap<String, String>,
     /// lane id -> retry/backoff state for the current unseen-inbox batch when
     /// `hc send` reported `started == false` or the coordinator returned to
     /// `error` before reading the inbox.
@@ -1994,6 +1998,19 @@ pub fn nudge_with_notes(
     if state.nudge_retry.get(&key).is_some_and(|r| r.hash != hash) {
         state.nudge_retry.remove(&key);
     }
+    let current_session = coordinator_ready
+        .map(|p| p.agent_session.trim())
+        .filter(|s| !s.is_empty());
+    let prev_session = state.slot_value(&state.nudged_session, lane);
+    let session_changed = matches!(current_session, Some(cur) if !prev_session.is_empty() && cur != prev_session);
+    if session_changed && state.slot_value(&state.nudged, lane) == hash {
+        // Confirmed receiver session changed while unseen items are still unread:
+        // invalidate the prior nudge once so the new session gets nudged under
+        // the existing draft-check and backoff rules.
+        state.nudged.remove(&key);
+        state.nudged_session.remove(&key);
+        state.nudge_retry.remove(&key);
+    }
     let already_nudged = state.slot_value(&state.nudged, lane) == hash;
     let in_error = coordinator_ready.is_some_and(|p| p.agent_status == "error");
     if already_nudged {
@@ -2049,9 +2066,15 @@ pub fn nudge_with_notes(
     forget_box(state, lane);
     if !started {
         state.nudged.remove(&key);
+        state.nudged_session.remove(&key);
         return Ok(NudgeOutcome::Held(NUDGE_NOT_STARTED));
     }
-    state.nudged.insert(key, hash);
+    state.nudged.insert(key.clone(), hash);
+    if let Some(session) = current_session {
+        state.nudged_session.insert(key, session.to_string());
+    } else {
+        state.nudged_session.remove(&key);
+    }
     Ok(NudgeOutcome::Delivered)
 }
 

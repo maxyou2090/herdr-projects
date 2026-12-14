@@ -2476,8 +2476,35 @@ struct DigestOutput {
     text: String,
     shown_inbox: Vec<String>,
     scope: Option<crate::lanes::Scope>,
+    session_id: Option<String>,
     memory_hash: Option<(String, String)>,
     is_coordinator: bool,
+}
+
+fn session_id_from_view(identity_view: &crate::lanes::View, view: Option<&crate::threads::SessionView>) -> Option<String> {
+    if identity_view.this_pane.is_empty() {
+        return None;
+    }
+    identity_view
+        .agents
+        .iter()
+        .find(|a| a.pane_id == identity_view.this_pane)
+        .map(|a| a.session_id())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            view.and_then(|v| v.panes.iter().find(|p| p.pane_id == identity_view.this_pane))
+                .and_then(|p| p.tokens.get(crate::core::L_SESSION))
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string)
+}
+
+/// Returns the confirmed session id of the calling pane in `project`, if any.
+pub fn current_session_id(ctx: &Ctx, project: &Project) -> Option<String> {
+    let view = crate::threads::session_view(ctx, project);
+    let identity_view = crate::lanes::View::with_session(ctx, project, view.as_ref());
+    session_id_from_view(&identity_view, view.as_ref())
 }
 
 const MEMORY_HASH_FILE: &str = "context-memory-hash.json";
@@ -2550,11 +2577,12 @@ pub fn context(ctx: &Ctx, slug: &str, options: &ContextOptions) -> Result<()> {
     let effective_peek = options.peek || !digest.is_coordinator;
     if !effective_peek {
         if options.includes(ContextSection::Inbox) {
-            // Seen state is per lane (§4.3): a lane's context must not mark another
-            // lane's items read. A project without a registry writes the old file.
+            // Seen state is per lane (§4.3) and scoped to the confirmed
+            // coordinator session: a lane's context must not mark another
+            // lane's items read, and a new session replaces stale seen ids.
             match digest.scope {
-                Some(scope) => inbox::mark_seen_in(&project, &scope.lane, &digest.shown_inbox)?,
-                None => inbox::mark_seen(&project, &digest.shown_inbox)?,
+                Some(scope) => inbox::mark_seen_in_session(&project, &scope.lane, &digest.shown_inbox, digest.session_id.as_deref())?,
+                None => inbox::mark_seen_session(&project, &digest.shown_inbox, digest.session_id.as_deref())?,
             }
         }
         if let Some((key, hash)) = digest.memory_hash {
@@ -2768,27 +2796,12 @@ fn digest_for_with_options_at(ctx: &Ctx, project: &Project, prefix: &str, option
         let _ = writeln!(out, "{}", if tasks.trim().is_empty() { "(none)" } else { tasks.trim() });
     }
 
+    let session_id = session_id_from_view(&identity_view, view.as_ref());
     let memory_hash = if options.includes(ContextSection::Memory) {
         let _ = writeln!(out, "\n## Memory index (MEMORY.md)");
         let memory = std::fs::read_to_string(project.dir().join("MEMORY.md")).unwrap_or_default();
         let hash = crate::thread::sha256_hex(memory.as_bytes());
-        let session = if identity_view.this_pane.is_empty() {
-            ""
-        } else {
-            identity_view
-                .agents
-                .iter()
-                .find(|a| a.pane_id == identity_view.this_pane)
-                .map(|a| a.session_id())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    view.as_ref()
-                        .and_then(|v| v.panes.iter().find(|p| p.pane_id == identity_view.this_pane))
-                        .and_then(|p| p.tokens.get(crate::core::L_SESSION))
-                        .map(String::as_str)
-                })
-                .unwrap_or("")
-        };
+        let session = session_id.as_deref().unwrap_or("");
         let key = memory_hash_key(&identity_view.this_pane, lane, session);
         let unchanged = !options.full
             && options.sections.is_empty()
@@ -2836,7 +2849,7 @@ fn digest_for_with_options_at(ctx: &Ctx, project: &Project, prefix: &str, option
         }
     }
 
-    Ok(DigestOutput { text: out, shown_inbox, scope, memory_hash, is_coordinator })
+    Ok(DigestOutput { text: out, shown_inbox, scope, session_id, memory_hash, is_coordinator })
 }
 
 /// The `This pane:` line: `working 12m41s on this turn · longest turn today
