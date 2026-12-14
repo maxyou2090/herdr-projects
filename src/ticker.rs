@@ -2500,9 +2500,8 @@ fn tick_cheap_body(
     // the pane between turns. `hp context` prints it and the audit measures it
     // ([`crate::audit::COORDINATOR_LONG_TURN_SECS`]); one tick's resolution is
     // better than the turn's 19-minute blindness (2026-11-20).
-    let working: Vec<(String, bool)> = coordinators.iter().map(|c| (c.pane_id.clone(), c.agent_status == "working")).collect();
     let live_panes: Vec<String> = panes.iter().map(|p| p.pane_id.clone()).collect();
-    steps::track_coordinator_turns(state, &working, &live_panes, jiff::Timestamp::now());
+    steps::track_coordinator_turns_live(state, &coordinators, &live_panes, jiff::Timestamp::now());
 
     // A turn that stops moving is stopped here (`PROJECT.md`'s
     // `coordinator_turn_limit`, ten minutes by default, is the earliest a turn
@@ -3546,7 +3545,7 @@ mod tests {
         // first sight only records the clock, so no item would be written).
         let mut state = steps::State::default();
         for (id, since) in [(pane, ago(41 * 60)), (thread_pane, ago(30 * 60))] {
-            state.coordinator_turns.insert(id.into(), steps::Turn { since, longest: 0, day: String::new() });
+            state.coordinator_turns.insert(id.into(), steps::Turn { since, longest: 0, day: String::new(), turn: 0 });
         }
         state.last_audit = ago(31 * 60);
         steps::save_state(&project, &state).unwrap();
