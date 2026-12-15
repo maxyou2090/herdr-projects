@@ -252,7 +252,7 @@ pub fn validate_name(name: &str) -> Result<()> {
 }
 
 /// The error for an agent kind this binary does not know. The person who
-/// typed it is told what this machine actually has: the 24 kinds in
+/// typed it is told what this machine actually has: the 25 kinds in
 /// [`crate::agents::KINDS`] are almost none of them, and printing the whole
 /// list made a typo read like a wall of possibilities (t-0039). With nothing
 /// installed, the full list comes back and says it is the full list.
@@ -444,6 +444,12 @@ fn signed_in(env: &Env, kind: &str) -> bool {
         "cursor" => any_var(&["CURSOR_API_KEY"]) || home.join(".cursor/cli-config.json").is_file(),
         "pi" => any_file(&[dir_of("PI_CODING_AGENT_DIR", ".pi/agent").join("auth.json")]) || any_var(&["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]),
         "omp" => any_file(&[home.join(".omp/agent/agent.db"), home.join(".omp/agent/.env"), home.join(".omp/.env")]) || any_var(&["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]),
+        "codebuddy" => {
+            let config = dir_of("CODEBUDDY_CONFIG_DIR", ".codebuddy");
+            any_var(&["CODEBUDDY_API_KEY", "CODEBUDDY_AUTH_TOKEN"])
+                || config.join("local_storage").is_dir()
+                || any_file(&[config.join("user-state.json"), config.join("settings.json")])
+        }
         _ => true,
     }
 }

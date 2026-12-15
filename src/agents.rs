@@ -1,4 +1,4 @@
-//! What the binary knows about launching agents: the 24 harness CLIs it types
+//! What the binary knows about launching agents: the 25 harness CLIs it types
 //! into a terminal, and the flag each of them needs to resume a native session.
 //!
 //! `KINDS` is this binary's own list. herdr-core has no notion of an agent
@@ -48,9 +48,9 @@ pub use crate::harness::{
     is_model_name, is_uuid, spec,
 };
 
-pub const KINDS: [&str; 24] = [
+pub const KINDS: [&str; 25] = [
     "pi", "claude", "codex", "gemini", "cursor", "devin", "agy", "cline", "omp", "mastracode", "opencode", "copilot", "kimi", "kiro", "droid",
-    "amp", "grok", "hermes", "kilo", "qodercli", "qwen", "letta", "maki", "muse",
+    "amp", "grok", "hermes", "kilo", "qodercli", "qwen", "letta", "maki", "muse", "codebuddy",
 ];
 
 /// Single-value Codex options also accepted by managed profile switching.
@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(resume_args("claude", ""), None);
         assert_eq!(resume_args("claude", "--dangerous"), None);
         assert!(is_kind("claude") && !is_kind("chatgpt"));
-        assert_eq!(KINDS.len(), 24);
+        assert_eq!(KINDS.len(), 25);
     }
 
     /// pi's two shapes, and only pi's: an id `hp` minted is `--session-id` (open
@@ -312,7 +312,7 @@ mod tests {
 
         // 2. Every adapted primary harness is registered with complete capabilities across
         //    profiles, safety, prompt_box, and OSC 7501 self-reporting metadata.
-        for kind in ["agy", "pi", "codex", "claude", "gemini", "cursor", "opencode"] {
+        for kind in ["agy", "pi", "codex", "claude", "gemini", "cursor", "opencode", "codebuddy"] {
             let s = spec(kind).unwrap_or_else(|| panic!("adapted harness `{kind}` missing from SPECS"));
             assert!(s.prompt_box, "adapted harness `{kind}` must declare prompt_box support");
             assert!(crate::prompt_box::knows(kind), "prompt_box::knows must recognize `{kind}`");
@@ -343,7 +343,7 @@ mod tests {
             }
             if s.prompt_box {
                 let sample = match s.kind {
-                    "agy" => "─".repeat(40) + "\n> draft\n" + &"─".repeat(40) + "\n",
+                    "agy" | "codebuddy" => "─".repeat(40) + "\n> draft\n" + &"─".repeat(40) + "\n",
                     "claude" => "─".repeat(40) + "\n❯ draft\n" + &"─".repeat(40) + "\n",
                     "codex" => "  › draft\n".to_string(),
                     "cursor" => "  → draft\n".to_string(),
@@ -365,6 +365,9 @@ mod tests {
         assert!(crate::harness::is_self_reporting_7501("pi"));
         assert!(crate::harness::is_self_reporting_7501("agy"));
         assert!(crate::harness::is_self_reporting_7501("antigravity"));
+        assert!(crate::harness::is_self_reporting_7501("codebuddy"));
+        assert!(crate::harness::is_self_reporting_7501("cbc"));
+        assert!(crate::harness::is_self_reporting_7501("codebuddy-code"));
         assert!(!crate::harness::is_self_reporting_7501("claude"));
         assert!(!crate::harness::is_self_reporting_7501("codex"));
     }
