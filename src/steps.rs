@@ -2926,6 +2926,7 @@ fn try_auto_resume_pane(
     }
     let (prompt, reason) = match err_match.kind {
         crate::stuck::TransientErrorKind::Network => (NETWORK_RESUME_PROMPT, "transient network error"),
+        crate::stuck::TransientErrorKind::Upstream => (TRANSIENT_RESUME_PROMPT, "transient upstream error"),
         crate::stuck::TransientErrorKind::AgyVerification => (TRANSIENT_RESUME_PROMPT, "transient verification error"),
     };
     let via = err_match.source.as_str();

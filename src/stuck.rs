@@ -28,20 +28,96 @@ const TRANSIENT_NETWORK_PHRASES: &[&str] = &[
     "there was a network issue connecting to the server",
     "eligibility check failed: get \"",
     "econnreset",
+    "econnrefused",
+    "econnaborted",
     "etimedout",
     "enotfound",
+    "eai_again",
     "ehostunreach",
     "enetunreach",
+    "enetdown",
+    "eaddrnotavail",
+    "epipe",
     "connection reset",
     "connection refused",
     "broken pipe",
     "network error",
+    "network is unreachable",
+    "no route to host",
     "fetch failed",
     "dial tcp",
+    "dial udp",
     "tls handshake timeout",
     "unexpected eof",
     "context deadline exceeded",
     "socket hang up",
+    "stream disconnected",
+    "upstream_stream_read_error",
+    "unable to forward upstream",
+    "other side closed",
+];
+
+/// Lowercase substrings of unambiguous transient upstream 5xx / overload errors.
+const TRANSIENT_UPSTREAM_PHRASES: &[&str] = &[
+    "prefill_cap_refused",
+    "overloaded_error",
+    "500 internal server error",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "529 overloaded",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "internal server error",
+    "server is overloaded",
+    "api is overloaded",
+    "temporarily overloaded",
+];
+
+/// HTTP / status-anchored transient 5xx & overload patterns, matched with
+/// non-alphanumeric boundaries so e.g. `http 5000` never false-matches.
+const TRANSIENT_UPSTREAM_HTTP_PATTERNS: &[&str] = &[
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 529",
+    "http/1.1 500",
+    "http/1.1 502",
+    "http/1.1 503",
+    "http/1.1 504",
+    "http/1.1 529",
+    "http/2 500",
+    "http/2 502",
+    "http/2 503",
+    "http/2 504",
+    "http/2 529",
+    "status 500",
+    "status 502",
+    "status 503",
+    "status 504",
+    "status 529",
+    "status code 500",
+    "status code 502",
+    "status code 503",
+    "status code 504",
+    "status code 529",
+    "status: 500",
+    "status: 502",
+    "status: 503",
+    "status: 504",
+    "status: 529",
+    "error 500",
+    "error 502",
+    "error 503",
+    "error 504",
+    "error 529",
+    "error: 500",
+    "error: 502",
+    "error: 503",
+    "error: 504",
+    "error: 529",
 ];
 
 /// Lowercase substrings that strictly exclude an error from transient network
@@ -56,13 +132,20 @@ const EXCLUDED_ERROR_PHRASES: &[&str] = &[
     "forbidden",
     "invalid api key",
     "context length",
+    "context_length_exceeded",
     "token limit",
+    "operation aborted",
 ];
 
 /// Numeric HTTP status codes that strictly exclude an error from transient
 /// network recovery. Matched with non-alphanumeric boundaries so random hex
 /// tokens (e.g. an Error ID UUID) never false-positive.
 const EXCLUDED_ERROR_CODES: &[&str] = &["429", "401", "403"];
+
+/// Whole-word exclusions matched with non-alphanumeric boundaries so e.g.
+/// `aborted` never false-excludes `ECONNABORTED` and `balance` never matches
+/// unrelated compounds.
+const EXCLUDED_BOUNDED_WORDS: &[&str] = &["aborted", "balance"];
 
 fn contains_bounded_token(haystack: &str, needle: &str) -> bool {
     let bytes = haystack.as_bytes();
@@ -86,6 +169,7 @@ fn contains_bounded_token(haystack: &str, needle: &str) -> bool {
 fn has_excluded_error(lower: &str) -> bool {
     EXCLUDED_ERROR_PHRASES.iter().any(|p| lower.contains(p))
         || EXCLUDED_ERROR_CODES.iter().any(|code| contains_bounded_token(lower, code))
+        || EXCLUDED_BOUNDED_WORDS.iter().any(|word| contains_bounded_token(lower, word))
 }
 
 /// True when `text` contains any strictly excluded non-network error indicator.
@@ -97,11 +181,24 @@ pub fn is_excluded_network_error(text: &str) -> bool {
 }
 
 fn has_transient_network_phrase(lower: &str) -> bool {
-    if TRANSIENT_NETWORK_PHRASES.iter().any(|p| lower.contains(p)) {
+    if TRANSIENT_NETWORK_PHRASES.iter().any(|p| {
+        if *p == "epipe" {
+            contains_bounded_token(lower, p)
+        } else {
+            lower.contains(p)
+        }
+    }) {
         return true;
     }
     // Go/HTTP bare EOF suffix (e.g. `Get "https://...": EOF`) or bare `EOF` message.
     lower.trim() == "eof" || contains_bounded_token(lower, ": eof")
+}
+
+fn has_transient_upstream_phrase(lower: &str) -> bool {
+    TRANSIENT_UPSTREAM_PHRASES.iter().any(|p| lower.contains(p))
+        || TRANSIENT_UPSTREAM_HTTP_PATTERNS
+            .iter()
+            .any(|p| contains_bounded_token(lower, p))
 }
 
 /// Kind of transient, automatically resumable agent interruption.
@@ -109,6 +206,8 @@ fn has_transient_network_phrase(lower: &str) -> bool {
 pub enum TransientErrorKind {
     /// Unambiguous transient network/transport error.
     Network,
+    /// Unambiguous transient upstream 5xx / overload error.
+    Upstream,
     /// `agy` bare transient `Verification Required` + `Error ID:` API error
     /// (with no interactive browser/CAPTCHA prompt).
     AgyVerification,
@@ -163,7 +262,7 @@ fn has_interactive_verification(lower: &str) -> bool {
     INTERACTIVE_VERIFICATION_PHRASES.iter().any(|p| lower.contains(p))
 }
 
-fn transient_network_error_source(msg: &str, screen: &str) -> Option<TransientErrorSource> {
+fn transient_error_match(msg: &str, screen: &str) -> Option<TransientErrorMatch> {
     let msg_lower = msg.to_ascii_lowercase();
     if has_excluded_error(&msg_lower) {
         return None;
@@ -177,9 +276,13 @@ fn transient_network_error_source(msg: &str, screen: &str) -> Option<TransientEr
         return None;
     }
     if has_transient_network_phrase(&msg_lower) {
-        Some(TransientErrorSource::Status)
+        Some(TransientErrorMatch { kind: TransientErrorKind::Network, source: TransientErrorSource::Status })
+    } else if has_transient_upstream_phrase(&msg_lower) {
+        Some(TransientErrorMatch { kind: TransientErrorKind::Upstream, source: TransientErrorSource::Status })
     } else if has_transient_network_phrase(&screen_plain) {
-        Some(TransientErrorSource::ScreenTail)
+        Some(TransientErrorMatch { kind: TransientErrorKind::Network, source: TransientErrorSource::ScreenTail })
+    } else if has_standalone_transient_upstream_line(&screen_plain) {
+        Some(TransientErrorMatch { kind: TransientErrorKind::Upstream, source: TransientErrorSource::ScreenTail })
     } else {
         None
     }
@@ -191,7 +294,8 @@ fn transient_network_error_source(msg: &str, screen: &str) -> Option<TransientEr
 /// context/token limit).
 #[cfg(test)]
 pub fn is_transient_network_error(msg: &str, screen: &str) -> bool {
-    transient_network_error_source(msg, screen).is_some()
+    transient_error_match(msg, screen)
+        .is_some_and(|m| m.kind == TransientErrorKind::Network)
 }
 
 fn is_agy_verification_banner_line(line: &str) -> bool {
@@ -286,15 +390,31 @@ const STANDALONE_ERROR_PREFIXES: &[&str] = &[
     "api error:",
     "network error",
     "stream error:",
+    "server error:",
+    "upstream error:",
+    "overloaded:",
     "typeerror:",
     "fetch failed",
     "request failed",
+    "retry failed after",
     "connection error",
     "reconnecting",
     "socket hang up",
     "unexpected eof",
     "eligibility check failed:",
     "there was a network issue connecting to the server",
+    "[prefill_cap_refused]",
+    "prefill_cap_refused",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 529",
+    "500 internal server error",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "529 overloaded",
 ];
 
 fn is_standalone_cli_error_line(line: &str) -> bool {
@@ -309,10 +429,21 @@ fn is_standalone_cli_error_line(line: &str) -> bool {
     STANDALONE_ERROR_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
 }
 
-/// True when the very end of `tail` (final 1–3 non-empty lines, with no normal
-/// prose paragraph after it) contains a standalone CLI error line carrying a
-/// transient network signature.
-fn has_standalone_transient_network_banner(tail: &str) -> bool {
+/// True when `plain_lower` (already stripped of ANSI and lowercased) contains
+/// a standalone CLI error line carrying a transient upstream 5xx / overload
+/// signature (never matching code/comments/prose lines).
+fn has_standalone_transient_upstream_line(plain_lower: &str) -> bool {
+    plain_lower
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .any(|line| is_standalone_cli_error_line(line) && has_transient_upstream_phrase(line))
+}
+
+/// Classifies the very end of `tail` (final 1–3 non-empty lines, with no normal
+/// prose paragraph after it) when it contains a standalone CLI error line
+/// carrying a transient network or upstream 5xx / overload signature.
+fn standalone_transient_banner_kind(tail: &str) -> Option<TransientErrorKind> {
     let plain = crate::trust_screen::plain_text(tail);
     let lines: Vec<&str> = plain.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     for line in lines.iter().rev().take(3) {
@@ -320,26 +451,36 @@ fn has_standalone_transient_network_banner(tail: &str) -> bool {
             continue;
         }
         if !is_standalone_cli_error_line(line) {
-            return false;
+            return None;
         }
-        if has_transient_network_phrase(&line.to_ascii_lowercase()) {
-            return true;
+        let lower = line.to_ascii_lowercase();
+        if has_transient_network_phrase(&lower) {
+            return Some(TransientErrorKind::Network);
+        }
+        if has_transient_upstream_phrase(&lower) {
+            return Some(TransientErrorKind::Upstream);
         }
     }
-    false
+    None
 }
 
-/// Detection source when an `idle`/`done` pane reports a transient network
-/// error either in `msg` itself or as a standalone CLI error banner at the very
-/// end of the current turn's tail above the input box (never matching bare
-/// error codes inside normal Markdown bullets or prose).
-fn idle_transient_network_error_source(kind: &str, msg: &str, screen: &str) -> Option<TransientErrorSource> {
+/// Classification when an `idle`/`done` pane reports a transient network or
+/// upstream 5xx / overload error either in `msg` itself or as a standalone CLI
+/// error banner at the very end of the current turn's tail above the input box
+/// (never matching bare error codes inside normal Markdown bullets or prose).
+fn idle_transient_error_match(kind: &str, msg: &str, screen: &str) -> Option<TransientErrorMatch> {
     let msg_lower = msg.to_ascii_lowercase();
     if has_excluded_error(&msg_lower) {
         return None;
     }
     if screen.is_empty() {
-        return has_transient_network_phrase(&msg_lower).then_some(TransientErrorSource::Status);
+        if has_transient_network_phrase(&msg_lower) {
+            return Some(TransientErrorMatch { kind: TransientErrorKind::Network, source: TransientErrorSource::Status });
+        }
+        if has_transient_upstream_phrase(&msg_lower) {
+            return Some(TransientErrorMatch { kind: TransientErrorKind::Upstream, source: TransientErrorSource::Status });
+        }
+        return None;
     }
     let tail = crate::prompt_box::tail_above_input_box(kind, screen, IDLE_SCREEN_TAIL_LINES);
     let tail_lower = tail.to_ascii_lowercase();
@@ -347,17 +488,21 @@ fn idle_transient_network_error_source(kind: &str, msg: &str, screen: &str) -> O
         return None;
     }
     if has_transient_network_phrase(&msg_lower) {
-        return Some(TransientErrorSource::Status);
+        return Some(TransientErrorMatch { kind: TransientErrorKind::Network, source: TransientErrorSource::Status });
     }
-    has_standalone_transient_network_banner(&tail).then_some(TransientErrorSource::ScreenTail)
+    if has_transient_upstream_phrase(&msg_lower) {
+        return Some(TransientErrorMatch { kind: TransientErrorKind::Upstream, source: TransientErrorSource::Status });
+    }
+    standalone_transient_banner_kind(&tail)
+        .map(|kind| TransientErrorMatch { kind, source: TransientErrorSource::ScreenTail })
 }
 
 /// Classifies whether `(msg, screen)` for harness `kind` represents a transient
 /// error that `steps::auto_resume_network` may automatically resume.
 #[cfg(test)]
 pub fn classify_transient_error(kind: &str, msg: &str, screen: &str) -> Option<TransientErrorKind> {
-    if is_transient_network_error(msg, screen) {
-        return Some(TransientErrorKind::Network);
+    if let Some(m) = transient_error_match(msg, screen) {
+        return Some(m.kind);
     }
     if crate::harness::canonical_kind(kind) == "agy" && is_transient_agy_verification_error(msg, screen) {
         return Some(TransientErrorKind::AgyVerification);
@@ -374,8 +519,8 @@ pub fn classify_transient_error_match_for_status(
     screen: &str,
 ) -> Option<TransientErrorMatch> {
     if status == "error" {
-        if let Some(source) = transient_network_error_source(msg, screen) {
-            return Some(TransientErrorMatch { kind: TransientErrorKind::Network, source });
+        if let Some(m) = transient_error_match(msg, screen) {
+            return Some(m);
         }
         if crate::harness::canonical_kind(kind) == "agy" && is_transient_agy_verification_error(msg, screen) {
             return Some(TransientErrorMatch {
@@ -385,8 +530,8 @@ pub fn classify_transient_error_match_for_status(
         }
         return None;
     }
-    if let Some(source) = idle_transient_network_error_source(kind, msg, screen) {
-        return Some(TransientErrorMatch { kind: TransientErrorKind::Network, source });
+    if let Some(m) = idle_transient_error_match(kind, msg, screen) {
+        return Some(m);
     }
     if crate::harness::canonical_kind(kind) == "agy" && is_transient_agy_verification_error(msg, screen) {
         return Some(TransientErrorMatch {
