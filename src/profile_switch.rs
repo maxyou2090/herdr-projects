@@ -2353,7 +2353,7 @@ impl Item {
     }
 
     pub(crate) fn should_auto_continue(&self) -> bool {
-        matches!(self.owner, Owner::Thread(_))
+        matches!(self.owner, Owner::Thread(_) | Owner::Lane(_))
             && self.state == "error"
             && self.resume.is_some()
             && self.handoff.is_empty()
