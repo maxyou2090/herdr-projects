@@ -54,7 +54,8 @@ fn is_claude_suggestion(text: &str) -> bool {
 /// of their families.
 fn is_placeholder(kind: &str, text: &str) -> bool {
     let kind = crate::harness::canonical_kind(kind);
-    (kind == "claude" && is_claude_suggestion(text)) || placeholders(kind).iter().any(|p| text.starts_with(p))
+    (matches!(kind, "claude" | "codebuddy") && is_claude_suggestion(text))
+        || placeholders(kind).iter().any(|p| text.starts_with(p))
 }
 
 /// agy shows the shortcuts hint below the box only when the editor is empty.
@@ -197,6 +198,13 @@ fn input_box(kind: &str, lines: &[Line]) -> Option<Vec<Line>> {
                 return Some(Vec::new());
             }
             let mut rows = vec![first];
+            rows.extend(lines[at + 1..end].iter().cloned());
+            Some(rows)
+        }
+        // `>` right under a horizontal rule, continued until the closing rule.
+        "codebuddy" => {
+            let (at, end) = agy_box_bounds(lines)?;
+            let mut rows = vec![after(&lines[at], '>')?];
             rows.extend(lines[at + 1..end].iter().cloned());
             Some(rows)
         }
@@ -474,7 +482,7 @@ fn is_codex_update_prompt_lines(lines: &[Line]) -> bool {
 fn box_top_line(kind: &str, lines: &[Line]) -> Option<usize> {
     let last = |pred: &dyn Fn(usize, &[char]) -> bool| lines.iter().enumerate().rev().find(|(i, l)| pred(*i, l)).map(|(i, _)| i);
     match crate::harness::canonical_kind(kind) {
-        "agy" => agy_box_bounds(lines).map(|(at, _)| at - 1),
+        "agy" | "codebuddy" => agy_box_bounds(lines).map(|(at, _)| at - 1),
         "claude" => {
             let at = last(&|i, l| trimmed_starts(l, "❯") && i > 0 && is_labelled_rule(&lines[i - 1]))?;
             (at + 1..lines.len()).find(|&i| is_rule(&lines[i]))?;

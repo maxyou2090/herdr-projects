@@ -17,6 +17,8 @@ pub const ACTIVITY_TTL_MS: u64 = 300_000;
 pub const WAITING: &str = "Waiting for you";
 pub const DONE: &str = "Done";
 
+pub const WAITING_GUIDANCE: &str = "Use `--activity 'Waiting for you'` only while one concrete decision, permission or manual action is still owed by the user, and say in your reply exactly what it is. Signing off is not asking: 'awaiting your next instruction', 'nothing left in this lane', 'handoff done' and similar closings report the real activity instead, for example `Idle` or `Reading code`. As soon as the user answers or you carry on with the work, report the real activity immediately. If you are waiting for tests, a coordinator handoff, a queue, or an automated deployment, report that reason, for example `Waiting for tests` or `Queued for deployment`.";
+
 /// One pane's self-report.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
@@ -168,7 +170,9 @@ pub fn guidance(prefix: &str, pane_id: Option<&str>) -> String {
         "Report what the user's whole current task is doing through `{prefix} report`. Reporting failures must never stop the actual work: give one short diagnostic and continue, without retries.\n\n\
          Give a two-to-four-word activity, such as `Reading code`, `Testing changes` or `Waiting for you`:\n\n\
          `{prefix} report --activity 'Reading code'`\n\n\
-         Report at the start of new work, after meaningful milestones, when the activity changes and at blockers. Report `--activity 'Waiting for you'` whenever you stop to ask the user something. Add `--done` only when the entire requested outcome and its checks are finished; if more work is requested afterwards, report again without it.\n\n\
+         Report at the start of new work, after meaningful milestones, when the activity changes and at blockers.\n\n\
+         {WAITING_GUIDANCE}\n\n\
+         Add `--done` only when the entire requested outcome and its checks are finished. If more work is requested afterwards, report again without it.\n\n\
          Only the top-level agent in {pane} reports; subagents and helpers do not. Await each report command; do not run it in the background."
     )
 }

@@ -425,15 +425,42 @@ pub fn unhandled_in(project: &Project, lane: &str) -> Vec<Item> {
         .collect()
 }
 
+/// Persisted seen state for one lane: the item ids shown by `hp context` and,
+/// when confirmed, the coordinator session that saw them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct SeenState {
+    #[serde(default)]
+    ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    session: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawSeenState {
+    Legacy(BTreeSet<String>),
+    Scoped(SeenState),
+}
+
+fn seen_state_in(project: &Project, lane: &str) -> SeenState {
+    let path = if !crate::lanes::split_in_use(project) {
+        project.state_dir().join("inbox-seen.json")
+    } else {
+        let lane = if lane.is_empty() { crate::lanes::default_lane_id(project) } else { lane.to_string() };
+        seen_path(project, &lane)
+    };
+    match project::read_json::<RawSeenState>(&path) {
+        Some(RawSeenState::Scoped(state)) => state,
+        Some(RawSeenState::Legacy(ids)) => SeenState { ids, session: String::new() },
+        None => SeenState::default(),
+    }
+}
+
 /// The seen set of one lane. With a `lanes.json` every lane gets its own
 /// `.state/inbox-seen/<lane>.json`; without one the old single file is used
 /// and no directory is ever created (§4.3, §10).
 pub fn seen_in(project: &Project, lane: &str) -> BTreeSet<String> {
-    if !crate::lanes::split_in_use(project) {
-        return project::read_json(&project.state_dir().join("inbox-seen.json")).unwrap_or_default();
-    }
-    let lane = if lane.is_empty() { crate::lanes::default_lane_id(project) } else { lane.to_string() };
-    project::read_json(&seen_path(project, &lane)).unwrap_or_default()
+    seen_state_in(project, lane).ids
 }
 
 fn seen_path(project: &Project, lane: &str) -> PathBuf {
@@ -442,31 +469,88 @@ fn seen_path(project: &Project, lane: &str) -> PathBuf {
 
 /// Records that `context` showed these items, so they are nudged once only.
 /// The default lane's set.
+#[cfg(test)]
 pub fn mark_seen(project: &Project, ids: &[String]) -> Result<()> {
-    mark_seen_in(project, &crate::lanes::default_lane_id(project), ids)
+    mark_seen_session(project, ids, None)
+}
+
+/// Records that `context` showed these items for the default lane, scoped to
+/// `session` when confirmed.
+pub fn mark_seen_session(project: &Project, ids: &[String], session: Option<&str>) -> Result<()> {
+    mark_seen_in_session(project, &crate::lanes::default_lane_id(project), ids, session)
 }
 
 /// Records that one lane's `context` showed these items. The live set used to
 /// prune old ids is that same lane's [`unhandled_in`], never the project-wide
 /// one: pruning against another lane's live set would delete its seen records.
+#[cfg(test)]
 pub fn mark_seen_in(project: &Project, lane: &str, ids: &[String]) -> Result<()> {
-    if ids.is_empty() {
+    mark_seen_in_session(project, lane, ids, None)
+}
+
+/// Records that one lane's `context` showed these items, scoped to `session`
+/// when confirmed. When a confirmed new session differs from the session that
+/// previously recorded `seen`, stale ids from the previous session are replaced
+/// instead of merged across sessions.
+pub fn mark_seen_in_session(project: &Project, lane: &str, ids: &[String], session: Option<&str>) -> Result<()> {
+    let cur_session = session.map(str::trim).filter(|s| !s.is_empty());
+    if ids.is_empty() && cur_session.is_none() {
         return Ok(());
     }
     let _lock = project.lock()?;
-    let mut all = seen_in(project, lane);
-    all.extend(ids.iter().cloned());
+    let prev = seen_state_in(project, lane);
+    let mut next = match cur_session {
+        Some(cur) => {
+            if prev.session != cur {
+                if ids.is_empty() && prev.ids.is_empty() {
+                    return Ok(());
+                }
+                SeenState {
+                    ids: ids.iter().cloned().collect(),
+                    session: cur.to_string(),
+                }
+            } else {
+                if ids.is_empty() {
+                    return Ok(());
+                }
+                let mut all = prev.ids;
+                all.extend(ids.iter().cloned());
+                SeenState {
+                    ids: all,
+                    session: cur.to_string(),
+                }
+            }
+        }
+        None => {
+            let mut all = prev.ids;
+            all.extend(ids.iter().cloned());
+            SeenState {
+                ids: all,
+                session: String::new(),
+            }
+        }
+    };
     // Ids of items that no longer exist are dropped so the file stays small,
     // within this lane only.
     let live: BTreeSet<String> = unhandled_in(project, lane).into_iter().map(|i| i.id).collect();
-    all.retain(|id| live.contains(id));
+    next.ids.retain(|id| live.contains(id));
     if !crate::lanes::split_in_use(project) {
-        return project::write_json(&project.state_dir().join("inbox-seen.json"), &all);
+        let path = project.state_dir().join("inbox-seen.json");
+        return if next.session.is_empty() {
+            project::write_json(&path, &next.ids)
+        } else {
+            project::write_json(&path, &next)
+        };
     }
     let lane = if lane.is_empty() { crate::lanes::default_lane_id(project) } else { lane.to_string() };
     let dir = project.state_dir().join("inbox-seen");
     std::fs::create_dir_all(&dir)?;
-    project::write_json(&seen_path(project, &lane), &all)
+    let path = seen_path(project, &lane);
+    if next.session.is_empty() {
+        project::write_json(&path, &next.ids)
+    } else {
+        project::write_json(&path, &next)
+    }
 }
 
 /// An item id is also a file name, so it is checked before any path is built.
@@ -633,13 +717,36 @@ pub fn done(project: &Project, ids: &[String], all: bool) -> Result<usize> {
     done_in(project, ids, all, None)
 }
 
-/// Archives unhandled items that were already marked seen by the last `hp context`
+/// Archives unhandled items that were already marked seen by `hp context`
 /// for `lane` (or across the default/unsplit inbox when `lane` is `None`).
+#[cfg(test)]
 pub fn done_seen(project: &Project, lane: Option<&str>) -> Result<usize> {
+    done_seen_for_session(project, lane, None)
+}
+
+/// Archives unhandled items seen by the current coordinator session for `lane`
+/// (or across the default/unsplit inbox when `lane` is `None`). Refuses when
+/// no unhandled items were seen by the confirmed current session, preventing a
+/// new session from silently archiving items that only an earlier session saw.
+pub fn done_seen_for_session(project: &Project, lane: Option<&str>, session: Option<&str>) -> Result<usize> {
     let seen_lane = lane.unwrap_or(crate::lanes::FALLBACK_ID);
-    let seen = seen_in(project, seen_lane);
-    if seen.is_empty() {
-        return Ok(0);
+    let seen_state = seen_state_in(project, seen_lane);
+    let caller = session.map(str::trim).filter(|s| !s.is_empty());
+    let recorded = (!seen_state.session.is_empty()).then_some(seen_state.session.as_str());
+    match (caller, recorded) {
+        (Some(cur), Some(rec)) if cur != rec => {
+            bail!("refusing `--seen`: no inbox items have been seen by the current session (run `hp context` first or pass explicit item ids)");
+        }
+        (Some(_), None) => {
+            bail!("refusing `--seen`: no inbox items have been seen by the current session (run `hp context` first or pass explicit item ids)");
+        }
+        (None, Some(_)) => {
+            bail!("refusing `--seen`: cannot confirm caller session matches the session that viewed these inbox items (pass explicit item ids instead)");
+        }
+        _ => {}
+    }
+    if seen_state.ids.is_empty() {
+        bail!("refusing `--seen`: no unhandled inbox items have been seen by the current session (run `hp context` first or pass explicit item ids)");
     }
     let items = match lane {
         Some(l) => unhandled_in(project, l),
@@ -647,11 +754,11 @@ pub fn done_seen(project: &Project, lane: Option<&str>) -> Result<usize> {
     };
     let ids: Vec<String> = items
         .into_iter()
-        .filter(|item| seen.contains(&item.id))
+        .filter(|item| seen_state.ids.contains(&item.id))
         .map(|item| item.id)
         .collect();
     if ids.is_empty() {
-        return Ok(0);
+        bail!("refusing `--seen`: no unhandled inbox items have been seen by the current session (run `hp context` first or pass explicit item ids)");
     }
     done_in(project, &ids, false, None)
 }

@@ -139,6 +139,16 @@ pub const CODEX_UPDATE_DISMISS_COOLDOWN_SECS: i64 = 60;
 /// Timeout for each TCP attempt in [`default_connectivity_probe`].
 const NET_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Last background `auto_open` target recorded for a lane so repeated idle-shell
+/// reuse on the same pane/session falls back to a fresh session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoOpenAttempt {
+    #[serde(default)]
+    pub pane_id: String,
+    #[serde(default)]
+    pub agent_session: String,
+}
+
 /// `.state/ticker.json`: what the ticker compared against last time.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
@@ -157,6 +167,10 @@ pub struct State {
     /// accepted on read (§4.4).
     #[serde(default, deserialize_with = "string_or_map")]
     pub nudged: BTreeMap<String, String>,
+    /// lane id -> confirmed `agent_session` of the coordinator pane that last
+    /// received `nudged[lane]` (omitted when session identity was unknown).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nudged_session: BTreeMap<String, String>,
     /// lane id -> retry/backoff state for the current unseen-inbox batch when
     /// `hc send` reported `started == false` or the coordinator returned to
     /// `error` before reading the inbox.
@@ -195,16 +209,24 @@ pub struct State {
     /// later loss is news again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub coordinator_lost: BTreeMap<String, String>,
+    /// lane id -> the `(pane_id, agent_session)` last attempted by background
+    /// `auto_open`. When a lane remains offline on a later tick with the same
+    /// pane back at an idle shell and the same saved session, `auto_open` falls
+    /// back to a fresh session instead of looping on the dead session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub auto_open_attempts: BTreeMap<String, AutoOpenAttempt>,
     pub session_item_written: bool,
     /// thread id -> the retry-failure line last reported from its pane.
     pub error_seen: BTreeMap<String, String>,
-    /// thread id -> the audit finding last written for it
-    /// (`resolved-but-running` and friends, see [`crate::audit`]). The dedup
-    /// key is the thread, the signature is the kind: one thread can only stand
-    /// in one of those states at a time. A value is written once and kept while
-    /// the finding stands, so the item is not written again when the
-    /// coordinator archives it; a finding that leaves the audit's view is
-    /// dropped, so a finding that comes back is news again.
+    /// `<subject>:<kind>` -> the audit finding last written for it
+    /// (`resolved-but-running`, `merged-but-unresolved`, and friends, see
+    /// [`crate::audit`]). Keying by subject + kind prevents two distinct
+    /// findings on the same thread (e.g. `registered-pane-missing` and
+    /// `merged-but-unresolved`) from clobbering each other's dedup entry,
+    /// while legacy `<subject>` keys are still recognized on sight. A value is
+    /// written once and kept while the finding stands, so the item is not
+    /// written again when the coordinator archives it; a finding that leaves
+    /// the audit's view is dropped, so a finding that comes back is news again.
     #[serde(default)]
     pub audited: BTreeMap<String, String>,
     /// When the ticker last ran the registry audit, UTC. Empty on a project
@@ -355,6 +377,14 @@ pub struct Turn {
     /// The day `longest` belongs to, so the figure resets when the date
     /// changes instead of growing for a week (UTC, like every stamp hp writes).
     pub day: String,
+    /// core's `state_change_seq` (`turn`) when `since` was recorded.
+    /// Zero for records written by older binaries or callers without a seq.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub turn: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 impl Turn {
@@ -483,6 +513,7 @@ pub fn turn_clock(state: &State, pane: &str, now: jiff::Timestamp) -> Option<Tur
 /// The ticker is the only caller: a coordinator cannot measure its own turn (a
 /// turn it is in never ends from its side), and no other process watches the
 /// pane between turns.
+#[cfg(test)]
 pub fn track_coordinator_turns(state: &mut State, working: &[(String, bool)], live_panes: &[String], now: jiff::Timestamp) {
     state.coordinator_turns.retain(|pane, _| live_panes.iter().any(|live| live == pane));
     let day = today(now);
@@ -499,8 +530,64 @@ pub fn track_coordinator_turns(state: &mut State, working: &[(String, bool)], li
             (false, false) => {
                 turn.longest = turn.longest.max(elapsed(&turn.since, now).unwrap_or(0));
                 turn.since.clear();
+                turn.turn = 0;
             }
             _ => {}
+        }
+    }
+}
+
+/// Like [`track_coordinator_turns`], but aware of each coordinator pane's
+/// `state_change_seq` (`turn`) and `pair_since` from `coordinator::discover`.
+///
+/// If a pane finishes one turn and starts another between two ticker ticks
+/// (e.g. rapid `/new` or immediate re-prompt), `agent_status` is `working` on
+/// both ticks even though `state_change_seq` advanced. Tracking `turn` closes
+/// out the previous turn and resets `since` to the new turn's `pair_since`
+/// (or `now`), preventing a fresh turn from inheriting the previous turn's
+/// elapsed duration.
+pub fn track_coordinator_turns_live(state: &mut State, coordinators: &[crate::coordinator::LivePane], live_panes: &[String], now: jiff::Timestamp) {
+    state.coordinator_turns.retain(|pane, _| live_panes.iter().any(|live| live == pane));
+    let day = today(now);
+    for c in coordinators {
+        let is_working = c.agent_status == "working";
+        let turn = state.coordinator_turns.entry(c.pane_id.clone()).or_default();
+        // Midnight while a turn runs: the day's longest starts again, the
+        // running turn keeps its own start.
+        if turn.day != day {
+            turn.day = day.clone();
+            turn.longest = 0;
+        }
+        let pair_ts = c.pair_since.parse::<jiff::Timestamp>().ok().filter(|ts| *ts <= now);
+        let effective_start = || pair_ts.map(|ts| ts.to_string()).unwrap_or_else(|| now.to_string());
+        if is_working {
+            if turn.since.is_empty() {
+                turn.since = effective_start();
+                turn.turn = c.state_change_seq;
+            } else if c.state_change_seq != 0 && turn.turn != 0 && turn.turn != c.state_change_seq {
+                // Turn sequence advanced without an observed idle tick in between:
+                // close out the previous turn and start a fresh clock for the new one.
+                let prev_end = pair_ts
+                    .filter(|ts| turn.since.parse::<jiff::Timestamp>().ok().is_some_and(|s| *ts >= s))
+                    .unwrap_or(now);
+                turn.longest = turn.longest.max(elapsed(&turn.since, prev_end).unwrap_or(0));
+                turn.since = effective_start();
+                turn.turn = c.state_change_seq;
+            } else if c.state_change_seq != 0 && turn.turn == 0 {
+                // Legacy record without `turn`: if `pair_since` is strictly newer than
+                // `turn.since`, `turn.since` belongs to an older turn and must be reset.
+                if let (Some(pts), Ok(sts)) = (pair_ts, turn.since.parse::<jiff::Timestamp>())
+                    && pts > sts
+                {
+                    turn.longest = turn.longest.max(elapsed(&turn.since, pts).unwrap_or(0));
+                    turn.since = pts.to_string();
+                }
+                turn.turn = c.state_change_seq;
+            }
+        } else if !turn.since.is_empty() {
+            turn.longest = turn.longest.max(elapsed(&turn.since, now).unwrap_or(0));
+            turn.since.clear();
+            turn.turn = 0;
         }
     }
 }
@@ -702,11 +789,20 @@ pub fn interrupt_long_turns(project: &Project, state: &mut State, settings: &Set
         if state.interrupted_turns.get(&pane.pane_id) == Some(&pane.state_change_seq) {
             continue;
         }
-        if crate::thread::seconds_since(&pane.pair_since, now) < TURN_STOP_GRACE_SECS {
+        let pair_secs = crate::thread::seconds_since(&pane.pair_since, now);
+        if pair_secs < TURN_STOP_GRACE_SECS {
             continue;
         }
-        let Some(secs) = turn_clock(state, &pane.pane_id, now).and_then(|clock| clock.working_secs) else {
+        let Some(clock_secs) = turn_clock(state, &pane.pane_id, now).and_then(|clock| clock.working_secs) else {
             continue;
+        };
+        // A working turn cannot be older than its current `(working, seq)` pair.
+        // Clamping to `pair_secs` (when `pair_since` is a valid timestamp) guards
+        // against a stale `coordinator_turns.since` carried over from a prior turn.
+        let secs = if pane.pair_since.parse::<jiff::Timestamp>().is_ok() {
+            clock_secs.min(pair_secs)
+        } else {
+            clock_secs
         };
         // Do not read the screen every 5s for ordinary short turns when the
         // configured limit exceeds the watch window: start watching once the
@@ -1102,9 +1198,152 @@ fn command_line(line: &str) -> Option<String> {
         if !rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '~' | '_')) {
             continue;
         }
-        return Some(normalize_clock(rest));
+        let normalized = normalize_clock(rest);
+        if is_shell_preamble(&normalized) {
+            return None;
+        }
+        return Some(normalized);
     }
     None
+}
+
+/// Whether a command line consists solely of shell preamble statements
+/// (variable assignments like `HP="/path/to/hp --root ..."`, `export VAR=...`,
+/// `set -euo pipefail`, or a standalone `cd ...`), with no actual command
+/// executed on the line.
+///
+/// Harnesses render multiline bash tool calls with `$ ` only on the first line.
+/// When a coordinator runs several distinct commands that share the same setup
+/// line (e.g. `HP="..."` followed on the next line by `$HP context`,
+/// `$HP inbox done`, `$HP report`), counting that setup line as a standalone
+/// command falsely flags normal work as "the same command 3 times".
+fn is_shell_preamble(cmd: &str) -> bool {
+    let mut saw_any = false;
+    for segment in split_shell_segments(cmd) {
+        let tokens = split_shell_words(&segment);
+        if tokens.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        if !is_preamble_segment(&tokens) {
+            return false;
+        }
+    }
+    saw_any
+}
+
+fn split_shell_segments(cmd: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in cmd.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            current.push(ch);
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            current.push(ch);
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            current.push(ch);
+            continue;
+        }
+        if !in_single && !in_double && matches!(ch, ';' | '|' | '&') {
+            if !current.trim().is_empty() {
+                segments.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            continue;
+        }
+        current.push(ch);
+    }
+    if !current.trim().is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+fn split_shell_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in segment.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            current.push(ch);
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            current.push(ch);
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            current.push(ch);
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '#' && current.is_empty() {
+                break;
+            }
+            if ch.is_whitespace() {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+                continue;
+            }
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn is_shell_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else { return false };
+    (first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_pure_assignment(token: &str) -> bool {
+    let Some((name, val)) = token.split_once('=') else { return false };
+    is_shell_ident(name) && !val.contains("$(") && !val.contains('`')
+}
+
+fn is_preamble_segment(tokens: &[String]) -> bool {
+    if tokens.iter().all(|t| is_pure_assignment(t)) {
+        return true;
+    }
+    let first = tokens[0].as_str();
+    if matches!(first, "export" | "local" | "readonly" | "declare" | "typeset") && tokens.len() >= 2 {
+        return tokens[1..].iter().all(|t| t.starts_with('-') || is_pure_assignment(t) || is_shell_ident(t));
+    }
+    if first == "set" && tokens.len() >= 2 {
+        return tokens[1..].iter().all(|t| t.starts_with('-') || t.starts_with('+') || t.chars().all(|c| c.is_ascii_alphabetic()));
+    }
+    first == "cd"
 }
 
 /// A command's shape: its words, with every argument replaced by `…`, so
@@ -1647,7 +1886,7 @@ pub fn audit_items(
     let default_lane = crate::lanes::default_lane_id(project);
     let all_threads = thread::list(project);
     let mut written = Vec::new();
-    let mut active_subjects: BTreeSet<(&str, String)> = BTreeSet::new();
+    let mut active_keys: BTreeSet<(&str, String)> = BTreeSet::new();
     for finding in &run.found {
         let subject = finding.subject();
         let is_coord_lost_finding = matches!(
@@ -1684,8 +1923,12 @@ pub fn audit_items(
                 continue;
             }
         }
-        active_subjects.insert((finding.kind, subject.clone()));
-        if state.audited.get(&subject).map(String::as_str) == Some(finding.kind) {
+        let dedup_key = format!("{subject}:{}", finding.kind);
+        active_keys.insert((finding.kind, dedup_key.clone()));
+        if state.audited.get(&dedup_key).map(String::as_str) == Some(finding.kind)
+            || state.audited.get(&subject).map(String::as_str) == Some(finding.kind)
+        {
+            state.audited.insert(dedup_key, finding.kind.to_string());
             continue;
         }
         let label = thread::load(project, &finding.thread).map(|t| thread_label(&t)).unwrap_or_else(|_| subject.clone());
@@ -1701,11 +1944,11 @@ pub fn audit_items(
             finding.lane.clone()
         };
         inbox::write_in(project, &lane, AUDIT_KIND, &subject, finding.event(), &summary, "")?;
-        state.audited.insert(subject, finding.kind.to_string());
+        state.audited.insert(dedup_key, finding.kind.to_string());
         written.push(finding.clone());
     }
     // Forget the findings that are gone, so one that comes back is news again.
-    state.audited.retain(|subject, kind| active_subjects.contains(&(kind.as_str(), subject.clone())));
+    state.audited.retain(|key, kind| active_keys.contains(&(kind.as_str(), key.clone())));
     Ok(written)
 }
 
@@ -1972,6 +2215,19 @@ pub fn nudge_with_notes(
     if state.nudge_retry.get(&key).is_some_and(|r| r.hash != hash) {
         state.nudge_retry.remove(&key);
     }
+    let current_session = coordinator_ready
+        .map(|p| p.agent_session.trim())
+        .filter(|s| !s.is_empty());
+    let prev_session = state.slot_value(&state.nudged_session, lane);
+    let session_changed = matches!(current_session, Some(cur) if !prev_session.is_empty() && cur != prev_session);
+    if session_changed && state.slot_value(&state.nudged, lane) == hash {
+        // Confirmed receiver session changed while unseen items are still unread:
+        // invalidate the prior nudge once so the new session gets nudged under
+        // the existing draft-check and backoff rules.
+        state.nudged.remove(&key);
+        state.nudged_session.remove(&key);
+        state.nudge_retry.remove(&key);
+    }
     let already_nudged = state.slot_value(&state.nudged, lane) == hash;
     let in_error = coordinator_ready.is_some_and(|p| p.agent_status == "error");
     if already_nudged {
@@ -2027,9 +2283,15 @@ pub fn nudge_with_notes(
     forget_box(state, lane);
     if !started {
         state.nudged.remove(&key);
+        state.nudged_session.remove(&key);
         return Ok(NudgeOutcome::Held(NUDGE_NOT_STARTED));
     }
-    state.nudged.insert(key, hash);
+    state.nudged.insert(key.clone(), hash);
+    if let Some(session) = current_session {
+        state.nudged_session.insert(key, session.to_string());
+    } else {
+        state.nudged_session.remove(&key);
+    }
     Ok(NudgeOutcome::Delivered)
 }
 
@@ -2664,6 +2926,7 @@ fn try_auto_resume_pane(
     }
     let (prompt, reason) = match err_match.kind {
         crate::stuck::TransientErrorKind::Network => (NETWORK_RESUME_PROMPT, "transient network error"),
+        crate::stuck::TransientErrorKind::Upstream => (TRANSIENT_RESUME_PROMPT, "transient upstream error"),
         crate::stuck::TransientErrorKind::AgyVerification => (TRANSIENT_RESUME_PROMPT, "transient verification error"),
     };
     let via = err_match.source.as_str();
@@ -3750,10 +4013,31 @@ pub fn routines_for_lanes_with(
     now: &jiff::Zoned,
     cached_threads: Option<&[Thread]>,
 ) -> Vec<anyhow::Error> {
-    routines_for_lanes_with_auto_open(project, state, online_lanes, project_md_error, now, cached_threads, |_, _| {
+    routines_for_lanes_with_auto_open(project, state, online_lanes, project_md_error, now, cached_threads, |_, _, _| {
         anyhow::bail!("auto_open unavailable in this context")
     })
     .0
+}
+
+fn lane_recorded_session(project: &Project, lane_id: &str) -> (String, String) {
+    if crate::lanes::split_in_use(project) {
+        let reg = crate::lanes::Registry::for_project(project);
+        if let Some(lane) = reg.get(lane_id) {
+            if !lane.pane_id.is_empty() || !lane.agent_session.is_empty() {
+                return (lane.pane_id.clone(), lane.agent_session.clone());
+            }
+            if reg.is_default(lane_id)
+                && let Some(c) = project.coordinator()
+            {
+                return (c.pane_id, c.agent_session);
+            }
+        }
+        return (String::new(), String::new());
+    }
+    project
+        .coordinator()
+        .map(|c| (c.pane_id, c.agent_session))
+        .unwrap_or_default()
 }
 
 pub fn routines_for_lanes_with_auto_open<F>(
@@ -3766,12 +4050,13 @@ pub fn routines_for_lanes_with_auto_open<F>(
     mut auto_open: F,
 ) -> (Vec<anyhow::Error>, Vec<String>)
 where
-    F: FnMut(&str, &str) -> anyhow::Result<()>,
+    F: FnMut(&str, &str, bool) -> anyhow::Result<()>,
 {
     let mut errors = Vec::new();
     let mut notes = Vec::new();
     let mut effective_online = online_lanes.clone();
     let mut failed_open_lanes: BTreeSet<String> = BTreeSet::new();
+    state.auto_open_attempts.retain(|lane, _| !online_lanes.contains(lane));
     let (routines, broken) = routine::load_all(project);
 
     let mut problems: Vec<(String, String, String)> = broken.into_iter().map(|b| (b.file, b.hash, b.error)).collect();
@@ -3870,18 +4155,30 @@ where
             },
         };
 
+        let mut fired_any = false;
         for (state_key, inbox_lane, scope_lane) in targets {
             let entry = state.routines.entry(state_key).or_default();
-            let Ok(last_run) = entry.last_run.parse::<jiff::Timestamp>() else {
-                // First seen counts as the last run: nothing fires the moment a
-                // routine file appears.
+            let is_at = schedule.at_timestamp(now).is_some();
+            if let Some(target) = schedule.at_timestamp(now) {
+                let already_ran = entry
+                    .last_run
+                    .parse::<jiff::Timestamp>()
+                    .is_ok_and(|lr| lr >= target);
+                if already_ran || now.timestamp() < target || !routine::weekday_matches(&r.weekdays, now) {
+                    continue;
+                }
+            } else {
+                let Ok(last_run) = entry.last_run.parse::<jiff::Timestamp>() else {
+                    // First seen counts as the last run: nothing fires the moment a
+                    // routine file appears.
+                    entry.last_run = now.timestamp().to_string();
+                    continue;
+                };
+                if !routine::is_due(schedule, &r.weekdays, last_run, now) {
+                    continue;
+                }
                 entry.last_run = now.timestamp().to_string();
-                continue;
-            };
-            if !routine::is_due(schedule, &r.weekdays, last_run, now) {
-                continue;
             }
-            entry.last_run = now.timestamp().to_string();
             let effective_lane = scope_lane.as_deref().unwrap_or(&default_lane);
             let is_online = effective_online.contains(effective_lane);
             if !is_online && !r.auto_open {
@@ -3912,7 +4209,7 @@ where
             let prompt_changed = hash != entry.output_hash;
             let unseen_thread = threads.iter().any(|t| !entry.seen_threads.contains(t));
             let unseen_item = items.iter().any(|i| !entry.seen_items.contains(&i.id));
-            if !r.always && !prompt_changed && !unseen_thread && !unseen_item {
+            if !r.always && !r.once && !prompt_changed && !unseen_thread && !unseen_item {
                 if is_online {
                     entry.no_coordinator = 0;
                 }
@@ -3925,9 +4222,25 @@ where
                     entry.no_coordinator += 1;
                     continue;
                 }
-                match auto_open(effective_lane, &r.name) {
+                let (prev_pane, prev_session) = lane_recorded_session(project, effective_lane);
+                let fresh_on_reuse = state.auto_open_attempts.get(effective_lane).is_some_and(|attempt| {
+                    !attempt.pane_id.is_empty()
+                        && !attempt.agent_session.is_empty()
+                        && attempt.pane_id == prev_pane
+                        && attempt.agent_session == prev_session
+                });
+                match auto_open(effective_lane, &r.name, fresh_on_reuse) {
                     Ok(()) => {
                         effective_online.insert(effective_lane.to_string());
+                        let (new_pane, new_session) = lane_recorded_session(project, effective_lane);
+                        if fresh_on_reuse || new_pane.is_empty() || new_session.is_empty() {
+                            state.auto_open_attempts.remove(effective_lane);
+                        } else {
+                            state.auto_open_attempts.insert(
+                                effective_lane.to_string(),
+                                AutoOpenAttempt { pane_id: new_pane, agent_session: new_session },
+                            );
+                        }
                         notes.push(format!("routine `{}`: auto-opened lane `{effective_lane}` in background", r.name));
                     }
                     Err(error) => {
@@ -3941,29 +4254,39 @@ where
                     }
                 }
             }
+            if is_at {
+                entry.last_run = now.timestamp().to_string();
+            }
             entry.no_coordinator = 0;
             entry.skipped = 0;
             entry.quiet = 0;
             entry.output_hash = hash;
             entry.seen_threads = threads;
             entry.seen_items = items.into_iter().map(|i| i.id).collect();
-            errors.extend(
-                inbox::write_in(
-                    project,
-                    &inbox_lane,
-                    "routine",
-                    &r.name,
-                    "due",
-                    &format!("routine `{}` is due", r.name),
-                    &r.prompt,
-                )
-                .err(),
-            );
+            match inbox::write_in(
+                project,
+                &inbox_lane,
+                "routine",
+                &r.name,
+                "due",
+                &format!("routine `{}` is due", r.name),
+                &r.prompt,
+            ) {
+                Ok(_) => fired_any = true,
+                Err(err) => errors.push(err),
+            }
+        }
+        if r.once && fired_any {
+            match crate::settings::set_routine_enabled(project, &r.name, Some(false), "auto-disable", "ticker:once") {
+                Ok(_) => notes.push(format!("routine `{}` (once): auto-disabled after firing", r.name)),
+                Err(err) => errors.push(err),
+            }
         }
     }
     if let Some(reg) = &registry {
         let open_ids: BTreeSet<String> = reg.open_lanes().into_iter().map(|l| l.id.clone()).collect();
         routine::prune_closed_lane_states(&mut state.routines, &open_ids);
+        state.auto_open_attempts.retain(|lane, _| open_ids.contains(lane));
     }
     (errors, notes)
 }
@@ -4105,7 +4428,7 @@ mod tests {
     /// ticker's first sight of `working` writes it.
     fn turn_started_at(pane: &str, since: &str) -> State {
         let mut state = State::default();
-        state.coordinator_turns.insert(pane.into(), Turn { since: since.into(), longest: 0, day: since[..10].into() });
+        state.coordinator_turns.insert(pane.into(), Turn { since: since.into(), longest: 0, day: since[..10].into(), turn: 0 });
         state
     }
 
@@ -7795,7 +8118,7 @@ TL;DR: 已完成 t-0715 审查。
         let mut state = State::default();
         state.coordinator_turns.insert(
             term.name.clone(),
-            Turn { since: "2026-11-21T07:00:00Z".into(), longest: 0, day: "2026-11-21".into() },
+            Turn { since: "2026-11-21T07:00:00Z".into(), longest: 0, day: "2026-11-21".into(), turn: 0 },
         );
         let pane = crate::coordinator::LivePane {
             pane_id: term.name.clone(),

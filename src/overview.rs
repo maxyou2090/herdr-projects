@@ -8,6 +8,7 @@ use anyhow::{Result, bail};
 
 use crate::core::{Core, Pane};
 use crate::paths::Ctx;
+use crate::profiles;
 use crate::project::{self, Project};
 use crate::thread::{self, Group};
 use crate::threads::{self, Row};
@@ -322,11 +323,298 @@ pub fn needs_you_text(ctx: &Ctx, slugs: &[String]) -> Result<String> {
     Ok(out)
 }
 
-/// Structured JSON summary for `hp overview --json`: projects, threads,
-/// thread group counts, unhandled inbox items, and lanes. Read-only.
+fn live_coordinator_agent<'a>(
+    agents: &'a [crate::core::Agent],
+    slug: &str,
+    lane_id: &str,
+    live: Option<&crate::coordinator::LivePane>,
+) -> Option<&'a crate::core::Agent> {
+    if let Some(pane_id) = live.map(|c| c.pane_id.as_str()).filter(|id| !id.is_empty())
+        && let Some(agent) = agents.iter().find(|a| a.pane_id == pane_id)
+    {
+        return Some(agent);
+    }
+    agents
+        .iter()
+        .filter(|a| {
+            a.tokens.get(crate::labels::PROJECT_TOKEN).map(String::as_str) == Some(slug)
+                && a.tokens.get(crate::lanes::TOKEN).map(String::as_str) == Some(lane_id)
+                && !matches!(
+                    a.tokens.get(crate::core::L_ROLE).map(String::as_str),
+                    Some("shell") | Some(crate::labels::THREAD_ROLE)
+                )
+        })
+        .max_by_key(|a| a.state_change_seq)
+}
+
+/// When this live coordinator last reported `Waiting for you` in its own pane
+/// and is not working right now: the progress record's `reported_at`, in epoch
+/// seconds. The report is `hp report`'s, so it has to be bound to the same
+/// socket, pane and terminal: a record from before a restart, or one left
+/// behind by a closed lane, never counts. Only the timestamp is published; the
+/// activity text itself stays on disk.
+fn coordinator_waiting_since(
+    root: &Path,
+    socket: &str,
+    agents: &[crate::core::Agent],
+    slug: &str,
+    lane_id: &str,
+    live: Option<&crate::coordinator::LivePane>,
+) -> Option<i64> {
+    let agent = live_coordinator_agent(agents, slug, lane_id, live)?;
+    if agent.agent_status == "working" {
+        return None;
+    }
+    if agent.agent_status.is_empty() && live.is_some_and(|c| c.pane_id == agent.pane_id && c.agent_status == "working") {
+        return None;
+    }
+    let record = crate::progress::self_report(root, socket, &agent.pane_id, &agent.terminal_id)?;
+    record.waiting().then_some(record.reported_at)
+}
+
+/// Model profile metadata resolved for a lane or thread entry in `hp overview --json`.
+#[derive(Debug, Default, serde::Serialize)]
+struct ResolvedProfile {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    profile: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    harness: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    model: String,
+}
+
+impl ResolvedProfile {
+    fn insert_into(&self, target: &mut serde_json::Value) {
+        if let Some(obj) = target.as_object_mut() {
+            if !self.profile.is_empty() {
+                obj.insert("profile".to_string(), serde_json::json!(self.profile));
+            }
+            if !self.harness.is_empty() {
+                obj.insert("harness".to_string(), serde_json::json!(self.harness));
+            }
+            if !self.model.is_empty() {
+                obj.insert("model".to_string(), serde_json::json!(self.model));
+            }
+        }
+    }
+}
+
+/// A model id may include a provider prefix. Exclude explicit paths
+/// and URLs even if they pass launch argument validation.
+fn valid_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && !model.starts_with('/')
+        && !model.starts_with("file:")
+        && !model.contains("://")
+        && !model.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+/// Resolve a profile name (with an optional fallback harness kind) against
+/// `profiles::Config` into canonical `(profile, harness, model)` metadata.
+fn resolve_profile_meta(
+    config: Option<&profiles::Config>,
+    profile_name: &str,
+    fallback_harness: &str,
+) -> ResolvedProfile {
+    let name = if profiles::validate_name(profile_name).is_ok() { profile_name } else { "" };
+    let fallback = crate::agents::canonical_kind(fallback_harness);
+    if name.is_empty() {
+        return ResolvedProfile {
+            profile: String::new(),
+            harness: fallback.to_string(),
+            model: String::new(),
+        };
+    }
+    if let Some(profile) = config.and_then(|c| c.get(name)) {
+        let entry = profile.entry;
+        let harness = if !entry.agent.is_empty() {
+            crate::agents::canonical_kind(&entry.agent).to_string()
+        } else {
+            fallback.to_string()
+        };
+        let model = if valid_model_id(&entry.model) { entry.model } else { String::new() };
+        return ResolvedProfile {
+            profile: name.to_string(),
+            harness,
+            model,
+        };
+    }
+    let harness = if crate::agents::is_kind(name) {
+        crate::agents::canonical_kind(name).to_string()
+    } else {
+        fallback.to_string()
+    };
+    ResolvedProfile {
+        profile: name.to_string(),
+        harness,
+        model: String::new(),
+    }
+}
+
+/// A saved default and its display metadata from the profile registry.
+/// The allow-list governs launches, while this view describes the saved name
+/// even if a launch would be refused.
+fn model_profile_json(config: Option<&profiles::Config>, name: &str) -> serde_json::Value {
+    // PROJECT.md can be edited directly. Only expose strings shaped like
+    // profile names, including names absent from the registry.
+    let name = if profiles::validate_name(name).is_ok() { name } else { "" };
+    let mut value = serde_json::json!({ "profile": name });
+    if let Some(profile) = config.and_then(|config| config.get(name)) {
+        let entry = profile.entry;
+        value["harness"] = serde_json::json!(entry.agent);
+        if valid_model_id(&entry.model) {
+            value["model"] = serde_json::json!(entry.model);
+        }
+        if !entry.effort.is_empty() {
+            value["effort"] = serde_json::json!(entry.effort);
+        }
+    }
+    value
+}
+
+/// Structured routine metadata exposed per project in `hp overview --json`.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct RoutineJson {
+    name: String,
+    title: String,
+    kind: &'static str,
+    schedule: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    weekdays: Vec<u8>,
+    enabled: bool,
+    always: bool,
+    once: bool,
+    auto_open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_at: Option<i64>,
+    quiet_runs: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    skipped_reason: String,
+}
+
+const ROUTINE_TITLE_MAX_CHARS: usize = 80;
+
+fn is_numbered_list_item(line: &str) -> bool {
+    let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && matches!(line.get(digits..), Some(rest) if rest.starts_with(". ") || rest.starts_with(") "))
+}
+
+/// Optional short human summary derived from the first non-empty plain line of
+/// a routine's prompt body when concise, else empty string so frontends can
+/// prettify the routine's filename stem.
+fn routine_title(prompt: &str) -> String {
+    let Some(raw) = prompt.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return String::new();
+    };
+    if raw.starts_with("```")
+        || raw.starts_with('>')
+        || raw.starts_with('|')
+        || raw.starts_with("---")
+        || raw.starts_with("***")
+        || raw.starts_with("===")
+        || raw.starts_with("- ")
+        || raw.starts_with("* ")
+        || raw.starts_with("+ ")
+        || raw.starts_with("http://")
+        || raw.starts_with("https://")
+        || is_numbered_list_item(raw)
+    {
+        return String::new();
+    }
+    let line = if raw.starts_with('#') {
+        raw.trim_start_matches('#').trim()
+    } else {
+        raw
+    };
+    let line = line.trim_end_matches([':', '：']).trim();
+    if line.is_empty() || line.chars().count() > ROUTINE_TITLE_MAX_CHARS {
+        return String::new();
+    }
+    line.to_string()
+}
+
+/// Load routines (`routines/*.md`) and ticker routine state (`.state/ticker.json`)
+/// in-process for `hp overview --json`, with zero extra subprocesses or `hc` IPC.
+fn routines_json(project: &Project, now: &jiff::Zoned) -> Vec<RoutineJson> {
+    let (routines, _) = crate::routine::load_all(project);
+    if routines.is_empty() {
+        return Vec::new();
+    }
+    let states = crate::steps::load_state(project).routines;
+    routines
+        .into_iter()
+        .map(|r| {
+            let kind = match r.trigger {
+                crate::routine::Trigger::Schedule(_) => "scheduled",
+                crate::routine::Trigger::Pr(_) => "event",
+            };
+            let entries = crate::routine::matching_states(&r, &states);
+            let last_ts = entries
+                .iter()
+                .filter_map(|(_, s)| s.last_run.parse::<jiff::Timestamp>().ok())
+                .max();
+            let next_ts = match &r.trigger {
+                crate::routine::Trigger::Schedule(schedule) if r.enabled => {
+                    if entries.is_empty() {
+                        crate::routine::next_run(schedule, &r.weekdays, None, now)
+                    } else {
+                        entries
+                            .iter()
+                            .filter_map(|(_, s)| {
+                                let last = s.last_run.parse::<jiff::Timestamp>().ok();
+                                crate::routine::next_run(schedule, &r.weekdays, last, now)
+                            })
+                            .min()
+                    }
+                }
+                _ => None,
+            };
+            let quiet_runs: u64 = entries.iter().map(|(_, s)| u64::from(s.quiet)).sum();
+            let skipped_reason = if entries.iter().any(|(_, s)| s.no_coordinator > 0) {
+                "no coordinator".to_string()
+            } else if entries.iter().any(|(_, s)| s.skipped > 0) {
+                "unhandled item".to_string()
+            } else {
+                String::new()
+            };
+            RoutineJson {
+                name: r.name,
+                title: routine_title(&r.prompt),
+                kind,
+                schedule: r.schedule_text,
+                weekdays: r.weekdays,
+                enabled: r.enabled,
+                always: r.always,
+                once: r.once,
+                auto_open: r.auto_open,
+                next_at: next_ts.map(|ts| ts.as_millisecond()),
+                last_at: last_ts.map(|ts| ts.as_millisecond()),
+                quiet_runs,
+                skipped_reason,
+            }
+        })
+        .collect()
+}
+
+/// Structured JSON summary for `hp overview --json`: projects, saved model
+/// defaults, threads, thread group counts, unhandled inbox items, lanes, and
+/// routines. Read-only.
 pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_json::Value> {
+    json_value_with_replies(ctx, slugs, needs_you, None)
+}
+
+fn json_value_with_replies(
+    ctx: &Ctx,
+    slugs: &[String],
+    needs_you: bool,
+    mut replies: Option<&mut crate::switch_history::ReplyPreviews>,
+) -> Result<serde_json::Value> {
     let mut sessions = threads::SessionCache::new();
     let mut projects_json = Vec::new();
+    let profile_config = profiles::load(&ctx.config_dir).ok();
+    let now = jiff::Zoned::now();
     for slug in slugs {
         let project = Project::load(&ctx.root, slug)?;
         let view = sessions.for_project(ctx, &project);
@@ -354,24 +642,74 @@ pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_
             entry.2 += 1;
         }
 
+        let settings = project.read_project_md().ok().map(|(settings, _)| settings);
+        let default_coordinator_profile = settings
+            .as_ref()
+            .map(|s| s.coordinator_profile.as_str())
+            .unwrap_or("");
+        let default_thread_profile = settings
+            .as_ref()
+            .map(|s| s.thread_profile.as_str())
+            .unwrap_or("");
+
         let live_coords = crate::coordinator::live(&project);
         let lanes_json: Vec<serde_json::Value> = if let Some(reg) = crate::lanes::Registry::load(&project) {
+            let shared_coord: Option<project::Coordinator> = project::read_json(&project.coordinator_path());
             reg.lanes
                 .iter()
                 .map(|lane| {
-                    let live_pane = live_coords
-                        .iter()
-                        .find(|c| c.lane == lane.id)
+                    let is_default = lane.id == reg.default;
+                    let live = live_coords.iter().find(|c| c.lane == lane.id);
+                    let live_agent = view.and_then(|v| live_coordinator_agent(&v.agents, &project.slug, &lane.id, live));
+                    let live_pane = live
                         .map(|c| c.pane_id.as_str())
+                        .filter(|id| !id.is_empty())
+                        .or_else(|| live_agent.map(|a| a.pane_id.as_str()))
                         .unwrap_or("");
-                    serde_json::json!({
+                    let waiting_since = view.and_then(|v| {
+                        coordinator_waiting_since(&ctx.root, &v.socket, &v.agents, &project.slug, &lane.id, live)
+                    });
+                    let lane_profile_name = if !lane.profile.is_empty() {
+                        lane.profile.as_str()
+                    } else if !default_coordinator_profile.is_empty() {
+                        default_coordinator_profile
+                    } else if is_default {
+                        shared_coord.as_ref().map(|c| c.profile.as_str()).unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    let lane_fallback_harness = live_agent
+                        .map(|a| a.agent.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| live.map(|c| c.agent.as_str()).filter(|s| !s.is_empty()))
+                        .or_else(|| (!lane.agent_session_kind.is_empty()).then_some(lane.agent_session_kind.as_str()))
+                        .or_else(|| {
+                            is_default
+                                .then(|| shared_coord.as_ref().map(|c| c.agent.as_str()).filter(|s| !s.is_empty()))
+                                .flatten()
+                        })
+                        .unwrap_or("");
+                    let profile_meta = resolve_profile_meta(
+                        profile_config.as_ref(),
+                        lane_profile_name,
+                        lane_fallback_harness,
+                    );
+                    let mut lane_json = serde_json::json!({
                         "id": lane.id,
                         "name": lane.name,
                         "label": lane.label,
                         "status": if lane.is_open() { "open" } else { "closed" },
-                        "default": lane.id == reg.default,
+                        "default": is_default,
                         "coordinator_pane": live_pane,
-                    })
+                        "coordinator_waiting": waiting_since.is_some(),
+                    });
+                    profile_meta.insert_into(&mut lane_json);
+                    // The key is omitted rather than null when the coordinator
+                    // is not waiting, so a consumer reads its presence alone.
+                    if let Some(since) = waiting_since {
+                        lane_json["coordinator_waiting_since"] = serde_json::json!(since);
+                    }
+                    lane_json
                 })
                 .collect()
         } else {
@@ -382,7 +720,19 @@ pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_
             .iter()
             .map(|row| {
                 let t = &row.thread;
-                serde_json::json!({
+                let thread_profile_name = if !t.profile.is_empty() {
+                    t.profile.as_str()
+                } else if !t.agent.is_empty() {
+                    crate::agents::canonical_kind(&t.agent)
+                } else {
+                    default_thread_profile
+                };
+                let profile_meta = resolve_profile_meta(
+                    profile_config.as_ref(),
+                    thread_profile_name,
+                    &t.agent,
+                );
+                let mut thread_json = serde_json::json!({
                     "id": t.id,
                     "title": t.title,
                     "group": row.group.token(),
@@ -393,7 +743,9 @@ pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_
                     "kind": t.kind,
                     "pane_id": t.pane_id,
                     "queued": t.is_queued(),
-                })
+                });
+                profile_meta.insert_into(&mut thread_json);
+                thread_json
             })
             .collect();
 
@@ -419,10 +771,14 @@ pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_
             .collect();
 
         let memory = project::memory_stats(&project);
+        let name = settings
+            .as_ref()
+            .map(|settings| project::display_name(&settings.name, slug))
+            .unwrap_or_else(|| project::humanize(slug));
 
-        projects_json.push(serde_json::json!({
+        let mut entry = serde_json::json!({
             "slug": project.slug,
-            "name": project.display_name(),
+            "name": name,
             "folder": project.dir().to_string_lossy(),
             "lanes": lanes_json,
             "threads": threads_json,
@@ -436,15 +792,71 @@ pub fn json_value(ctx: &Ctx, slugs: &[String], needs_you: bool) -> Result<serde_
                 "topic_files": memory.topic_files,
                 "topic_bytes": memory.topic_bytes,
             },
-        }));
+        });
+        let routines = routines_json(&project, &now);
+        if !routines.is_empty() {
+            entry["routines"] = serde_json::to_value(&routines)?;
+        }
+        if let Some(settings) = settings {
+            entry["model_profiles"] = serde_json::json!({
+                "coordinator": model_profile_json(profile_config.as_ref(), &settings.coordinator_profile),
+                "thread": model_profile_json(profile_config.as_ref(), &settings.thread_profile),
+            });
+        }
+        if let Some(replies) = replies.as_deref_mut() {
+            let preview = view.and_then(|view| latest_coordinator_reply(ctx, &project, view, replies));
+            entry["latest_coordinator_reply"] = serde_json::to_value(preview)?;
+        }
+        projects_json.push(entry);
     }
     Ok(serde_json::json!({ "projects": projects_json }))
 }
 
-pub fn run(ctx: &Ctx, slug: Option<&str>, all: bool, wait: bool, needs_you: bool, json: bool) -> Result<()> {
+fn latest_coordinator_reply(
+    ctx: &Ctx,
+    project: &Project,
+    view: &threads::SessionView<'_>,
+    replies: &mut crate::switch_history::ReplyPreviews,
+) -> Option<crate::switch_history::ReplyPreview> {
+    let cwd = project.canonical_dir();
+    let cwd = cwd.to_str()?;
+    view.agents
+        .iter()
+        .filter(|agent| {
+            matches!(agent.agent.as_str(), "agy" | "codex" | "pi")
+                && agent.reporting()
+                && agent.foreground_cwd == cwd
+                && !agent.session_id().is_empty()
+                && agent.tokens.get(crate::labels::PROJECT_TOKEN) == Some(&project.slug)
+                && agent.tokens.get(crate::core::L_ROLE).map(String::as_str) == Some(crate::labels::COORDINATOR_ROLE)
+        })
+        .filter_map(|agent| {
+            let fate = view.herdr.terminal_fate(&agent.pane_id).ok()?;
+            if !fate.live()
+                || fate.address != agent.terminal_id
+                || fate.status_app != agent.agent
+                || fate.labels.get(crate::core::L_SESSION).map(String::as_str) != Some(agent.session_id())
+            {
+                return None;
+            }
+            replies.latest(ctx, &fate.status_app, agent.session_id(), cwd, &fate.foreground_args)
+        })
+        .max_by_key(|reply| reply.at)
+}
+
+pub fn run(ctx: &Ctx, slug: Option<&str>, all: bool, wait: bool, needs_you: bool, json: bool, reply_previews: bool) -> Result<()> {
     let slugs = chosen_slugs(ctx, slug, all, needs_you, !json)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&json_value(ctx, &slugs, needs_you)?)?);
+        let value = if reply_previews {
+            let mut replies = crate::switch_history::ReplyPreviews::default();
+            crate::core::view::begin();
+            let value = json_value_with_replies(ctx, &slugs, needs_you, Some(&mut replies));
+            crate::core::view::end();
+            value?
+        } else {
+            json_value(ctx, &slugs, needs_you)?
+        };
+        println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
     if slugs.is_empty() {

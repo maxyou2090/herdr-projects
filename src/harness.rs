@@ -111,8 +111,8 @@ impl HarnessSpec {
     }
 }
 
-/// All 24 harnesses known to `hp`, in Herdr's canonical listing order.
-pub const SPECS: [HarnessSpec; 24] = [
+/// All 25 harnesses known to `hp`, in Herdr's canonical listing order.
+pub const SPECS: [HarnessSpec; 25] = [
     HarnessSpec {
         self_reporting_7501: true,
         yolo_flags: Some(&[]),
@@ -267,6 +267,25 @@ pub const SPECS: [HarnessSpec; 24] = [
     },
     HarnessSpec::basic("maki"),
     HarnessSpec::basic("muse"),
+    HarnessSpec {
+        aliases: &["cbc", "codebuddy-code"],
+        self_reporting_7501: true,
+        yolo_flags: Some(&["--dangerously-skip-permissions"]),
+        effort: Some(EffortSpec {
+            flag: EffortFlag::Option("--effort"),
+            values: &["minimal", "low", "medium", "high", "xhigh", "max"],
+        }),
+        resume: ResumePolicy::Flag("--session-id"),
+        fresh_session_flag: Some("--session-id"),
+        trust_screen_phrases: &[
+            "Do you trust the files in this folder?",
+            "CodeBuddy Code may read, write, or execute files",
+            "Trust folder only",
+        ],
+        prompt_box: true,
+        prompt_box_placeholders: &["Coordinate tasks"],
+        ..HarnessSpec::basic("codebuddy")
+    },
 ];
 
 /// Looks up a harness by canonical `kind`, any registered alias
@@ -284,7 +303,7 @@ pub fn canonical_kind(raw: &str) -> &str {
     spec(raw).map(|s| s.kind).unwrap_or(raw)
 }
 
-/// Whether `kind` is one of the 24 canonical harness kinds.
+/// Whether `kind` is one of the 25 canonical harness kinds.
 pub fn is_kind(kind: &str) -> bool {
     SPECS.iter().any(|s| s.kind == kind)
 }

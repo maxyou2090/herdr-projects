@@ -160,10 +160,10 @@ pub fn set(ctx: &Ctx, slug: &str, key: &str, value: &str) -> Result<()> {
         config.get(value.trim()).with_context(|| format!("there is no profile `{}`; `profile list` shows them", value.trim()))?;
         crate::profiles::check_allowed(&config, &project.safety(&ctx.config_dir)?, role, value.trim(), slug)?;
     }
-    let text = std::fs::read_to_string(project.project_md())?;
-    let edited = set_in(&text, key, value)?;
     {
         let _lock = project.lock()?;
+        let text = std::fs::read_to_string(project.project_md())?;
+        let edited = set_in(&text, key, value)?;
         project::write_atomic(&project.project_md(), edited.as_bytes())?;
     }
     if key == "name" {
@@ -174,14 +174,15 @@ pub fn set(ctx: &Ctx, slug: &str, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// `routine toggle <slug> <name> [--on|--off]`: flips `enabled` and records
-/// who did it in `.state/routine-journal.log`.
-pub fn routine_toggle(ctx: &Ctx, slug: &str, name: &str, to: Option<bool>) -> Result<()> {
-    let project = Project::load(&ctx.root, slug)?;
+/// Sets `enabled` in `routines/<name>.md` (or flips it when `to` is `None`),
+/// validates the edited routine, writes it atomically under `project.lock()`,
+/// and appends to `.state/routine-journal.log`. Returns the resulting `enabled`
+/// value.
+pub fn set_routine_enabled(project: &Project, name: &str, to: Option<bool>, action: &str, source: &str) -> Result<bool> {
     project::validate_slug(name)?;
     let path = project.dir().join("routines").join(format!("{name}.md"));
     let _lock = project.lock()?;
-    let text = std::fs::read_to_string(&path).with_context(|| format!("no routine `{name}` in `{slug}`"))?;
+    let text = std::fs::read_to_string(&path).with_context(|| format!("no routine `{name}` in `{}`", project.slug))?;
     let (front, body) = split(&text)?;
     let mut doc = front.parse::<DocumentMut>().context("the routine's front matter does not parse")?;
     let current = doc.get("enabled").and_then(Item::as_bool).unwrap_or(true);
@@ -192,7 +193,15 @@ pub fn routine_toggle(ctx: &Ctx, slug: &str, name: &str, to: Option<bool>) -> Re
     project::write_atomic(&path, edited.as_bytes())?;
     // Best effort: a routine that toggled stays toggled even if the record
     // cannot be written.
-    crate::routine::journal_locked_or_warn(&project, "toggle", name, if enabled { "enabled" } else { "disabled" }, &crate::routine::journal_source(ctx.env));
+    crate::routine::journal_locked_or_warn(project, action, name, if enabled { "enabled" } else { "disabled" }, source);
+    Ok(enabled)
+}
+
+/// `routine toggle <slug> <name> [--on|--off]`: flips `enabled` and records
+/// who did it in `.state/routine-journal.log`.
+pub fn routine_toggle(ctx: &Ctx, slug: &str, name: &str, to: Option<bool>) -> Result<()> {
+    let project = Project::load(&ctx.root, slug)?;
+    let enabled = set_routine_enabled(&project, name, to, "toggle", &crate::routine::journal_source(ctx.env))?;
     println!("routine `{name}` is now {}", if enabled { "enabled" } else { "disabled" });
     Ok(())
 }

@@ -194,6 +194,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
     // A rename that stopped after the folder moved: finish it.
     let resuming = !old_dir.exists() && Project::load(&ctx.root, to).is_ok_and(|p| p.former_slugs().iter().any(|s| s == from));
     let project = if resuming { Project::load(&ctx.root, to)? } else { Project::load(&ctx.root, from)? };
+    let _transition = if args.dry_run { None } else { Some(project.terminal_transition()?) };
     if !resuming {
         if std::fs::symlink_metadata(&new_dir).is_ok() {
             bail!("`{to}` is taken: {} already exists", new_dir.display());
@@ -544,6 +545,12 @@ fn advance(ctx: &Ctx, pending: &Pending) -> Result<Option<Next>> {
     }
     if ctx.root.join(from).join("PROJECT.md").is_file() {
         let project = Project::load(&ctx.root, from)?;
+        let Ok(_transition) = project.try_terminal_transition(true) else {
+            return Ok(None);
+        };
+        if crate::lifecycle::profile_switch_pending(&project) {
+            return Ok(None);
+        }
         let Some(view) = crate::threads::session_view(ctx, &project) else {
             return Ok(None);
         };
@@ -560,6 +567,13 @@ fn advance(ctx: &Ctx, pending: &Pending) -> Result<Option<Next>> {
             // The next tick sees them gone.
             return Ok(None);
         }
+    } else if let Ok(project) = Project::load(&ctx.root, to) {
+        let Ok(_transition) = project.try_terminal_transition(true) else {
+            return Ok(None);
+        };
+        if crate::lifecycle::profile_switch_pending(&project) {
+            return Ok(None);
+        }
     }
     let args = Args { from, to, name: pending.name.as_deref(), dry_run: false, by_ticker: true };
     let outcome = run(ctx, &args)?;
@@ -569,7 +583,7 @@ fn advance(ctx: &Ctx, pending: &Pending) -> Result<Option<Next>> {
         summary.push_str(&format!(". Not updated: {}", outcome.left.join("; ")));
     }
     let mut reopened = None;
-    if pending.reopen {
+    if pending.reopen && !crate::lifecycle::launch_paused(&project)? {
         // The session the project was opened in, as a name `--session` accepts:
         // a Herdr 1 socket path in an old record means the default session.
         let session = project.coordinator().map(|c| crate::core::session_key(&c.socket)).filter(|s| !s.is_empty());
@@ -582,6 +596,7 @@ fn advance(ctx: &Ctx, pending: &Pending) -> Result<Option<Next>> {
             lane: None,
             lane_name: None,
             background: false,
+            fresh_on_reuse: false,
         };
         match crate::coordinator::open(ctx, to, &options) {
             Ok(()) => reopened = project.coordinator().filter(|c| !c.pane_id.is_empty()),

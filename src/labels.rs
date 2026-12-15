@@ -14,6 +14,7 @@ pub const QUIET_SECS: i64 = 300;
 /// The token every report writes naming the project a pane belongs to. It is
 /// what tells one project's lanes from another's (`lanes::resolve`).
 pub const PROJECT_TOKEN: &str = "hp_project";
+pub(crate) const DISPLAY_TOKEN: &str = "hp_display";
 
 /// The `hp_role` value a coordinator's own pane carries (t-0225). A fresh tab
 /// shows a clean title (an arbitrary word), which no pattern can tell from a
@@ -23,6 +24,9 @@ pub const PROJECT_TOKEN: &str = "hp_project";
 /// The ticker rewrites it on every coordinator pane (`report_pane`), so panes
 /// opened before t-0225 claim it too within one tick.
 pub const COORDINATOR_ROLE: &str = "coordinator";
+
+/// Identifies a thread's shell while it is waiting for the agent to start.
+pub(crate) const THREAD_ROLE: &str = "thread";
 
 /// Marks `pane` as a coordinator's (`hp_role = coordinator`). Called by `open`
 /// inside the project lock, between the tab's creation and the record write —
@@ -65,6 +69,7 @@ pub fn state_line(group: Group, thread: &Thread, live: &Live, now: jiff::Timesta
         Group::WaitingOnYou if live.queued_blocked.is_some() => live.queued_blocked.clone(),
         Group::WaitingOnYou if !live.pane_exists => Some("pane closed".to_string()),
         Group::WaitingOnYou if thread.status == crate::thread::Status::Failed => Some("failed".to_string()),
+        Group::WaitingOnYou if let Some(reason) = &live.quota_block => Some(format!("blocked: {reason}")),
         Group::WaitingOnYou if live.agent_state.as_deref() == Some("blocked") => Some("blocked".to_string()),
         Group::WaitingOnYou if live.agent_state.as_deref() == Some("error") => {
             let msg = live.agent_status_msg.trim();
@@ -178,15 +183,14 @@ pub fn is_auto_lane_name(name: &str) -> bool {
     auto_lane_number(name).is_some()
 }
 
-/// A coordinator's tab name for one lane: the **lane handle alone** (t-0235) —
-/// the short word that names the line of work, never the project's display
-/// name (the user's call: `c-1` is titled `c-1`, and two projects' default
-/// tabs may read the same; the tab icon, drawn from the lead pane's program,
-/// tells them apart):
+/// A coordinator's tab name for one lane: the **lane handle alone** (t-0235,
+/// t-0339) — the short word that names the line of work, never the project's
+/// display name (the user's call: `c-1` is titled `c-1`, and two projects'
+/// default tabs may read the same; the tab icon, drawn from the lead pane's
+/// program, tells them apart):
 /// - a lane whose label or name a person chose (`fixbug`): that word;
-/// - the default lane, or a pre-lane project (`None`): the lane id (`c-1`);
-/// - an automatic lane (`coordinator<N>`): its raw handle, so two lanes never
-///   read the same.
+/// - the default lane, an automatic lane (`coordinator<N>`), or a pre-lane
+///   project (`None`): the lane id (`c-1`, `c-2`, ...).
 ///
 /// The default lane's label is the project's display name (seeded by
 /// `Registry::from_coordinator`, follows every `hp rename`) — exactly what the
@@ -214,9 +218,9 @@ pub fn coordinator_tab_label_for_lane(lane: Option<&crate::lanes::Lane>) -> Stri
     if human(name) {
         return name.to_string();
     }
-    // An automatic lane keeps its raw handle (`coordinator2`) so two lanes
-    // never carry the same words; a nameless lane falls back to its id.
-    if name.is_empty() { id.to_string() } else { name.to_string() }
+    // Automatic (`coordinator<N>`) and nameless lanes read as their lane id
+    // (`c-2`, `c-3`, ...), matching the default lane (`c-1`).
+    id.to_string()
 }
 
 /// A coordinator's tab name for `project` and an optional lane id:
@@ -296,7 +300,7 @@ pub fn report_pane(herdr: &Core, pane: &str, display: &str, slug: &str, lane: Op
     }
     let mut pairs: Vec<(String, String)> = vec![
         (PROJECT_TOKEN.into(), slug.to_string()),
-        ("hp_display".into(), display.to_string()),
+        (DISPLAY_TOKEN.into(), display.to_string()),
     ];
     if let Some(lane) = lane.filter(|lane| !lane.is_empty()) {
         pairs.push((crate::lanes::TOKEN.to_string(), lane.to_string()));
@@ -320,7 +324,7 @@ pub fn report_pane_unless(herdr: &Core, pane: &str, display: &str, slug: &str, l
     };
     let says = |key: &str, value: &str| tokens.get(key).is_some_and(|current| current == value);
     let same = says(PROJECT_TOKEN, slug)
-        && says("hp_display", display)
+        && says(DISPLAY_TOKEN, display)
         // A lane only matters when it is claimed: `report_pane` never clears one.
         && lane.is_none_or(|lane| says(crate::lanes::TOKEN, lane))
         && role.is_none_or(|role| says(crate::core::L_ROLE, role));
@@ -336,7 +340,7 @@ pub fn clear_pane(herdr: &Core, pane: &str) {
     if pane.is_empty() {
         return;
     }
-    let _ = herdr.clear_labels(pane, &[PROJECT_TOKEN, "hp_display", crate::lanes::TOKEN, crate::core::L_ROLE]);
+    let _ = herdr.clear_labels(pane, &[PROJECT_TOKEN, DISPLAY_TOKEN, crate::lanes::TOKEN, crate::core::L_ROLE]);
 }
 
 #[cfg(test)]
@@ -392,19 +396,26 @@ mod tests {
             ..Default::default()
         };
 
-        // The tab title is the lane handle alone (t-0235): the default lane's
-        // id, the lane's own word when a person chose one, the raw handle for
-        // an automatic lane — never the project's display name.
+        // The tab title is the lane handle alone (t-0235, t-0339): the default
+        // and automatic lanes read as their id (`c-1`, `c-2`, ...), and a lane
+        // a person named reads as that word — never the project's display name.
         assert_eq!(coordinator_tab_label_for_lane(None), "c-1");
         assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-1", "default"))), "c-1", "the default lane reads as its id, not the project name");
-        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-2", "coordinator2"))), "coordinator2", "an extra automatic lane keeps its handle, so two lanes never read the same");
-        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-4", "coordinator12"))), "coordinator12");
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-2", "coordinator2"))), "c-2", "an extra automatic lane reads as its id, matching c-1");
+        assert_eq!(
+            coordinator_tab_label_for_lane(Some(&crate::lanes::Lane { id: "c-2".into(), name: "coordinator2".into(), label: "coordinator2".into(), ..Default::default() })),
+            "c-2",
+            "an automatic lane whose label is also coordinator<N> reads as its id"
+        );
+        assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-4", "coordinator12"))), "c-4");
         assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-2", ""))), "c-2", "a nameless lane falls back to its id");
         assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-2", "c-2"))), "c-2");
         assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-3", "fixbug"))), "fixbug");
         assert_eq!(coordinator_tab_label_for_lane(Some(&lane("c-5", "coordinator2x"))), "coordinator2x");
         let labeled = crate::lanes::Lane { id: "c-6".into(), name: "fix".into(), label: "Fix Line".into(), ..Default::default() };
         assert_eq!(coordinator_tab_label_for_lane(Some(&labeled)), "Fix Line", "the label wins over the name");
+        let renamed_auto = crate::lanes::Lane { id: "c-2".into(), name: "coordinator2".into(), label: "Fix Line".into(), ..Default::default() };
+        assert_eq!(coordinator_tab_label_for_lane(Some(&renamed_auto)), "Fix Line", "a renamed automatic lane keeps its custom label");
 
         // Pre-lane project (no lanes.json) reads as the default lane's id.
         let root = tempfile::tempdir().unwrap();
@@ -426,7 +437,7 @@ mod tests {
         .unwrap();
         assert_eq!(coordinator_tab_label(&project, None), "c-1");
         assert_eq!(coordinator_tab_label(&project, Some("c-1")), "c-1");
-        assert_eq!(coordinator_tab_label(&project, Some("c-2")), "coordinator2");
+        assert_eq!(coordinator_tab_label(&project, Some("c-2")), "c-2");
         assert_eq!(coordinator_tab_label(&project, Some("c-3")), "fixbug");
         assert_eq!(coordinator_tab_label(&project, Some("c-9")), "c-9", "an id no lane owns is shown as it is");
 

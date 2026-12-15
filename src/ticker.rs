@@ -1293,6 +1293,10 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
         let Ok(project) = Project::load(&ctx.root, &slug) else {
             continue;
         };
+        let Ok(gate) = project.try_terminal_transition(false) else { continue };
+        if crate::lifecycle::profile_switch_pending(&project) {
+            continue;
+        }
         match tick_cheap(ctx, &project, &mut sessions, memory, &mut thread_cache, &mut net_probe, timings) {
             Ok(Some(seen)) => {
                 if let Some(line) = update_held_log(memory, &slug, &seen.nudge_held, jiff::Timestamp::now()) {
@@ -1310,9 +1314,9 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
                 for stop in &seen.interrupted {
                     log.line(&format!("{slug}: {}", steps::interrupt_note(stop)));
                 }
-                reachable.push((project, seen))
+                reachable.push((project, seen, gate))
             }
-            Ok(None) => unreachable.push(project),
+            Ok(None) => unreachable.push((project, gate)),
             Err(error) => log.line(&format!("{slug}: {error:#}")),
         }
     }
@@ -1321,16 +1325,16 @@ pub fn tick_with(ctx: &Ctx, log: &Log, memory: &mut Memory, timings: &mut Timing
     timings.stage(ROUND, "progress_prune");
     sessions.prune_progress(&ctx.root);
     let any_reachable = !reachable.is_empty() || sessions.any_reachable();
-    for (project, seen) in &reachable {
+    for (project, seen, _gate) in reachable {
         timings.stage(&project.slug, "slow");
-        for error in tick_slow(ctx, project, seen, memory, &mut thread_cache, log, timings) {
+        for error in tick_slow(ctx, &project, &seen, memory, &mut thread_cache, log, timings) {
             log.line(&format!("{}: {error:#}", project.slug));
         }
     }
     // No coordinator: due routines are recorded as skipped, unless `auto_open = true`.
     timings.stage(ROUND, "headless");
-    for project in &unreachable {
-        for error in headless_routines(ctx, project, &mut thread_cache, log) {
+    for (project, _gate) in unreachable {
+        for error in headless_routines(ctx, &project, &mut thread_cache, log) {
             log.line(&format!("{}: {error:#}", project.slug));
         }
     }
@@ -1410,6 +1414,15 @@ fn brief_pass_in(ctx: &Ctx, log: &Log) -> bool {
         let pending = recent_pending_briefs(&project, now);
         if pending.is_empty() {
             continue;
+        }
+        let Ok(_transition) = project.try_terminal_transition(false) else { continue };
+        match crate::lifecycle::launch_paused(&project) {
+            Ok(false) if !crate::lifecycle::profile_switch_pending(&project) => {}
+            Ok(_) => continue,
+            Err(error) => {
+                log.line(&format!("{slug}: checking brief launch intent: {error:#}"));
+                continue;
+            }
         }
         let Some(record) = project.coordinator() else {
             continue;
@@ -1604,6 +1617,7 @@ fn auto_open_lane_in_background(
     project: &Project,
     session_socket: Option<&str>,
     lane_id: &str,
+    fresh_on_reuse: bool,
 ) -> Result<()> {
     let lane_opt = if crate::lanes::split_in_use(project) {
         let reg = crate::lanes::Registry::for_project(project);
@@ -1633,6 +1647,7 @@ fn auto_open_lane_in_background(
             session: crate::paths::SessionFlags { session },
             lane: lane_opt,
             background: true,
+            fresh_on_reuse,
             ..Default::default()
         },
     )
@@ -1675,6 +1690,11 @@ fn routine_pass_for_lanes_with_open(
     cached_threads: Option<&[thread::Thread]>,
     log: &Log,
 ) -> Vec<anyhow::Error> {
+    match crate::lifecycle::launch_paused(project) {
+        Ok(false) => {}
+        Ok(true) => return Vec::new(),
+        Err(error) => return vec![error],
+    }
     let zoned = jiff::Zoned::now();
     let problem = match project.read_project_md() {
         Ok(_) => None,
@@ -1690,7 +1710,9 @@ fn routine_pass_for_lanes_with_open(
         problem,
         &zoned,
         cached_threads,
-        |lane_id, _routine_name| auto_open_lane_in_background(ctx, project, session_socket, lane_id),
+        |lane_id, _routine_name, fresh_on_reuse| {
+            auto_open_lane_in_background(ctx, project, session_socket, lane_id, fresh_on_reuse)
+        },
     );
     for note in notes {
         log.line(&format!("{}: {note}", project.slug));
@@ -1866,13 +1888,14 @@ fn thread_pass(
 ) -> Result<Pass> {
     let slug = &project.slug;
     let now = jiff::Timestamp::now();
+    let paused = crate::lifecycle::launch_paused(project)?;
     let mut pass = Pass { transitions: Vec::new(), stuck: Vec::new(), notes: Vec::new(), recorded_panes: 0, missing_panes: 0, error: None };
     for t in threads {
         if t.is_queued() {
             continue;
         }
         if t.status == thread::Status::Starting {
-            if thread::seconds_since(&t.updated, now) >= thread::STARTING_TIMEOUT_SECS {
+            if !paused && thread::seconds_since(&t.updated, now) >= thread::STARTING_TIMEOUT_SECS {
                 let updated = thread::update(project, &t.id, |t| {
                     if t.status == thread::Status::Starting
                         && thread::seconds_since(&t.updated, jiff::Timestamp::now()) >= thread::STARTING_TIMEOUT_SECS
@@ -1887,6 +1910,10 @@ fn thread_pass(
             continue;
         }
         let mut live = thread::live_with_report(t, agents, panes, now, &project.root, socket);
+        if paused && !live.pane_exists {
+            memory.stuck_screen.remove(&format!("{slug}\0{}", t.id));
+            continue;
+        }
         let matched_agent = agents.iter().find(|a| thread::agent_matches(t, a));
         // Herdr's native resume starts our agent again without its name.
         if let Some(agent) = agents.iter().find(|a| thread::needs_rename(t, a))
@@ -1900,10 +1927,13 @@ fn thread_pass(
         }
         // A brief about to go to a trust screen Herdr reads as ready would
         // answer it: hold the brief and count the thread as blocked.
-        let brief_due = t.prompt_pending && live.agent_state.as_deref().is_some_and(crate::core::ready_state);
+        let brief_due = !paused
+            && t.prompt_pending
+            && live.quota_block.is_none()
+            && live.agent_state.as_deref().is_some_and(crate::core::ready_state);
         // An unreadable screen holds the brief too, without calling it blocked.
         let screen = brief_due.then(|| herdr.trust_screen(&t.pane_id, &t.agent));
-        let hold_brief = !matches!(screen, None | Some(Ok(None)));
+        let hold_brief = live.quota_block.is_some() || !matches!(screen, None | Some(Ok(None)));
         if matches!(screen, Some(Ok(Some(_)))) {
             live.agent_state = Some("blocked".into());
             live.state_secs = if t.last_state == "blocked" { thread::seconds_since(&t.last_state_change, now) } else { 0 };
@@ -1913,7 +1943,7 @@ fn thread_pass(
             live.state_secs = 0;
         }
         let mut delivered = false;
-        if t.prompt_pending
+        if !paused && t.prompt_pending
             && !t.brief_stuck
             && !hold_brief
             && let Some(agent) = matched_agent
@@ -1952,8 +1982,13 @@ fn thread_pass(
         // has just been given work, so it is Working, not Idle.
         let group = if delivered { thread::Group::Working } else { thread::group(&after, &live, now) };
         if !t.last_group.is_empty() && group.token() != t.last_group {
-            let note = if !live.pane_exists { "pane closed".to_string() } else if state.is_empty() { "no agent".to_string() } else { state.clone() };
-            let detail = if state == "error" { live.agent_status_msg.clone() } else { String::new() };
+            let (note, detail) = if let Some(reason) = &live.quota_block {
+                ("error".to_string(), reason.clone())
+            } else {
+                let note = if !live.pane_exists { "pane closed".to_string() } else if state.is_empty() { "no agent".to_string() } else { state.clone() };
+                let detail = if state == "error" { live.agent_status_msg.clone() } else { String::new() };
+                (note, detail)
+            };
             pass.transitions.push(Transition { id: t.id.clone(), to: group, note, detail });
         }
         let line = crate::labels::state_line(group, &after, &live, now);
@@ -2031,6 +2066,14 @@ fn launch_pass(
     thread_cache: &mut steps::ThreadCache,
     errors: &mut Vec<anyhow::Error>,
 ) {
+    match crate::lifecycle::launch_paused(project) {
+        Ok(false) => {}
+        Ok(true) => return,
+        Err(error) => {
+            errors.push(error);
+            return;
+        }
+    }
     let now = jiff::Timestamp::now();
     let herdr = Core::new(ctx.env.hc_bin(), &seen.socket, ctx.runner);
     let (agents, panes) = (&seen.agents, &seen.panes);
@@ -2250,7 +2293,25 @@ fn launch_pass(
             } else {
                 panes.iter().find(|p| p.pane_id == t.pane_id && !p.cwd.is_empty()).map(|p| Path::new(p.cwd.as_str()))
             };
-            let args = safety.launch_args(&kind, &args, launch_cwd);
+            let mut args = safety.launch_args(&kind, &args, launch_cwd);
+            if !coordinator::blocks_session_args(&kind, &args) {
+                if let Some(session) = t.native_session.as_ref().filter(|session| session.matches(&kind, &t.profile)) {
+                    args.extend(crate::agents::resume_args(&kind, &session.id).unwrap_or_default());
+                } else {
+                    let id = crate::agents::session_id();
+                    if let Some(fresh) = crate::agents::fresh_session_args(&kind, &id) {
+                        let updated = thread::update(project, &t.id, |thread| {
+                            thread.native_session = Some(thread::NativeSession { id, kind: kind.clone(), profile: t.profile.clone() });
+                        })?;
+                        thread_cache.put_thread(&project.slug, updated);
+                        args.extend(fresh);
+                    }
+                }
+            }
+            // A reused shell can still carry the previous process's label.
+            // Resume uses the captured ID above, and the new process reports
+            // its own ID back to core.
+            herdr.clear_labels(&t.pane_id, &[crate::core::L_SESSION])?;
             herdr.agent_start(&t.agent_name, &kind, &t.pane_id, &args)?;
             Ok(())
         })();
@@ -2339,6 +2400,7 @@ fn tick_cheap_body(
     let herdr = Core::new(ctx.env.hc_bin(), &record.socket, ctx.runner);
     let slug = &project.slug;
     let mut first_error = None;
+    let paused = crate::lifecycle::launch_paused(project)?;
 
     // Before anything is read from the records: a coordinator whose terminal
     // core has reaped while its agent still runs is moved to that pane, and one
@@ -2346,7 +2408,11 @@ fn tick_cheap_body(
     // at all and holds every notification with the generic "not idle long
     // enough" (2026-11-18, t-0053).
     timings.stage(slug, "repair");
-    let repair = coordinator::repair(project, &herdr, &agents, &project::now())?;
+    let repair = if paused {
+        coordinator::Repair::default()
+    } else {
+        coordinator::repair(project, &herdr, &agents, &project::now())?
+    };
     if let Some(refreshed) = &repair.agents {
         // The list was read before the repair wrote a label: take core's word
         // for it now, so `discover` sees the repaired coordinator on this tick
@@ -2419,13 +2485,13 @@ fn tick_cheap_body(
         // The names that pane's Space and tab must show, repaired here rather
         // than on demand: the ticker already visits every coordinator, so one
         // that was never named — or still carries a legacy `coordinator` tab
-        // name — is put right on the next tick. `keep_names_for_lane` skips
-        // any write when the Space and tab already match, and an `Ambiguous`
+        // name — is put right on the next tick. `keep_running_names` leaves
+        // foreign Spaces alone, and an `Ambiguous`
         // pane in a lane-registered project is left alone rather than guessed
         // as the default lane.
         if lane.is_some() || !crate::lanes::exists(project) {
             timings.stage(slug, "keep_names");
-            crate::coordinator::keep_names_for_lane(&herdr, project, &c.pane_id, lane.as_deref());
+            crate::coordinator::keep_running_names(&herdr, project, Some(&record), &c.pane_id, lane.as_deref(), &panes);
         }
     }
 
@@ -2434,9 +2500,8 @@ fn tick_cheap_body(
     // the pane between turns. `hp context` prints it and the audit measures it
     // ([`crate::audit::COORDINATOR_LONG_TURN_SECS`]); one tick's resolution is
     // better than the turn's 19-minute blindness (2026-11-20).
-    let working: Vec<(String, bool)> = coordinators.iter().map(|c| (c.pane_id.clone(), c.agent_status == "working")).collect();
     let live_panes: Vec<String> = panes.iter().map(|p| p.pane_id.clone()).collect();
-    steps::track_coordinator_turns(state, &working, &live_panes, jiff::Timestamp::now());
+    steps::track_coordinator_turns_live(state, &coordinators, &live_panes, jiff::Timestamp::now());
 
     // A turn that stops moving is stopped here (`PROJECT.md`'s
     // `coordinator_turn_limit`, ten minutes by default, is the earliest a turn
@@ -2449,7 +2514,7 @@ fn tick_cheap_body(
     // (2026-11-21, rexa: 41 minutes of ssh retries in one turn).
     let mut interrupted = Vec::new();
     timings.stage(slug, "turns");
-    if let Ok((settings, _)) = project.read_project_md() {
+    if !paused && let Ok((settings, _)) = project.read_project_md() {
         let stops = steps::interrupt_long_turns(project, state, &settings, &herdr, &coordinators, jiff::Timestamp::now());
         interrupted = stops.stopped;
         for error in stops.errors {
@@ -2487,7 +2552,7 @@ fn tick_cheap_body(
     nudge_errors.extend(bg_watch.errors);
 
     timings.stage(slug, "nudge");
-    if let Ok((settings, _)) = project.read_project_md() {
+    if !paused && let Ok((settings, _)) = project.read_project_md() {
         let now = jiff::Timestamp::now();
         let targets = coordinator::nudge_target(project, &coordinators, now);
         let agy_timer_targets = coordinator::nudge_agy_timer_candidates(project, &coordinators, now);
@@ -2543,7 +2608,7 @@ fn tick_cheap_body(
             transitions: pass.transitions,
             stuck: pass.stuck,
             coordinator_lanes: routine_coordinator_lanes(project, &coordinators),
-            session_lost: recorded_panes >= 2 && missing_panes == recorded_panes,
+            session_lost: !paused && recorded_panes >= 2 && missing_panes == recorded_panes,
             nudge_held,
             nudge_errors,
             notes,
@@ -2567,6 +2632,10 @@ fn tick_slow(
     log: &Log,
     timings: &mut Timings,
 ) -> Vec<anyhow::Error> {
+    let paused = match crate::lifecycle::launch_paused(project) {
+        Ok(paused) => paused,
+        Err(error) => return vec![error],
+    };
     let slug = &project.slug;
     timings.stage(slug, "slow_load");
     let mut errors = Vec::new();
@@ -2623,7 +2692,9 @@ fn tick_slow(
     launch_pass(ctx, project, seen, &local, &mut state, &mut may_start, thread_cache, &mut errors);
 
     timings.stage(slug, "items");
-    errors.extend(steps::write_thread_items_with(project, &mut state, transitions, seen.session_lost, &copy_notes, thread_cache).err());
+    if !paused {
+        errors.extend(steps::write_thread_items_with(project, &mut state, transitions, seen.session_lost, &copy_notes, thread_cache).err());
+    }
     errors.extend(steps::write_stuck_items(project, &mut state, &seen.stuck).err());
     errors.extend(steps::write_idle_notes_with(project, &mut state, now, thread_cache.get(project)).err());
     // The registry audit, on its own clock (`steps::AUDIT_EVERY_SECS`) instead
@@ -2647,18 +2718,24 @@ fn tick_slow(
     // §7: an open lane with live threads and no live coordinator gets one
     // `lane` item, addressed to the default lane, deduplicated on its thread
     // count. A project without a registry has no lane that can be orphaned.
-    errors.extend(steps::write_lane_items(project, &mut state, &crate::lanes::orphan_lanes(project, &seen.agents)).err());
+    if !paused {
+        errors.extend(steps::write_lane_items(project, &mut state, &crate::lanes::orphan_lanes(project, &seen.agents)).err());
+    }
     // §5.4: every `Ambiguous` pane gets one `lane` item, so a project whose
     // inspector is not open still reports the refusal somewhere visible.
     errors.extend(steps::write_ambiguous_lane_items(project, &mut state, &seen.ambiguous).err());
     // A coordinator whose recorded terminal is gone and whose agent could not
     // be found anywhere: one `coordinator` item per lane, so a project nobody is
     // watching still says that no prompt can reach it. Nothing restarts it.
-    errors.extend(steps::write_coordinator_lost_items_with(project, &mut state, &seen.lost_coordinators, thread_cache.get(project)).err());
+    if !paused {
+        errors.extend(steps::write_coordinator_lost_items_with(project, &mut state, &seen.lost_coordinators, thread_cache.get(project)).err());
+    }
     timings.stage(slug, "pr");
     errors.extend(steps::pull_requests_with(ctx, project, &mut state, memory, now, thread_cache));
     timings.stage(slug, "resolve");
-    errors.extend(steps::resolve_merged_with(ctx, project, &mut state, Some(memory), now, thread_cache));
+    if !paused {
+        errors.extend(steps::resolve_merged_with(ctx, project, &mut state, Some(memory), now, thread_cache));
+    }
     timings.stage(slug, "routines");
     errors.extend(routine_pass_for_lanes_with_open(
         ctx,
@@ -2669,7 +2746,9 @@ fn tick_slow(
         Some(thread_cache.get(project)),
         log,
     ));
-    if let Ok((settings, _)) = project.read_project_md() {
+    if !paused
+        && let Ok((settings, _)) = project.read_project_md()
+    {
         // First the close a reader is likelier to be surprised by (a thread
         // that produced nothing, resolved after `auto_resolve_nopr`), then the
         // week-long idle rule.
@@ -2706,19 +2785,21 @@ fn tick_slow(
     // Self-healing: attach live headless-fallback (`hpw-*`) open threads into
     // `herdr-app` once the app window is running again.
     timings.stage(slug, "attach_headless");
-    let attached = crate::spaces::attach_headless_threads(
-        project,
-        &herdr,
-        ctx.runner,
-        &seen.panes,
-        thread_cache,
-        &mut memory.headless_attach,
-        now,
-    );
-    for item in &attached.attached {
-        log.line(&format!("{}: attached headless thread {} to Space {}", project.slug, item.thread_id, item.space_id));
+    if !paused {
+        let attached = crate::spaces::attach_headless_threads(
+            project,
+            &herdr,
+            ctx.runner,
+            &seen.panes,
+            thread_cache,
+            &mut memory.headless_attach,
+            now,
+        );
+        for item in &attached.attached {
+            log.line(&format!("{}: attached headless thread {} to Space {}", project.slug, item.thread_id, item.space_id));
+        }
+        errors.extend(attached.errors);
     }
-    errors.extend(attached.errors);
     let open_ids: std::collections::BTreeSet<String> = thread_cache
         .get(project)
         .iter()
@@ -3464,7 +3545,7 @@ mod tests {
         // first sight only records the clock, so no item would be written).
         let mut state = steps::State::default();
         for (id, since) in [(pane, ago(41 * 60)), (thread_pane, ago(30 * 60))] {
-            state.coordinator_turns.insert(id.into(), steps::Turn { since, longest: 0, day: String::new() });
+            state.coordinator_turns.insert(id.into(), steps::Turn { since, longest: 0, day: String::new(), turn: 0 });
         }
         state.last_audit = ago(31 * 60);
         steps::save_state(&project, &state).unwrap();

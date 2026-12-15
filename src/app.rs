@@ -297,6 +297,7 @@ pub fn space_rename(runner: &dyn Runner, space: &str, name: &str) -> Result<(), 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shown {
     pub space: String,
+    pub space_folder: String,
     pub tab: String,
     pub tab_name: String,
 }
@@ -324,8 +325,16 @@ pub fn find_space_by_name(runner: &dyn Runner, name: &str) -> Option<String> {
 
 /// [`space_name`] over a view already read.
 pub fn space_name_in(view: &serde_json::Value, space: &str) -> Option<String> {
+    space_info_in(view, space).map(|(name, _)| name)
+}
+
+/// The displayed name and folder of a Space in a view already read (`herdr-app ls`).
+pub fn space_info_in(view: &serde_json::Value, space: &str) -> Option<(String, String)> {
     let found = view["spaces"].as_array()?.iter().find(|s| s["id"] == space)?;
-    Some(found["name"].as_str().unwrap_or_default().to_string())
+    Some((
+        found["name"].as_str().unwrap_or_default().to_string(),
+        found["folder"].as_str().unwrap_or_default().to_string(),
+    ))
 }
 
 /// [`shown`] over a view already read (`herdr-app ls`).
@@ -338,6 +347,7 @@ pub fn shown_in(view: &serde_json::Value, space: &str, terminal: &str) -> Option
     })?;
     Some(Shown {
         space: space["name"].as_str().unwrap_or_default().to_string(),
+        space_folder: space["folder"].as_str().unwrap_or_default().to_string(),
         tab: tab["id"].as_str()?.to_string(),
         tab_name: tab["name"].as_str().unwrap_or_default().to_string(),
     })
